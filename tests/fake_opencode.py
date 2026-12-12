@@ -30,9 +30,14 @@ class FakeOpenCode:
         self.complete_mode = "text"
         self.error_name = "APIError"
         self.error_message = "upstream provider failed"
-        self.drop_on_wait = False
         self.wait_cap = 5.0
         self.health_healthy = True
+        self.fail_session_creation = False
+        # Simulates a dead server mid-poll: the next /message request has
+        # its connection closed without a response. (fake.stop() alone is
+        # not enough: orphaned daemon handler threads keep serving
+        # established keep-alive connections.)
+        self.drop_on_message = False
 
         self.last_prompt: tuple[str, dict] | None = None
         self.aborted_sessions: list[str] = []
@@ -175,6 +180,43 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
+        if path == "/session":
+            with self.fake.lock:
+                payload = [
+                    {
+                        "id": s["id"],
+                        "directory": s["directory"],
+                        "title": s["title"],
+                        "metadata": s["metadata"],
+                    }
+                    for s in self.fake.sessions.values()
+                ]
+            self._send_json(200, payload)
+            return
+
+        if path == "/api/session":
+            # Real shape: {"data": [SessionV2Info...], "cursor": ...} — lists
+            # sessions across all projects; no metadata field. The adapter's
+            # reconcile matches candidates by the "agent-bridge <job_id>"
+            # title convention because of this.
+            query = parse_qs(parsed.query)
+            limit = int((query.get("limit") or ["200"])[0])
+            with self.fake.lock:
+                payload = {
+                    "data": [
+                        {
+                            "id": s["id"],
+                            "title": s["title"],
+                            "projectID": "proj-1",
+                            "location": {"directory": s["directory"]},
+                        }
+                        for s in list(self.fake.sessions.values())[:limit]
+                    ],
+                    "cursor": None,
+                }
+            self._send_json(200, payload)
+            return
+
         parts = path.strip("/").split("/")
         # /session/<sid>/message  and  /session/<sid>/diff
         if len(parts) == 3 and parts[0] == "session":
@@ -183,6 +225,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "session not found"})
                 return
             if parts[2] == "message":
+                if self.fake.drop_on_message:
+                    self.close_connection = True
+                    self.connection.close()
+                    return
                 self._send_json(200, session["messages"])
                 return
             if parts[2] == "diff":
@@ -230,6 +276,9 @@ class _Handler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- handlers
 
     def _handle_create_session(self, query):
+        if self.fake.fail_session_creation:
+            self._send_json(500, {"error": "session creation failed"})
+            return
         body = self._read_json()
         directory = (query.get("directory") or [""])[0]
         sid = self.fake.create_session(
@@ -342,15 +391,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_wait(self, sid):
         fake = self.fake
-        if fake.drop_on_wait:
-            self.close_connection = True
-            self.connection.close()
+        session = self._session(sid)
+        if session is None:
+            self._send_json(404, {"error": "session not found"})
+            return
+        if session["status"] != "busy":
+            # Real server: 503 when there is no active loop to wait on.
+            self._send_empty(503)
             return
         deadline = time.monotonic() + fake.wait_cap
         while time.monotonic() < deadline:
-            session = self._session(sid)
-            if session is None or session["status"] == "idle":
-                self._send_empty(204)
-                return
             time.sleep(0.02)
-        self._send_empty(204)
+            session = self._session(sid)
+            if session is None or session["status"] != "busy":
+                self._send_empty(204)  # loop finished while waiting
+                return
+        self._send_empty(204)  # wait_cap reached; stop waiting

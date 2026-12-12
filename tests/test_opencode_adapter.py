@@ -2,10 +2,13 @@
 
 Covers: session creation, task submission, successful completion, failed
 execution, interrupted execution, connection loss, server restart/recovery,
-and session-id ↔ job-id mapping.
+session-id ↔ job-id mapping, git worktree isolation, and orphaned-session
+reconciliation at startup.
 """
 
 import asyncio
+import os
+import subprocess
 import time
 
 import pytest
@@ -16,6 +19,7 @@ from agent_bridge.config import ConfigError, load_workers
 from agent_bridge.jobs import JobState
 from agent_bridge.models import Job
 from agent_bridge.service import BridgeService
+from agent_bridge.worktrees import WorktreeError, WorktreeManager
 
 from fake_opencode import FakeOpenCode
 
@@ -70,7 +74,9 @@ def adapter(fake, events, finishes, monkeypatch):
         url=fake.url,
         timeout=1.0,
         health_interval=0.05,
-        busy_grace=5.0,
+        poll_seconds=0.05,
+        quiet_seconds=0.2,
+        stall_timeout=30.0,
         on_event=lambda job_id, level, msg: events.append((job_id, level, msg)),
         on_finish=lambda job_id, res, err, canc: finishes.append(
             (job_id, res, err, canc)
@@ -163,6 +169,71 @@ async def test_successful_completion(fake, adapter, finishes, events):
     await adapter.shutdown()
 
 
+async def test_fast_completion_before_first_poll_still_succeeds(
+    fake, adapter, finishes
+):
+    """Regression: the server creates an assistant *placeholder* as soon as
+    the prompt is queued (no parts, not completed). A task finishing before
+    the watcher's first poll must still be collected via the completed
+    message — the placeholder must never be mistaken for a reply."""
+    fake.complete_after = 0.0
+    job = make_job()
+    await adapter.submit(job)
+
+    await wait_for(lambda: finishes)
+    _, result, error, cancelled = finishes[0]
+    assert error is None
+    assert cancelled is False
+    assert result is not None
+    assert "worker completed task" in result["summary"]
+    await adapter.shutdown()
+
+
+async def test_idle_session_without_reply_fails_on_stall(fake, finishes):
+    """A session that never produces a completed assistant turn must fail
+    after the stall timeout, not hang forever."""
+    adapter = OpenCodeAdapter(
+        "oc1",
+        url=fake.url,
+        timeout=1.0,
+        health_interval=0.05,
+        poll_seconds=0.05,
+        quiet_seconds=0.1,
+        stall_timeout=0.3,
+        on_finish=lambda job_id, res, err, canc: finishes.append(
+            (job_id, res, err, canc)
+        ),
+    )
+    session_id = fake.create_session("/repo/x", "stale", {})
+    await adapter._ensure_started()
+    with pytest.raises(WorkerUnavailableError, match="no progress"):
+        await adapter._await_completion(session_id)
+    await adapter.shutdown()
+
+
+async def test_placeholder_reply_is_not_collected_midflight(fake, adapter, finishes):
+    """An assistant message that is not completed (tool still running, or
+    streaming) must not settle the loop even if it carries text."""
+    job = make_job()
+    session_id = fake.create_session("/repo/x", "midflight", {})
+    fake.sessions[session_id]["messages"].append(
+        {
+            "info": {
+                "id": "msg_x",
+                "role": "assistant",
+                "time": {"created": 1},  # no 'completed'
+            },
+            "parts": [{"type": "text", "text": "partial answer"}],
+        }
+    )
+    await adapter._ensure_started()
+    adapter._sessions[job.job_id] = session_id
+    adapter._stall_timeout = 0.4
+    with pytest.raises(WorkerUnavailableError, match="no progress"):
+        await adapter._await_completion(session_id)
+    await adapter.shutdown()
+
+
 async def test_failed_execution_reports_error(fake, adapter, finishes):
     fake.complete_after = 0.05
     fake.complete_mode = "error"
@@ -219,18 +290,30 @@ async def test_submit_against_down_server_raises_unavailable(fake, adapter, fini
     await adapter.shutdown()
 
 
-async def test_connection_loss_during_wait_fails_job(fake, adapter, finishes):
-    fake.complete_after = 0.05
-    fake.drop_on_wait = True
+async def test_session_creation_failure_fails_submit(fake, adapter, finishes):
+    fake.fail_session_creation = True
+    job = make_job()
+    with pytest.raises(WorkerUnavailableError, match="session creation failed"):
+        await adapter.submit(job)
+    assert fake.sessions == {}
+    assert finishes == []
+    await adapter.shutdown()
+
+
+async def test_connection_loss_during_watch_fails_job(fake, adapter, finishes):
+    fake.complete_after = 30.0  # keep the session unsettled
     job = make_job()
     await adapter.submit(job)
+    await asyncio.sleep(0.1)
+
+    fake.drop_on_message = True  # the "server" dies while the watcher polls
 
     await wait_for(lambda: finishes)
     _, result, error, cancelled = finishes[0]
     assert result is None
     assert cancelled is False
     assert "connection" in error.lower()
-    # A per-request connection drop fails this job, but the worker stays
+    # A per-job connection loss fails this job, but the worker stays
     # available for new work while the server is still healthy; availability
     # flipping to False on a dead server is covered by the down-server and
     # health-monitor tests.
@@ -287,7 +370,6 @@ async def test_health_monitor_marks_unreachable_server_unavailable():
 
 async def test_shutdown_cancels_watchers_without_finish(fake, adapter, finishes):
     fake.complete_mode = "hang"
-    fake.wait_cap = 0.2
     job = make_job()
     await adapter.submit(job)
     await asyncio.sleep(0.05)
@@ -315,6 +397,9 @@ workers:
     metadata:
       opencode:
         url: {fake.url}
+        poll_seconds: 0.05
+        quiet_seconds: 0.2
+        stall_timeout: 30
 """
     )
     return str(path)
@@ -400,3 +485,193 @@ workers:
     config = load_workers(str(cfg))
     assert config.workers[0].adapter == "opencode"
     assert config.workers[0].metadata["opencode"]["url"] == "http://127.0.0.1:9999"
+
+
+# ------------------------------------------------------- worktree isolation
+
+
+def _run_git(repo, *args):
+    result = subprocess.run(
+        ["git", "-C", repo, *args], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+@pytest.fixture()
+def git_repo(tmp_path):
+    path = tmp_path / "repo"
+    path.mkdir()
+    _run_git(str(path), "init", "-b", "main")
+    _run_git(str(path), "config", "user.email", "test@example.com")
+    _run_git(str(path), "config", "user.name", "Test")
+    (path / "README.md").write_text("# repo\n")
+    _run_git(str(path), "add", ".")
+    _run_git(str(path), "commit", "-m", "initial")
+    return str(path)
+
+
+@pytest.fixture()
+def wt_adapter(fake, events, finishes, monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENCODE_SERVER_USERNAME", raising=False)
+    monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+    manager = WorktreeManager(worktree_root=str(tmp_path / "worktrees"))
+    adapter = OpenCodeAdapter(
+        "oc1",
+        url=fake.url,
+        timeout=1.0,
+        health_interval=0.05,
+        poll_seconds=0.05,
+        quiet_seconds=0.2,
+        stall_timeout=30.0,
+        worktrees=manager,
+        on_event=lambda job_id, level, msg: events.append((job_id, level, msg)),
+        on_finish=lambda job_id, res, err, canc: finishes.append(
+            (job_id, res, err, canc)
+        ),
+    )
+    return adapter
+
+
+async def test_adapter_runs_session_inside_worktree(
+    fake, wt_adapter, finishes, git_repo
+):
+    job = make_job(repo=git_repo)
+    await wt_adapter.submit(job)
+
+    session = next(iter(fake.sessions.values()))
+    worktree_path = session["directory"]
+    assert worktree_path != git_repo
+    assert os.path.isdir(worktree_path)
+    assert os.path.isdir(os.path.join(worktree_path, ".git")) or os.path.isfile(
+        os.path.join(worktree_path, ".git")
+    )
+
+    await wait_for(lambda: len(finishes) > 0)
+    result = finishes[0][1]
+    assert result is not None
+    assert "worktree:" in result["summary"]
+    assert worktree_path in result["summary"]
+
+    # primary working tree untouched
+    assert _run_git(git_repo, "status", "--porcelain") == ""
+    await wt_adapter.shutdown()
+
+
+async def test_worktree_failure_prevents_session_creation(
+    fake, wt_adapter, git_repo
+):
+    with open(os.path.join(git_repo, "README.md"), "a") as fh:
+        fh.write("dirty\n")
+    job = make_job(repo=git_repo)
+    with pytest.raises(WorktreeError, match="uncommitted changes"):
+        await wt_adapter.submit(job)
+    assert fake.sessions == {}
+    assert fake.prompt_count == 0
+    await wt_adapter.shutdown()
+
+
+# ------------------------------------------------------------ reconciliation
+
+
+async def test_reconcile_aborts_unfinished_sessions(fake, adapter):
+    # no messages at all: the loop may still be running -> abort
+    sid_running = fake.create_session(
+        "/repo/x", "agent-bridge job-x", {"bridge_job_id": "job-x"}
+    )
+    # a session whose assistant turns are all completed -> skip
+    sid_done = fake.create_session(
+        "/repo/x", "agent-bridge job-y", {"bridge_job_id": "job-y"}
+    )
+    fake.sessions[sid_done]["messages"].append(
+        {
+            "info": {
+                "id": "msg_done",
+                "role": "assistant",
+                "time": {"created": 1, "completed": 2},
+            },
+            "parts": [{"type": "text", "text": "all done"}],
+        }
+    )
+    # metadata alone must not match: reconcile keys on the title convention
+    # (GET /api/session carries no metadata on 1.18.27)
+    fake.create_session("/repo/x", "unrelated", {"bridge_job_id": "job-z"})
+
+    count = await adapter.reconcile({"job-x", "job-y", "job-z"})
+    assert count == 1
+    assert fake.aborted_sessions == [sid_running]
+    assert sid_done not in fake.aborted_sessions
+    await adapter.shutdown()
+
+
+async def test_reconcile_empty_set_is_noop(fake, adapter):
+    fake.create_session("/repo/x", "agent-bridge job-x", {"bridge_job_id": "job-x"})
+    assert await adapter.reconcile(set()) == 0
+    assert fake.aborted_sessions == []
+    await adapter.shutdown()
+
+
+async def test_service_startup_reconciles_orphans(
+    oc_service, fake, tmp_path, oc_config
+):
+    job = oc_service.manager.create_job("orphan", "/repo/x", worker_id="oc1")
+    oc_service.manager.assign_worker(job.job_id, "oc1")
+    oc_service.manager.mark_running(job.job_id)
+
+    sid = fake.create_session(
+        "/repo/x", f"agent-bridge {job.job_id}", {"bridge_job_id": job.job_id}
+    )
+
+    restarted = BridgeService(str(tmp_path / "jobs.db"), oc_config)
+    summary = await restarted.startup()
+    assert summary["reconciled"] == 1
+    assert sid in fake.aborted_sessions
+
+    recovered = restarted.manager.get_job(job.job_id)
+    assert recovered.state is JobState.FAILED
+    await restarted.shutdown()
+
+
+# ------------------------------------------------------- worktree config
+
+
+def test_service_rejects_worktree_config_without_root(tmp_path, fake):
+    cfg = tmp_path / "workers.yaml"
+    cfg.write_text(
+        f"""
+workers:
+  - worker_id: oc1
+    machine: local
+    adapter: opencode
+    metadata:
+      opencode:
+        url: {fake.url}
+      worktree:
+        base: main
+"""
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        BridgeService(str(tmp_path / "jobs.db"), str(cfg))
+    assert "metadata.worktree.root" in str(exc_info.value)
+
+
+def test_service_builds_worktree_manager_from_config(tmp_path, fake):
+    cfg = tmp_path / "workers.yaml"
+    cfg.write_text(
+        f"""
+workers:
+  - worker_id: oc1
+    machine: local
+    adapter: opencode
+    metadata:
+      opencode:
+        url: {fake.url}
+      worktree:
+        root: {tmp_path / "worktrees"}
+        base: main
+"""
+    )
+    service = BridgeService(str(tmp_path / "jobs.db"), str(cfg))
+    adapter = service.scheduler.adapters["oc1"]
+    assert adapter._worktrees is not None
+    assert adapter._worktrees._base == "main"

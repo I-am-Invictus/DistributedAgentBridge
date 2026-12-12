@@ -8,7 +8,7 @@
 #                      dereferences; inference infrastructure is a separate
 #                      concept from agent execution (intentionally omitted
 #                      here -- see docs/architecture.md)
-#   adapter            execution backend implementation (phase 1: "mock")
+#   adapter            execution backend implementation ("mock" or "opencode")
 
 mock:
   delay_seconds: 2.0
@@ -35,17 +35,30 @@ workers:
     adapter: mock
     available: false
 
-# Example: real OpenCode worker (Phase 2A adapter). Enable at deployment time
-# by uncommenting and pointing `url` at a dedicated `opencode serve` instance.
-# Credentials come from the bridge process environment
-# (OPENCODE_SERVER_USERNAME / OPENCODE_SERVER_PASSWORD by default), never here.
-# See docs/opencode-adapter.md.
+# Real OpenCode worker (Phase 2A/2B): a *dedicated* `opencode serve` instance
+# isolated from the primary session (own port, own XDG config/data/state/cache
+# dirs, own credentials). It runs Qwen4 on thor128-2 via the local inference
+# endpoint configured inside that server's own opencode.json — the bridge only
+# knows the server URL below.
 #
-#  - worker_id: thor128-opencode
-#    machine: thor128
-#    worker_type: opencode-session
-#    adapter: opencode
-#    available: true
-#    metadata:
-#      opencode:
-#        url: http://127.0.0.1:4097
+# Credentials come from the bridge process environment, never from this file.
+# The bridge must be started with OPENCODE_BRIDGE_WORKER_USERNAME /
+# OPENCODE_BRIDGE_WORKER_PASSWORD exported (see scripts/run-bridge.sh and
+# docs/opencode-adapter.md). The distinct names avoid clashing with the
+# primary server's OPENCODE_SERVER_* variables.
+#
+# Each job gets its own git worktree (branch agent-bridge/<job_id>) under
+# `worktree.root`, created from the target repo's clean HEAD; worktrees are
+# preserved for review and removed only explicitly.
+  - worker_id: thor128-opencode-qwen4
+    machine: thor128
+    worker_type: opencode-session
+    adapter: opencode
+    available: true
+    metadata:
+      opencode:
+        url: http://127.0.0.1:4098
+        username_env: OPENCODE_BRIDGE_WORKER_USERNAME
+        password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
+      worktree:
+        root: /home/nmc220/.local/share/agent-bridge/worktrees

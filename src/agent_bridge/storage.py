@@ -12,7 +12,14 @@ import sqlite3
 import threading
 from typing import Any, Optional
 
-from .models import Job, JobLogRecord, JobState, is_valid_transition, utc_now
+from .models import (
+    Job,
+    JobLogRecord,
+    JobState,
+    WorktreeInfo,
+    is_valid_transition,
+    utc_now,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -40,6 +47,16 @@ CREATE TABLE IF NOT EXISTS job_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs (job_id);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+    job_id TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    path TEXT NOT NULL,
+    base TEXT,
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+);
 """
 
 
@@ -219,7 +236,67 @@ class JobStore:
             for row in rows
         ]
 
+    # ---------------------------------------------------------- worktrees
+
+    def insert_worktree(self, info: WorktreeInfo) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO worktrees (
+                    job_id, repo_path, branch, path, base, created_at, removed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    info.job_id,
+                    info.repo_path,
+                    info.branch,
+                    info.path,
+                    info.base,
+                    info.created_at,
+                    info.removed_at,
+                ),
+            )
+            self._conn.commit()
+
+    def get_worktree(self, job_id: str) -> Optional[WorktreeInfo]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worktrees WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        return self._row_to_worktree(row) if row is not None else None
+
+    def list_worktrees(self, include_removed: bool = False) -> list[WorktreeInfo]:
+        query = "SELECT * FROM worktrees"
+        if not include_removed:
+            query += " WHERE removed_at IS NULL"
+        query += " ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(query).fetchall()
+        return [self._row_to_worktree(row) for row in rows]
+
+    def mark_worktree_removed(self, job_id: str) -> None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE worktrees SET removed_at = ? WHERE job_id = ?",
+                (utc_now(), job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown worktree: {job_id}")
+
     # ------------------------------------------------------------- internals
+
+    @staticmethod
+    def _row_to_worktree(row: sqlite3.Row) -> WorktreeInfo:
+        return WorktreeInfo(
+            job_id=row["job_id"],
+            repo_path=row["repo_path"],
+            branch=row["branch"],
+            path=row["path"],
+            base=row["base"],
+            created_at=row["created_at"],
+            removed_at=row["removed_at"],
+        )
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> Job:

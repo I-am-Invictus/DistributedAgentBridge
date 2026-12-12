@@ -59,3 +59,13 @@ class WorkerAdapter(ABC):
     async def shutdown(self) -> None:
         """Release resources; running jobs are abandoned (persistence is the
         source of truth, not in-memory state)."""
+
+    async def reconcile(self, job_ids: set[str]) -> int:
+        """Abort orphaned worker-side work for jobs in ``job_ids``.
+
+        Called at bridge startup for jobs that were still active when the
+        process died. Returns the number of orphaned sessions/work items
+        stopped. The default implementation does nothing; adapters with
+        persistent worker-side state (e.g. OpenCode sessions) override it.
+        """
+        return 0

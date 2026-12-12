@@ -26,6 +26,7 @@ from .models import (
     JobResult,
     JobResultResponse,
     JobStartedResponse,
+    JobState,
     JobStatusResponse,
     WorkerConfig,
     WorkerListResponse,
@@ -33,6 +34,7 @@ from .models import (
 from .scheduler import Scheduler
 from .storage import JobStore
 from .worker import MockWorker
+from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +68,24 @@ class BridgeService:
     # ------------------------------------------------------------- lifecycle
 
     async def startup(self) -> dict[str, Any]:
-        """Apply crash recovery, then dispatch anything left QUEUED."""
+        """Reconcile orphans, apply crash recovery, dispatch QUEUED jobs."""
+        stale = {
+            job.job_id
+            for job in self._manager.list_jobs()
+            if job.state in (JobState.RUNNING, JobState.ASSIGNED)
+        }
+        reconciled = 0
+        for worker_id, adapter in self._scheduler.adapters.items():
+            try:
+                reconciled += await adapter.reconcile(stale)
+            except Exception:
+                logger.exception(
+                    "orphan reconciliation failed for worker %s", worker_id
+                )
         recovered = self._manager.recover_interrupted()
         dispatched = await self._scheduler.dispatch_queued()
         return {
+            "reconciled": reconciled,
             "recovered": recovered["requeued"] + recovered["failed"],
             "dispatched": dispatched,
         }
@@ -181,14 +197,49 @@ class BridgeService:
                 f"worker {worker.worker_id!r}: adapter 'opencode' requires "
                 "metadata.opencode.url (the OpenCode server base URL)"
             )
+        worktrees = self._build_worktree_manager(worker)
+        tuning: dict[str, Any] = {}
+        for key in ("poll_seconds", "quiet_seconds", "stall_timeout"):
+            if key not in opts:
+                continue
+            try:
+                tuning[key] = float(opts[key])
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"worker {worker.worker_id!r}: metadata.opencode.{key} "
+                    f"must be a number"
+                ) from exc
         return OpenCodeAdapter(
             worker.worker_id,
             url=url,
             username_env=opts.get("username_env", DEFAULT_USERNAME_ENV),
             password_env=opts.get("password_env", DEFAULT_PASSWORD_ENV),
+            worktrees=worktrees,
             on_event=self._on_event,
             on_finish=self._on_finish,
+            **tuning,
         )
+
+    def _build_worktree_manager(self, worker: WorkerConfig) -> Optional[WorktreeManager]:
+        opts = (worker.metadata or {}).get("worktree")
+        if opts is None:
+            return None
+        if not isinstance(opts, dict):
+            raise ConfigError(
+                f"worker {worker.worker_id!r}: metadata.worktree must be a mapping"
+            )
+        root = opts.get("root")
+        if not isinstance(root, str) or not root.strip():
+            raise ConfigError(
+                f"worker {worker.worker_id!r}: metadata.worktree.root is required "
+                "when worktree isolation is configured"
+            )
+        base = opts.get("base")
+        if base is not None and not isinstance(base, str):
+            raise ConfigError(
+                f"worker {worker.worker_id!r}: metadata.worktree.base must be a string"
+            )
+        return WorktreeManager(worktree_root=root, store=self._store, base=base)
 
     # -------------------------------------------------------------- callbacks
 

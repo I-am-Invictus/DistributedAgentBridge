@@ -1,4 +1,4 @@
-# DistributedAgentBridge — Architecture (Phase 1)
+# DistributedAgentBridge — Architecture (Phases 1–2B)
 
 DistributedAgentBridge is a local MCP **stdio** server that lets a lead coding
 agent (the *orchestrator*, e.g. OpenCode) delegate coding tasks to remote
@@ -39,28 +39,39 @@ Consequences baked into the code:
 ## 2. Component map
 
 ```
-┌────────────────────────── thor128 (orchestrator host) ──────────────────────────┐
-│                                                                                  │
-│  Orchestrator (OpenCode + lead model)                                            │
-│     │  MCP stdio (JSON-RPC on stdout; logs on stderr)                            │
-│     ▼                                                                            │
-│  ┌──────────────────────────── agent_bridge process ─────────────────────────┐   │
-│  │  server.py        MCP presentation: 5 tools, ToolError mapping, lifespan  │   │
-│  │  service.py       BridgeService: validation, worker callbacks, lifecycle  │   │
-│  │  scheduler.py     dispatch + cancellation over the adapter registry       │   │
-│  │  jobs.py          JobManager: the ONLY component that changes job state   │   │
-│  │  storage.py       JobStore: SQLite (WAL, RLock), jobs + job_logs          │   │
-│  │  adapters/        WorkerAdapter contract; MockWorker (phase 1)            │   │
-│  │  config.py        YAML registry loader (hostnames enter ONLY here)        │   │
-│  │  models.py        state machine, Job, pydantic response schemas           │   │
-│  └────────────────────────────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────────────────────────┘
-            │ submit/cancel (adapter interface)                ▲ result callbacks
-            ▼                                                  │
-┌────────────────────────── worker machines (later phases) ────────────────────────┐
-│  thor128-2: coding agent (execution)  ◄──optional──  model inference server      │
-│  orin-1 / orin-2 / ...: same pattern, added via YAML + adapter only              │
-└──────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────── thor128 (orchestrator + bridge host) ───────────────────┐
+│                                                                                    │
+│  Orchestrator (OpenCode + lead model)                                              │
+│     │  MCP stdio (JSON-RPC on stdout; logs on stderr)                              │
+│     ▼                                                                              │
+│  ┌──────────────────────────── agent_bridge process ─────────────────────────┐     │
+│  │  server.py        MCP presentation: 5 tools, ToolError mapping, lifespan  │     │
+│  │  service.py       BridgeService: validation, worker callbacks, lifecycle  │     │
+│  │  scheduler.py     dispatch + cancellation over the adapter registry       │     │
+│  │  jobs.py          JobManager: the ONLY component that changes job state   │     │
+│  │  storage.py       JobStore: SQLite (WAL, RLock), jobs + job_logs +        │     │
+│  │                   worktrees                                               │     │
+│  │  worktrees.py     WorktreeManager: per-job git worktree isolation         │     │
+│  │  adapters/        WorkerAdapter contract; MockWorker; OpenCodeAdapter     │     │
+│  │  config.py        YAML registry loader (hostnames enter ONLY here)        │     │
+│  │  models.py        state machine, Job, pydantic response schemas           │     │
+│  └────────────────────────────────────────────────────────────────────────────┘     │
+│                                          │ submit/cancel/status (HTTP + Basic auth)│
+│                                          ▼                                         │
+│  ┌─────────────── dedicated worker server (systemd user unit) ────────────────┐    │
+│  │  opencode serve --hostname 127.0.0.1 --port 4098                           │    │
+│  │  own XDG config/data/state/cache dirs; own credentials; isolated from the  │    │
+│  │  primary OpenCode session (port 4097)                                      │    │
+│  │  each job: its own session in its own git worktree under                  │    │
+│  │  ~/.local/share/agent-bridge/worktrees/<repo>-<hash>/<job_id>             │    │
+│  └──────────────────────────────────────┬─────────────────────────────────────┘    │
+│                                         │ model inference (OpenAI-compatible API)  │
+└─────────────────────────────────────────┼──────────────────────────────────────────┘
+                                          ▼
+┌────────────────────────── thor128-2 (inference host) ──────────────────────────────┐
+│  Qwen4-35B-A3B via llama-swap — weights only; no OpenCode, no repo, no bridge      │
+│  orin-1 / orin-2 / ...: same pattern, added via YAML + adapter only                 │
+└─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Role distinctions, stated plainly:
@@ -71,8 +82,9 @@ Role distinctions, stated plainly:
   business logic.
 - **Scheduler** (`scheduler.py`) — routes jobs to adapters, requests
   cancellation. Owns no job state.
-- **Worker execution service** — the coding agent on a worker machine (phase
-  1: `MockWorker` simulates it in-process). This is what executes code, runs
+- **Worker execution service** — the coding agent on a worker machine (Phase
+  1: `MockWorker` simulates it in-process; Phase 2B: a dedicated
+  `opencode serve` instance on thor128). This is what executes code, runs
   tests, edits files.
 - **Model inference server** — serves weights. Not part of the bridge; an
   adapter may use `inference_endpoint` to reach it, the core never does.
@@ -103,15 +115,23 @@ Terminal states (`COMPLETED`, `FAILED`, `CANCELLED`) have no outgoing edges;
 
 - SQLite (`data/agent_bridge.db` by default), WAL mode, one connection behind
   an `RLock` — safe from MCP request handlers and worker callbacks alike.
-- Two tables: `jobs` (state, result JSON, timestamps, status message) and
-  `job_logs` (append-only raw log lines). **Raw logs never appear in status
+- Three tables: `jobs` (state, result JSON, timestamps, status message),
+  `job_logs` (append-only raw log lines), and `worktrees` (Phase 2B: one row
+  per provisioned job worktree — `job_id`, `repo_path`, `branch`, `path`,
+  `base`, `created_at`, `removed_at`). **Raw logs never appear in status
   responses** — token efficiency is a design requirement; logs are fetched
   separately from the store.
-- On startup (`BridgeService.startup`):
-  - `RUNNING` jobs → `FAILED` ("interrupted by server restart; work lost").
-    Phase 1 workers cannot resume mid-job; re-submitting the task is the
-    contract.
-  - `ASSIGNED` jobs → `QUEUED`, then re-dispatched if a worker is available.
+- On startup (`BridgeService.startup`), in order:
+  1. **Reconcile** — for each adapter, abort orphaned remote sessions of jobs
+     that are not terminal (OpenCode adapter: locate sessions via
+     `GET /api/session` matched by the `agent-bridge <job_id>` title
+     convention, then check message-log liveness; see
+     [opencode-adapter.md](opencode-adapter.md)). Best effort — the session
+     list can lag behind session creation.
+  2. **Recover** — `RUNNING` jobs → `FAILED` ("interrupted by server restart;
+     work lost; re-submit the task"). Workers cannot resume mid-job;
+     re-submitting is the contract. `ASSIGNED` jobs → `QUEUED`.
+  3. **Dispatch** — re-dispatch all queued jobs if a worker is available.
 - Timestamps are ISO 8601 UTC everywhere.
 
 ## 5. Async execution contract
@@ -129,8 +149,8 @@ Terminal states (`COMPLETED`, `FAILED`, `CANCELLED`) have no outgoing edges;
 
 | Module | Responsibility |
 | --- | --- |
-| `models.py` | `JobState` machine, `Job`, `WorkerConfig`, pydantic response models |
-| `storage.py` | `JobStore`: SQLite persistence + transition validation + logs |
+| `models.py` | `JobState` machine, `Job`, `WorkerConfig`, `WorktreeInfo`, pydantic response models |
+| `storage.py` | `JobStore`: SQLite persistence + transition validation + logs + worktree rows |
 | `jobs.py` | `JobManager`: creation, transitions, recovery, logs |
 | `scheduler.py` | `Scheduler`: adapter registry, dispatch, cancellation |
 | `service.py` | `BridgeService`: wiring, validation, worker callbacks, lifecycle |
@@ -138,8 +158,13 @@ Terminal states (`COMPLETED`, `FAILED`, `CANCELLED`) have no outgoing edges;
 | `__main__.py` | CLI: `--db`, `--config`; stdio run; stderr logging |
 | `config.py` | YAML registry loader (the only hostname entry point) |
 | `worker.py` | `MockWorker`: local stand-in for a real coding agent |
-| `adapters/base.py` | `WorkerAdapter` contract + `WorkerUnavailableError` |
-| `adapters/opencode.py` | `OpenCodeAdapter`: drives real OpenCode servers (Phase 2A) |
+| `worktrees.py` | `WorktreeManager`: per-job git worktrees (Phase 2B) |
+| `adapters/base.py` | `WorkerAdapter` contract + `WorkerUnavailableError` + default `reconcile` |
+| `adapters/opencode.py` | `OpenCodeAdapter`: drives real OpenCode servers (Phase 2A/2B) |
+
+Support scripts (`scripts/`): `run-bridge.sh` (credential-sourcing launcher
+for the bridge process) and `e2e_opencode_real.py` (real end-to-end harness
+driving the MCP stdio interface against a live dedicated worker server).
 
 Deviation from the original plan: `config.py` and `service.py` were added as
 separate modules to keep MCP presentation (`server.py`) cleanly separated from
@@ -169,10 +194,22 @@ never leave orphan QUEUED jobs behind.
    non-cooperating worker would need an external kill mechanism (future
    adapters must define one). The OpenCode adapter uses the server's abort
    endpoint, which is cooperative.
-6. **Git safety is out of scope for phase 1.** The planned model — worktrees
-   per job, never auto-merge, never overwrite user changes — belongs to the
-   real-adapter phase. (OpenCode worktree support exists server-side but is
-   intentionally not wired up yet; see opencode-adapter.md §4.)
+6. **Git safety.** *Implemented in Phase 2B* for the OpenCode adapter:
+   per-job worktrees from clean HEAD, dirty repos refused, worktrees
+   preserved for review, never auto-merged, never auto-deleted, user branches
+   never touched. See [opencode-adapter.md](opencode-adapter.md) §5.
+7. **Reconciliation is best effort.** OpenCode 1.18.27's session list can lag
+   behind session creation by minutes, so an orphaned session whose job was
+   RUNNING at bridge restart might occasionally be missed by startup
+   reconciliation; the job-state recovery (RUNNING → FAILED) is the
+   authoritative part and always runs.
+8. **Orphaned loops keep running until reconciled.** If the bridge crashes
+   while a job is RUNNING, the worker-side OpenCode loop continues until
+   startup reconciliation aborts it (or it finishes on its own). There is no
+   worker-side TTL/kill switch.
+9. **Worktrees accumulate.** Nothing deletes a job's worktree automatically;
+   cleanup is an explicit operator action (commands in
+   [opencode-adapter.md](opencode-adapter.md) §5).
 
 ## 9. Extending: adding a real worker
 
@@ -185,7 +222,31 @@ never leave orphan QUEUED jobs behind.
 
 No core logic changes. The orchestrator sees the same five tools either way.
 
-This exact process produced the Phase 2A **OpenCode adapter**
-(`adapters/opencode.py`, `SUPPORTED_ADAPTERS = ("mock", "opencode")`,
-`_build_opencode_adapter` reading `metadata.opencode.url`): a worked reference
-for any future backend. See [opencode-adapter.md](opencode-adapter.md).
+This exact process produced the **OpenCode adapter** (Phases 2A/2B:
+`adapters/opencode.py`, `SUPPORTED_ADAPTERS = ("mock", "opencode")`,
+`_build_opencode_adapter` reading `metadata.opencode`, `_build_worktree_manager`
+reading `metadata.worktree`): a worked reference for any future backend. See
+[opencode-adapter.md](opencode-adapter.md).
+
+## 10. Phase 2B: job ↔ session ↔ worktree mapping
+
+One bridge job maps to exactly one OpenCode session and (for the OpenCode
+adapter) at most one git worktree. The linkage is recorded in three places so
+any side can be inspected from any other:
+
+| Link | Where |
+| --- | --- |
+| job → session | bridge `job_logs` line `opencode session <sid> created`; session `metadata.bridge_job_id` / `metadata.bridge_worker_id`; session title `agent-bridge <job_id>` |
+| job → worktree | bridge `worktrees` table (path, branch, base commit); job log `worktree ready at <path> (branch <branch>)` |
+| session → worktree | session `directory` (the worktree path, passed as `?directory=` at creation); session `metadata` |
+
+Lifecycle of a job's worktree:
+
+- **created** at submit time, from the target repo's clean HEAD (dirty repos,
+  untracked files included, are refused before any session is created), on
+  branch `agent-bridge/<job_id>` under `<root>/<repo-name>-<sha1[:8]>/`.
+- **reused** on re-dispatch of the same job (idempotent — never a second
+  worktree or branch for one job).
+- **preserved** after COMPLETED, FAILED, and CANCELLED jobs, for review.
+- **removed only explicitly** (`WorktreeManager.remove`, `--force` for dirty
+  trees); branches are never deleted by the bridge.

@@ -1,156 +1,354 @@
-# OpenCode Worker Adapter (Phase 2A)
+# OpenCode Worker Adapter (Phases 2A/2B)
 
 How DistributedAgentBridge drives real OpenCode servers as workers, what was
-verified against the installed version, and what remains before the first
-real worker is connected.
+**empirically verified** against the installed version (1.18.27) — including
+the documented signals that turned out to be unreliable — how the dedicated
+worker server is deployed, and how job sessions and worktrees are mapped,
+inspected, and cleaned up.
 
-## 1. Verified OpenCode capabilities (installed version 1.18.27)
+## 1. Empirical reality of OpenCode 1.18.27
 
-All endpoints below were taken from the **installed server's own OpenAPI
-document** (`GET /doc` on a running `opencode serve` instance), not from
-assumptions. The primary OpenCode session on thor128 runs
-`opencode serve --hostname 0.0.0.0 --port 4097`; it was probed read-only and
-was not modified.
+Everything below was probed against a live `opencode serve` (the dedicated
+worker instance; the primary session on port 4097 was only read). The
+OpenAPI document (`GET /doc`) describes a richer event/status surface than the
+installed server actually emits — **several documented signals do not work**
+and the adapter deliberately avoids them:
+
+| Signal | Documented | Observed on 1.18.27 |
+| --- | --- | --- |
+| `GET /session/status` | `{<sid>: {type: idle\|busy\|retry}}` | **Empty map `{}`** even while a loop is actively running. Unusable. |
+| `POST /api/session/{id}/wait` | Blocks until idle; 204/404/503 | **503 in ~0.1 s** while the loop runs; also 503 for fresh idle and completed sessions; 404 unknown. Unusable as a completion signal. |
+| SSE `GET /event`, `GET /api/session/{id}/event` | Session lifecycle events | Only `server.connected` + heartbeats (10 s); **no session events** (experimental event system appears disabled). |
+| `GET /api/session/active` | Active sessions | `{"data": {}}` throughout runs. |
+| `GET /session/{id}/diff` | Files changed | **`[]`** even after successful runs that wrote files. |
+| `GET /session` (list) | All sessions | **Project-scoped**: sessions in git-repo directories (e.g. job worktrees) are *missing*; only the server's default project shows. Accepts a `?directory=` filter. |
+| `GET /api/session` (new list) | Paginated list | **Lists sessions across all projects** (`{data: [SessionV2Info...], cursor}`) — but items carry **no `metadata`**. |
+| `GET /session/{id}` | Session info | Works for any project; `SessionV2Info` has **no state/status field**. |
+| `GET /session/{id}/message` | Message log | **The only reliable signal.** Works cross-project. |
+
+The message log's exact behavior (observed):
+
+- `prompt_async` (204) immediately creates a user message **and an assistant
+  placeholder**: `info.role="assistant"`, `parts=[]`, `time.created` set, **no
+  `time.completed`**. Collecting at this point yields a false completion —
+  this is what a naive status/diff-based watcher did.
+- Parts then appear incrementally (`step-start`, `reasoning`, `tool`,
+  `patch`, `text`, `step-finish`).
+- A turn is finished when its assistant message carries `info.time.completed`.
+  At turn boundaries the next placeholder appears within the same poll tick.
+- `patch` parts carry `files`: **absolute paths** (includes `__pycache__`
+  noise) — the reliable source for `files_changed` (the diff endpoint is kept
+  only as a fallback).
+- Turns can be quiet for **6+ minutes** mid-flight (an assistant message with
+  zero parts for ~6 min, then completing normally) — stall detection must be
+  generous (default 900 s).
+- The session list can **lag behind session creation by many minutes** (an
+  E2E session was absent from `GET /session` at +2 min and present at +15
+  min). Reconciliation is therefore best effort (§6).
+
+Working endpoints the adapter relies on:
 
 | Capability | Endpoint | Notes |
 | --- | --- | --- |
-| Server health | `GET /global/health` | `{healthy: true, version}` |
-| Create session | `POST /session?directory=<path>` | Body: `title`, `metadata`, optional `parentID`/`agent`/`model`. Returns `Session{id: "ses..."}`. |
-| Submit task (async) | `POST /session/{id}/prompt_async` | Body: `parts: [{type: "text", text}]`. Returns **204 "Prompt accepted"** immediately; the agent loop runs independently. |
-| Session status | `GET /session/status` | `{<sid>: {type: "idle" \| "busy" \| "retry"}}` |
-| Wait for completion | `POST /api/session/{id}/wait` | Blocks until the agent loop is idle; **204** on success, 404 unknown session, 503 unavailable. |
-| Read conversation | `GET /session/{id}/message` | `[{info, parts}]`; assistant `info.error` is a typed union (`MessageAbortedError`, `APIError`, `ContextOverflowError`, ...). |
-| Files changed | `GET /session/{id}/diff` | `[{file, patch, additions, deletions, status}]` |
-| Interrupt | `POST /session/{id}/abort` | Returns boolean; aborted work surfaces as `MessageAbortedError` on the assistant message. |
-| Session metadata | `POST /session` body / `PATCH /session/{id}` | Used to stamp `bridge_job_id` onto the OpenCode side for traceability. |
-| Worktrees | `POST /experimental/worktree` | Exists (`{name, startCommand}`); **not used in Phase 2A** (isolation policy is Phase 2B). |
-| Sessions in separate directories | `directory` query param | Confirmed: each session can run in its own working directory. |
+| Health | `GET /global/health` | `{healthy, version}` |
+| Create session | `POST /session?directory=<path>` | Body `title`, `metadata`; returns `Session{id}`. Works for arbitrary directories (worktrees). |
+| Submit task | `POST /session/{id}/prompt_async` | `parts: [{type:"text", text}]`; 204 immediately. |
+| Message log | `GET /session/{id}/message` | Completion + result + files-changed source. |
+| Interrupt | `POST /session/{id}/abort` | Cooperative; surfaces as `MessageAbortedError` on the assistant message. |
+| Cross-project list | `GET /api/session?limit=N` | `{data, cursor}`; match by title (no metadata in items). |
+| Diff (fallback) | `GET /session/{id}/diff` | Usually empty on 1.18.27. |
 
-Auth: the server accepts HTTP Basic credentials from the environment variables
-`OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD`; every endpoint returns
-401 without them when configured. The bridge reads these env vars at request
-time and never stores credentials in the registry or logs them.
-
-Model configuration stays inside OpenCode: the adapter sends **no** `model` or
-`agent` fields, so each worker uses its own server-side configuration.
+Auth: HTTP Basic from env vars named by `metadata.opencode.username_env` /
+`password_env` (defaults `OPENCODE_SERVER_USERNAME`/`OPENCODE_SERVER_PASSWORD`);
+401 without them when configured. The bridge reads them at request time and
+never stores or logs credentials. The adapter sends **no** `model`/`agent`
+fields — model choice lives entirely in the worker server's own config.
 
 ## 2. Adapter design
 
-`src/agent_bridge/adapters/opencode.py` implements the existing
-`WorkerAdapter` contract unchanged — job management, the state machine, the
-MCP tools, and SQLite persistence are untouched.
+`src/agent_bridge/adapters/opencode.py` implements the `WorkerAdapter`
+contract; job management, the state machine, the MCP tools, and SQLite
+persistence are untouched.
 
 ```
 BridgeService._build_opencode_adapter(worker)
-    reads worker.metadata["opencode"] -> {url, username_env?, password_env?}
-    builds OpenCodeAdapter(url=..., on_event, on_finish)
+    metadata.opencode  -> {url, username_env?, password_env?,
+                           poll_seconds?, quiet_seconds?, stall_timeout?}
+    metadata.worktree  -> {root, base?}   -> WorktreeManager
 
-OpenCodeAdapter.submit(job)                  # returns immediately
-    POST /session?directory=job.repo_path    # metadata: bridge_job_id
-    POST /session/{sid}/prompt_async         # task as a single text part
+OpenCodeAdapter.submit(job)                       # returns immediately
+    WorktreeManager.create(repo, job_id)         # clean HEAD or refuse
+    POST /session?directory=<worktree path>      # title "agent-bridge <job_id>",
+                                                 # metadata bridge_job_id/worker_id
+    POST /session/{sid}/prompt_async             # task as a single text part
     spawn background watcher task
 
 watcher (background, off the MCP request path)
-    poll GET /session/status until busy      # bounded race guard (30s)
-    POST /api/session/{id}/wait              # blocks until idle (long timeout)
-    GET  /session/{id}/message + /diff       # collect once, compact
-    on_finish(...)                           # -> JobManager state transition
+    poll GET /session/{sid}/message              # every poll_seconds (default 1 s)
+      settle when: every assistant message has time.completed AND
+                   the newest assistant message has text or an error
+                   AND quiet for quiet_seconds (default 5 s)
+      fail on:     assistant info.error (Name: message),
+                   stall beyond stall_timeout (default 900 s),
+                   connection loss -> "opencode connection error: ..."
+    collect: summary (last assistant text), files_changed (patch parts'
+             `files`, __pycache__ filtered; /diff as fallback), duration
+    on_finish(...)                               # -> JobManager transition
 
 OpenCodeAdapter.cancel(job_id)
-    POST /session/{sid}/abort                # worker confirms via
-                                             # MessageAbortedError -> CANCELLED
+    POST /session/{sid}/abort                    # worker confirms via
+                                                 # MessageAbortedError -> CANCELLED
+
+OpenCodeAdapter.reconcile(job_ids)               # startup, best effort
+    GET /api/session?limit=200 -> match titles "agent-bridge <job_id>"
+    message-log liveness: abort sessions whose assistant turns are not
+    all completed, or that have no messages at all
 ```
 
 Key properties:
 
-- **Independent sessions.** One OpenCode session per bridge job, created with
-  the job's `repo_path` as its directory. The job id is stamped into session
-  metadata (`bridge_job_id`) and the mapping is held in the adapter.
-- **Non-blocking.** `submit` returns after two fast HTTP calls. Completion is
-  detected by a background watcher using the server's blocking `wait`
-  endpoint — no continuous polling, and nothing is streamed to the
-  orchestrator. Only a compact `JobResult` (summary, files changed, duration)
-  reaches the bridge; raw conversation stays in OpenCode.
-- **Busy-race guard.** `prompt_async` returns when the message is *queued*;
-  calling `wait` before the loop starts could return immediately (false
-  completion). The watcher first waits (bounded, 30s) for the session to
-  report `busy`, then blocks on `wait`.
+- **Isolation.** One session per job, running inside the job's own git
+  worktree (§5), never the user's checkout.
+- **Message-derived completion.** No reliance on `/session/status`, `wait`,
+  SSE, or `active` — all empirically dead on 1.18.27. The watcher's settle
+  rule (all assistant turns completed + newest has text/error + quiet window)
+  avoids both the placeholder false-completion and premature mid-flight
+  collection; the stall timeout bounds genuinely wedged sessions.
+- **Non-blocking.** `submit` returns after worktree provisioning and two fast
+  HTTP calls. Only a compact `JobResult` (summary, files changed, duration)
+  reaches the bridge; the raw conversation stays in OpenCode.
 - **Failure semantics.**
-  - Assistant `info.error` of any kind → job `FAILED` with `Name: message`.
-  - `MessageAbortedError` → cancelled finish → bridge moves
-    `CANCEL_REQUESTED → CANCELLED` (worker-confirmed cancellation).
-  - Connection loss during the watch → job `FAILED` ("connection error").
+  - Assistant `info.error` → job `FAILED` with `Name: message`.
+  - `MessageAbortedError` → cancelled finish → `CANCEL_REQUESTED →
+    CANCELLED` (worker-confirmed).
+  - Connection loss during the watch → job `FAILED` ("opencode connection
+    error: ..."); the worker's availability flipping is left to the health
+    monitor.
   - Server unreachable at submit → `WorkerUnavailableError`; the scheduler
-    fails that dispatch or keeps the job queued (auto-pick path).
-- **Availability.** `is_available()` is a cached value updated by a background
-  health probe (`GET /global/health`, 15s interval) and by request failures.
-  The probe is synchronous-free by contract: it never blocks MCP handlers.
+    fails that dispatch or keeps the job queued.
+  - Session creation failure (e.g. 500) → job `FAILED`; **no worktree is left
+    behind** (the session is only created after the worktree succeeds, and a
+    failed submit fails the job explicitly).
+- **Availability.** `is_available()` is cached, updated by a background health
+  probe (`GET /global/health`) and by request failures; it never blocks MCP
+  handlers.
 - **Shutdown.** Cancels watchers and the health task, closes the HTTP client.
-  Bridge-side restart recovery is unchanged: jobs RUNNING at restart are
-  marked FAILED (OpenCode sessions may outlive the bridge — see §4).
+  Bridge restart recovery: reconcile → recover → dispatch (§6).
 
 ## 3. Configuration
 
-Workers are declared in `config/workers.yaml` like any other worker; the
-adapter-specific settings live under `metadata.opencode` (the only place a
-server URL may appear):
+### Registry (`config/workers.yaml`)
 
 ```yaml
 workers:
-  - worker_id: thor128-opencode
-    machine: thor128
+  - worker_id: thor128-opencode-qwen4
+    machine: thor128                    # agent EXECUTION host
     worker_type: opencode-session
     adapter: opencode
     available: true
     metadata:
       opencode:
-        url: http://127.0.0.1:4097        # OpenCode server base URL
-        # username_env: OPENCODE_SERVER_USERNAME   # defaults shown
-        # password_env: OPENCODE_SERVER_PASSWORD
+        url: http://127.0.0.1:4098      # dedicated worker server (§4)
+        username_env: OPENCODE_BRIDGE_WORKER_USERNAME   # defaults: OPENCODE_SERVER_USERNAME/PASSWORD
+        password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
+        # poll_seconds: 1.0             # message-log poll interval
+        # quiet_seconds: 5.0            # settle window after last completion
+        # stall_timeout: 900.0          # max silence before FAILED
+      worktree:
+        root: /home/nmc220/.local/share/agent-bridge/worktrees
+        # base: main                    # optional; default = repo's HEAD
 ```
 
-Credentials come from environment variables of the *bridge process*, never
-from this file. The shipped registry keeps the mock workers unchanged; the
-opencode entry above is an example to enable at deployment time.
+`metadata.worktree.root` is required for the OpenCode adapter (else
+`ConfigError` at startup); `base` must be a string if given. Credentials come
+from the **bridge process environment**, never from this file. The distinct
+`OPENCODE_BRIDGE_WORKER_*` names avoid clashing with the primary server's
+`OPENCODE_SERVER_*` when both are configured in one environment.
 
-## 4. Remaining work before connecting the first real worker
+### Bridge process credentials
 
-1. **Dedicated server instance (recommended).** The primary OpenCode session
-   on thor128 (port 4097) manages this repository. For worker traffic, run a
-   separate `opencode serve` instance (its own port, its own auth env vars,
-   ideally its own config directory) so bridge jobs never interleave with the
-   primary session. Nothing in the adapter requires this, but it isolates
-   load, configuration, and session listings.
-2. **Auth provisioning.** Set `OPENCODE_SERVER_USERNAME`/`OPENCODE_SERVER_PASSWORD`
-   (or the overridden names) in the bridge process environment for each
-   worker's server.
-3. **Working-directory policy.** Phase 2A runs sessions directly in
-   `job.repo_path`. Before real use on a shared repo, decide the isolation
-   model: per-job clones or `POST /experimental/worktree` worktrees (Phase
-   2B), plus the safety rules from the architecture doc (never auto-merge,
-   never overwrite user changes).
-4. **Orphaned sessions.** If the bridge restarts, RUNNING jobs are failed but
-   their OpenCode sessions may still be running. Phase 2A does not reconcile
-   them; an operator (or a future cleanup pass using session metadata
-   `bridge_job_id`) should abort orphans.
-5. **Long-running jobs.** `wait` uses a 6-hour ceiling; jobs expected to run
-   longer need a different completion mechanism (e.g. the `session.execution.*`
-   event stream).
-6. **Permissions.** OpenCode sessions may raise permission requests (tool
-   approvals). Phase 2A does not answer them; either configure the worker
-   server's permission ruleset to non-interactive policies for bridge work,
-   or add permission handling in Phase 2B.
-7. **Multi-machine workers.** Connecting orin/thor workers means running an
-   OpenCode server (or an SSH/tunnel path to one) on each execution machine
-   and adding a registry entry — no code changes.
+`~/.config/agent-bridge/bridge.env` (chmod 600):
 
-## 5. Testing approach
+```sh
+OPENCODE_BRIDGE_WORKER_USERNAME=agent-bridge-worker
+OPENCODE_BRIDGE_WORKER_PASSWORD=<generated secret>
+```
 
-`tests/fake_opencode.py` is a scriptable stdlib fake of the verified API
-subset (health, session create, prompt_async, status, wait, message, diff,
-abort, basic auth, connection drop, hang/error/success completion modes).
-`tests/test_opencode_adapter.py` (19 tests) covers session creation, task
-submission, successful completion, failed execution, interruption,
-connection loss, health/availability transitions, shutdown, restart recovery,
-session-id ↔ job-id mapping, and service-level integration. No test touches a
-real OpenCode server or the primary session.
+Start the bridge through `scripts/run-bridge.sh`, which sources that file
+(override with `AGENT_BRIDGE_ENV_FILE`) and execs
+`.venv/bin/agent-bridge "$@"`.
+
+## 4. Dedicated worker server (deployment)
+
+Bridge jobs must never interleave with the primary OpenCode session (port
+4097, which manages this repository). A **dedicated** `opencode serve` runs
+with fully isolated XDG directories and its own credentials, managed by a
+systemd user unit:
+
+| Piece | Path |
+| --- | --- |
+| Unit | `~/.config/systemd/user/agent-bridge-opencode-worker.service` |
+| Server config | `~/.config/agent-bridge-worker/opencode/opencode.json` |
+| Data / state / cache | `~/.local/share/agent-bridge-worker`, `~/.local/state/agent-bridge-worker`, `~/.cache/agent-bridge-worker` |
+| Server credentials | `~/.config/agent-bridge/worker-serve.env` (chmod 600): `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD` |
+
+Unit essentials:
+
+```ini
+[Service]
+WorkingDirectory=/home/nmc220
+Environment=XDG_CONFIG_HOME=/home/nmc220/.config/agent-bridge-worker
+Environment=XDG_DATA_HOME=/home/nmc220/.local/share/agent-bridge-worker
+Environment=XDG_STATE_HOME=/home/nmc220/.local/state/agent-bridge-worker
+Environment=XDG_CACHE_HOME=/home/nmc220/.cache/agent-bridge-worker
+Environment=OPENCODE_DISABLE_AUTOUPDATE=true
+EnvironmentFile=/home/nmc220/.config/agent-bridge/worker-serve.env
+ExecStart=/home/nmc220/.opencode/bin/opencode serve --hostname 127.0.0.1 --port 4098
+Restart=always
+RestartSec=5
+```
+
+Worker model config (`.../agent-bridge-worker/opencode/opencode.json`):
+`model: "thor2/qwen4-35b-a3b"`, provider `thor2` = `@ai-sdk/openai-compatible`
+with `baseURL: "http://127.0.0.1:8082/v1"` (the llama-swap endpoint on
+thor128-2 — **inference only**; no OpenCode, repo, or bridge runs there),
+`permission: {"*": "allow"}` (non-interactive; bridge jobs cannot answer
+permission prompts).
+
+Exact commands:
+
+```bash
+# lifecycle
+systemctl --user status agent-bridge-opencode-worker
+systemctl --user restart agent-bridge-opencode-worker
+systemctl --user stop agent-bridge-opencode-worker
+systemctl --user start agent-bridge-opencode-worker
+
+# health / inspection (credentials from worker-serve.env)
+set -a; . ~/.config/agent-bridge/worker-serve.env; set +a
+curl -su "$OPENCODE_SERVER_USERNAME:$OPENCODE_SERVER_PASSWORD" \
+  http://127.0.0.1:4098/global/health
+curl -su "$OPENCODE_SERVER_USERNAME:$OPENCODE_SERVER_PASSWORD" \
+  "http://127.0.0.1:4098/api/session?limit=20"
+
+# logs
+journalctl --user -u agent-bridge-opencode-worker -f
+tail -f ~/.local/share/agent-bridge-worker/opencode/log/*.log
+```
+
+The primary instance (`~/.config/systemd/user/opencode-serve.service`, port
+4097, `OPENCODE_SERVER_*` env) must not be modified for bridge work; the two
+servers share nothing but the host.
+
+## 5. Worktree lifecycle and mapping
+
+`src/agent_bridge/worktrees.py` (`WorktreeManager`) — adapter-independent,
+backed by the `worktrees` SQLite table:
+
+- **Layout**: `<root>/<repo-name>-<sha1-of-repo-path[:8]>/<job_id>` on branch
+  `agent-bridge/<job_id>`, created from `base` (default: the repo's clean
+  HEAD). Per-repo namespacing keeps multiple target repos separate.
+- **Preconditions enforced before any session exists**: path must be a git
+  repository; the working tree must be **clean** (untracked files included —
+  a dirty repo fails the job explicitly); branch must not already exist;
+  `job_id` must match `[A-Za-z0-9][A-Za-z0-9._-]*`; the worktree root may not
+  live inside the target repo.
+- **Idempotent per job**: re-dispatching a job reuses its worktree; a missing
+  directory is an error, never a silent recreate.
+- **Preserved** after COMPLETED / FAILED / CANCELLED. `remove(job_id)`
+  refuses a dirty worktree without `force`, prunes gracefully when the
+  directory is already gone, and **never deletes branches** (the human merges
+  or discards).
+- **Mapping** (three independent links, so any side can be inspected from any
+  other):
+  - job → session: `job_logs` line `opencode session <sid> created`;
+    session `metadata.bridge_job_id`; session title `agent-bridge <job_id>`
+    (the title is what startup reconciliation matches on, since
+    `GET /api/session` items carry no metadata).
+  - job → worktree: `worktrees` table row; job log `worktree ready at <path>
+    (branch <branch>)`.
+  - session → worktree: the session's `directory` (created with
+    `?directory=<worktree path>`).
+
+Inspect / cleanup commands:
+
+```bash
+DB=data/agent_bridge.db     # bridge database for the deployment
+
+# job -> worktree mapping
+sqlite3 "$DB" "SELECT job_id, path, branch, base, removed_at FROM worktrees;"
+
+# what the target repo knows about bridge branches/worktrees
+git -C <repo_path> worktree list
+git -C <repo_path> branch --list 'agent-bridge/*'
+
+# review a finished job's changes
+git -C <worktree path> status
+git -C <worktree path> diff main...HEAD    # or: git -C <worktree> log --oneline
+
+# remove a worktree after review (branch is preserved)
+#   via python: WorktreeManager(store=...).remove(job_id, force=True)
+git -C <repo_path> worktree remove --force <worktree path>
+git -C <repo_path> branch -D agent-bridge/<job_id>   # only when discarding
+```
+
+## 6. Recovery and reconciliation
+
+`BridgeService.startup()` runs, in order:
+
+1. **Reconcile** (per adapter, per-adapter try/except): collect job ids not
+   in a terminal state; for OpenCode, `GET /api/session?limit=200`, match
+   titles `agent-bridge <job_id>`, then check message-log liveness — a
+   session whose assistant turns are not all completed, or that has no
+   messages at all, is aborted (`POST /session/{sid}/abort`).
+2. **Recover**: `RUNNING` → `FAILED` ("interrupted by server restart; work
+   lost, re-submit the task"); `ASSIGNED` → `QUEUED`.
+3. **Dispatch** queued jobs.
+
+The summary (`{"reconciled", "recovered", "dispatched"}`) is logged at startup.
+
+**Known limitations (deliberate, documented):**
+
+- Reconciliation is **best effort**: the session list can lag session
+  creation by minutes, and title matching only finds sessions the adapter
+  itself created. An orphan may occasionally be missed; the job-state
+  recovery is the authoritative part and always runs.
+- Between a bridge crash and the next startup, an orphaned OpenCode loop
+  keeps running (it finishes on its own or is aborted at the next startup).
+- Reconcile aborts sessions whose turns are not all completed — including one
+  that *just* finished its final turn but whose completion hadn't been
+  collected. The job is failed either way; re-submitting is the contract.
+- Uncertain jobs are **never silently marked**: every failure path produces
+  an explicit error message on the job (`worker unavailable`, `connection
+  error`, `Name: message` from the assistant, stall timeout, or the restart
+  message above).
+
+## 7. Testing
+
+- `tests/fake_opencode.py` — scriptable stdlib fake of the *empirical* API
+  subset: real `wait` semantics (404/503/204), `drop_on_message` (connection
+  loss mid-poll), `fail_session_creation`, hang/error/text completion modes,
+  basic auth, health flips, `GET /api/session` in the real `{data, cursor}`
+  shape. (`fake.stop()` alone does **not** simulate a dead server: orphaned
+  daemon handler threads keep serving established keep-alive connections —
+  hence the explicit switch.)
+- `tests/test_opencode_adapter.py` (30 tests) — session creation/mapping,
+  submission, completion (including fast completion and placeholder
+  mid-flight guards), worker errors, abort/cancel, connection loss, stall
+  timeout, health/availability, shutdown, restart recovery, reconcile
+  (title matching, liveness inference, metadata-only sessions ignored),
+  worktree config validation, service integration.
+- `tests/test_worktrees.py` (17 tests) — real temp git repos: isolated
+  creation, base override, dirty/untracked refusal, existing-branch refusal,
+  invalid job ids, root-inside-repo refusal, re-dispatch reuse, distinct
+  worktrees per job, removal semantics (force, prune, branch preservation).
+- `scripts/e2e_opencode_real.py` — **real** end-to-end harness: drives the
+  MCP stdio interface (via `scripts/run-bridge.sh`) against a disposable repo
+  and the live dedicated worker server. Scenarios: success (immediate job
+  id, worktree, real Qwen4 work, files changed, independent test re-run in
+  the worktree, primary repo untouched), cancellation (worktree preserved),
+  worker-server outage mid-job (explicit FAILED + clean dispatch failure
+  during the outage + restart), and bridge SIGKILL mid-job (restart →
+  explicit FAILED + orphan session reconciled). Takes several minutes per
+  scenario because inference is slow; never touches the primary session or
+  non-disposable repos.

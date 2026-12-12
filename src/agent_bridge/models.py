@@ -176,3 +176,20 @@ class JobLogRecord(BaseModel):
     ts: str
     level: str
     message: str
+
+
+class WorktreeInfo(BaseModel):
+    """An isolated git worktree assigned to a delegated job.
+
+    Stored against the bridge job so worktrees can be inspected, reviewed,
+    and explicitly cleaned up later. The manager never deletes branches and
+    never merges them.
+    """
+
+    job_id: str
+    repo_path: str
+    branch: str
+    path: str
+    base: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now)
+    removed_at: Optional[str] = None
