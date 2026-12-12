@@ -12,6 +12,11 @@ import logging
 from typing import Any, Optional
 
 from .adapters.base import WorkerAdapter
+from .adapters.opencode import (
+    DEFAULT_PASSWORD_ENV,
+    DEFAULT_USERNAME_ENV,
+    OpenCodeAdapter,
+)
 from .config import BridgeConfig, ConfigError, load_workers
 from .jobs import JobManager
 from .models import (
@@ -162,8 +167,27 @@ class BridgeService:
                 on_event=self._on_event,
                 on_finish=self._on_finish,
             )
+        if worker.adapter == "opencode":
+            return self._build_opencode_adapter(worker)
         raise ConfigError(
             f"unsupported adapter {worker.adapter!r} for worker {worker.worker_id!r}"
+        )
+
+    def _build_opencode_adapter(self, worker: WorkerConfig) -> WorkerAdapter:
+        opts = (worker.metadata or {}).get("opencode") or {}
+        url = opts.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ConfigError(
+                f"worker {worker.worker_id!r}: adapter 'opencode' requires "
+                "metadata.opencode.url (the OpenCode server base URL)"
+            )
+        return OpenCodeAdapter(
+            worker.worker_id,
+            url=url,
+            username_env=opts.get("username_env", DEFAULT_USERNAME_ENV),
+            password_env=opts.get("password_env", DEFAULT_PASSWORD_ENV),
+            on_event=self._on_event,
+            on_finish=self._on_finish,
         )
 
     # -------------------------------------------------------------- callbacks

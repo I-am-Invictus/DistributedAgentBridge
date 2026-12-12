@@ -50,7 +50,7 @@ workers:
     machine: thor128-2          # agent EXECUTION host
     worker_type: remote-model
     model: qwen4-35b-a3b
-    adapter: mock               # phase 1: mock only
+    adapter: mock               # "mock" or "opencode" (see docs)
     available: true
 ```
 
@@ -65,12 +65,22 @@ environment may differ from its execution environment). See
 .venv/bin/pytest
 ```
 
-## Phase 1 scope
+## Scope
 
-- Mock worker adapter only (real coding-agent adapters come later).
+**Phase 1 (foundation):**
+
 - Dispatch happens on submit and at startup recovery; there is no background
   dispatcher loop yet.
 - Crash recovery: jobs RUNNING at restart are marked FAILED (work lost); jobs
   ASSIGNED but not started are requeued and re-dispatched.
 - Single SQLite database; no multi-machine scheduling or remote worker
   networking yet.
+
+**Phase 2A (OpenCode adapter):**
+
+- `OpenCodeAdapter` drives real OpenCode servers (`opencode serve`) over their
+  HTTP API: one independent session per job, async submission,
+  server-confirmed cancellation, health-based availability. Mock workers are
+  unchanged and remain the default. See
+  [docs/opencode-adapter.md](docs/opencode-adapter.md) for the verified API
+  surface, configuration, and what remains before connecting a real worker.

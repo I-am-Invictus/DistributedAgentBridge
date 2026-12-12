@@ -139,6 +139,7 @@ Terminal states (`COMPLETED`, `FAILED`, `CANCELLED`) have no outgoing edges;
 | `config.py` | YAML registry loader (the only hostname entry point) |
 | `worker.py` | `MockWorker`: local stand-in for a real coding agent |
 | `adapters/base.py` | `WorkerAdapter` contract + `WorkerUnavailableError` |
+| `adapters/opencode.py` | `OpenCodeAdapter`: drives real OpenCode servers (Phase 2A) |
 
 Deviation from the original plan: `config.py` and `service.py` were added as
 separate modules to keep MCP presentation (`server.py`) cleanly separated from
@@ -154,8 +155,10 @@ never leave orphan QUEUED jobs behind.
 
 ## 8. Phase 1 limitations (known, deliberate)
 
-1. **Mock adapter only.** Real coding-agent adapters (remote OpenCode, etc.)
-   are phase 2+. The `WorkerAdapter` contract is the extension seam.
+1. **Mock adapter only** *(at Phase 1; since superseded in part)*. Real
+   coding-agent adapters were planned as phase 2+. The `WorkerAdapter`
+   contract is the extension seam — and Phase 2A added the first real one:
+   `OpenCodeAdapter` (see [opencode-adapter.md](opencode-adapter.md)).
 2. **No background dispatcher loop.** Dispatch happens on submit and at
    startup recovery. A job queued while all workers are unavailable stays
    QUEUED until the next submit/restart triggers a dispatch attempt.
@@ -164,10 +167,12 @@ never leave orphan QUEUED jobs behind.
    worker networking, no authentication/transport security yet.
 5. **Cooperative cancellation.** The bridge requests; the worker confirms. A
    non-cooperating worker would need an external kill mechanism (future
-   adapters must define one).
+   adapters must define one). The OpenCode adapter uses the server's abort
+   endpoint, which is cooperative.
 6. **Git safety is out of scope for phase 1.** The planned model — worktrees
    per job, never auto-merge, never overwrite user changes — belongs to the
-   real-adapter phase.
+   real-adapter phase. (OpenCode worktree support exists server-side but is
+   intentionally not wired up yet; see opencode-adapter.md §4.)
 
 ## 9. Extending: adding a real worker
 
@@ -179,3 +184,8 @@ never leave orphan QUEUED jobs behind.
    `SUPPORTED_ADAPTERS` in `config.py`.
 
 No core logic changes. The orchestrator sees the same five tools either way.
+
+This exact process produced the Phase 2A **OpenCode adapter**
+(`adapters/opencode.py`, `SUPPORTED_ADAPTERS = ("mock", "opencode")`,
+`_build_opencode_adapter` reading `metadata.opencode.url`): a worked reference
+for any future backend. See [opencode-adapter.md](opencode-adapter.md).

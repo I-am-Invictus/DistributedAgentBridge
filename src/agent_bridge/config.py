@@ -28,7 +28,7 @@ import yaml
 
 from .models import WorkerConfig
 
-SUPPORTED_ADAPTERS: tuple[str, ...] = ("mock",)
+SUPPORTED_ADAPTERS: tuple[str, ...] = ("mock", "opencode")
 
 _DEFAULT_MOCK_DELAY_SECONDS = 2.0
 

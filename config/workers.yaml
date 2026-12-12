@@ -34,3 +34,18 @@ workers:
     model: qwen4-35b-a3b
     adapter: mock
     available: false
+
+# Example: real OpenCode worker (Phase 2A adapter). Enable at deployment time
+# by uncommenting and pointing `url` at a dedicated `opencode serve` instance.
+# Credentials come from the bridge process environment
+# (OPENCODE_SERVER_USERNAME / OPENCODE_SERVER_PASSWORD by default), never here.
+# See docs/opencode-adapter.md.
+#
+#  - worker_id: thor128-opencode
+#    machine: thor128
+#    worker_type: opencode-session
+#    adapter: opencode
+#    available: true
+#    metadata:
+#      opencode:
+#        url: http://127.0.0.1:4097
