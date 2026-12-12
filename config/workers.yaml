@@ -1,0 +1,36 @@
+# DistributedAgentBridge worker registry.
+#
+# This file is the ONLY place hostnames, model names, and inference endpoints
+# may appear. Core code is model-agnostic and deployment-agnostic.
+#
+#   machine            agent EXECUTION host (where the coding agent runs)
+#   inference_endpoint opaque model-inference metadata the bridge never
+#                      dereferences; inference infrastructure is a separate
+#                      concept from agent execution (intentionally omitted
+#                      here -- see docs/architecture.md)
+#   adapter            execution backend implementation (phase 1: "mock")
+
+mock:
+  delay_seconds: 2.0
+
+workers:
+  - worker_id: thor128-2-qwen4
+    machine: thor128-2
+    worker_type: remote-model
+    model: qwen4-35b-a3b
+    adapter: mock
+    available: true
+
+  - worker_id: orin-1-qwen4
+    machine: orin-1
+    worker_type: remote-model
+    model: qwen4-35b-a3b
+    adapter: mock
+    available: false
+
+  - worker_id: orin-2-qwen4
+    machine: orin-2
+    worker_type: remote-model
+    model: qwen4-35b-a3b
+    adapter: mock
+    available: false
