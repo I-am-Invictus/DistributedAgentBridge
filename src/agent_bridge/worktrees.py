@@ -107,7 +107,7 @@ class WorktreeManager:
             repo_path=toplevel,
             branch=branch,
             path=path,
-            base=self._base,
+            base=base_ref,
         )
         if self._store is not None:
             self._store.insert_worktree(info)
@@ -222,10 +222,16 @@ class WorktreeManager:
         return result.returncode == 0
 
     def _resolve_base(self, toplevel: str) -> str:
-        if self._base is None:
-            return "HEAD"
+        """Resolve the configured base (default: HEAD) to an immutable commit
+        SHA.
+
+        Storing a literal ``HEAD`` or a moving ref would make the recorded
+        base useless for review: ``git diff <base>..<branch>`` must diff
+        against the exact commit the worktree was created from.
+        """
+        ref = self._base or "HEAD"
         result = subprocess.run(
-            ["git", "-C", toplevel, "rev-parse", "--verify", f"{self._base}^{{commit}}"],
+            ["git", "-C", toplevel, "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
             text=True,
         )
@@ -234,7 +240,7 @@ class WorktreeManager:
                 f"configured base {self._base!r} does not resolve to a commit "
                 f"in {toplevel}"
             )
-        return self._base
+        return result.stdout.strip()
 
     @staticmethod
     def _validate_job_id(job_id: str) -> None:

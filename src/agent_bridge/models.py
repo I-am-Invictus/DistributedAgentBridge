@@ -151,6 +151,10 @@ class JobStatusResponse(BaseModel):
     error: Optional[str] = None
     status_message: Optional[str] = None
     is_terminal: bool
+    #: Isolated git worktree for this job (workers that use one), with the
+    #: branch and resolved base commit needed to review and integrate the
+    #: work explicitly. ``None`` when the job has no worktree (yet).
+    worktree: Optional[WorktreeInfo] = None
 
 
 class JobResultResponse(BaseModel):
@@ -159,6 +163,8 @@ class JobResultResponse(BaseModel):
     result: Optional[JobResult] = None
     error: Optional[str] = None
     status_message: Optional[str] = None
+    #: Worktree mapping for review/integration (see :class:`JobStatusResponse`).
+    worktree: Optional[WorktreeInfo] = None
 
 
 class CancelResponse(BaseModel):
@@ -190,6 +196,8 @@ class WorktreeInfo(BaseModel):
     repo_path: str
     branch: str
     path: str
+    #: The base commit/ref the worktree was created from (resolved at
+    #: creation), so reviewers can diff exactly the worker's changes.
     base: Optional[str] = None
     created_at: str = Field(default_factory=utc_now)
     removed_at: Optional[str] = None

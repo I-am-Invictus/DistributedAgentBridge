@@ -8,7 +8,9 @@ network-related itself.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from typing import Any, Optional
 
 from .adapters.base import WorkerAdapter
@@ -30,6 +32,7 @@ from .models import (
     JobStatusResponse,
     WorkerConfig,
     WorkerListResponse,
+    utc_now,
 )
 from .scheduler import Scheduler
 from .storage import JobStore
@@ -43,6 +46,7 @@ class BridgeService:
     """Owns the job store and scheduler; exposes coarse-grained operations."""
 
     def __init__(self, db_path: str, config_path: str) -> None:
+        self._db_path = str(db_path)
         self._store = JobStore(db_path)
         self._manager = JobManager(self._store)
         self._scheduler = Scheduler(self._manager)
@@ -51,7 +55,7 @@ class BridgeService:
             adapter = self._build_adapter(worker)
             self._scheduler.register(worker, adapter)
 
-    # ------------------------------------------------------------ accessors
+    # -------------------------------------------------------------- accessors
 
     @property
     def manager(self) -> JobManager:
@@ -65,10 +69,85 @@ class BridgeService:
     def config(self) -> BridgeConfig:
         return self._config
 
+    @property
+    def lease_path(self) -> str:
+        """File claiming startup-recovery ownership for this database."""
+        return self._db_path + ".lease"
+
+    # ------------------------------------------------------------ bridge lease
+
+    def _read_lease(self) -> Optional[dict[str, Any]]:
+        try:
+            with open(self.lease_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _pid_alive(pid: Any) -> bool:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True  # exists, but owned by another user
+        except (OSError, ValueError, TypeError):
+            return False
+        return True
+
+    def _write_lease(self) -> None:
+        payload = json.dumps({"pid": os.getpid(), "started_at": utc_now()})
+        tmp = self.lease_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp, self.lease_path)
+        except OSError:
+            logger.warning("could not write bridge lease %s", self.lease_path)
+
+    def _release_lease(self) -> None:
+        lease = self._read_lease()
+        if lease is not None and lease.get("pid") == os.getpid():
+            try:
+                os.remove(self.lease_path)
+            except OSError:
+                pass
+
     # ------------------------------------------------------------- lifecycle
 
     async def startup(self) -> dict[str, Any]:
-        """Reconcile orphans, apply crash recovery, dispatch QUEUED jobs."""
+        """Reconcile orphans, apply crash recovery, dispatch QUEUED jobs.
+
+        Recovery ownership is claimed through a lease file next to the
+        database (``<db>.lease`` holding the owning pid). When another *live*
+        bridge process owns the lease, this process skips recovery entirely
+        and serves read-only: reconciling or failing jobs that the owning
+        bridge is actively watching would abort live worker sessions. A lease
+        held by a dead pid (crashed bridge) is taken over. Two services in
+        the *same* process share ownership (lease pid == own pid).
+        """
+        lease = self._read_lease()
+        if lease is not None:
+            owner = lease.get("pid")
+            if (
+                isinstance(owner, int)
+                and owner != os.getpid()
+                and self._pid_alive(owner)
+            ):
+                logger.info(
+                    "bridge startup: live bridge (pid %s) owns recovery for %s; "
+                    "skipping reconcile/recover/dispatch",
+                    owner,
+                    self._db_path,
+                )
+                return {
+                    "reconciled": 0,
+                    "recovered": 0,
+                    "dispatched": 0,
+                    "skipped": f"live bridge pid {owner}",
+                }
+        self._write_lease()
         stale = {
             job.job_id
             for job in self._manager.list_jobs()
@@ -91,6 +170,7 @@ class BridgeService:
         }
 
     async def shutdown(self) -> None:
+        self._release_lease()
         await self._scheduler.shutdown()
         self._store.close()
 
@@ -147,6 +227,7 @@ class BridgeService:
             error=job.error,
             status_message=job.status_message,
             is_terminal=job.state in TERMINAL_STATES,
+            worktree=self._store.get_worktree(job_id),
         )
 
     async def job_result(self, job_id: str) -> JobResultResponse:
@@ -158,6 +239,7 @@ class BridgeService:
             result=result,
             error=job.error,
             status_message=job.status_message,
+            worktree=self._store.get_worktree(job_id),
         )
 
     async def cancel_job(self, job_id: str) -> CancelResponse:

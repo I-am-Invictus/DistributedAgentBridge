@@ -108,7 +108,11 @@ OpenCodeAdapter.reconcile(job_ids)               # startup, best effort
 Key properties:
 
 - **Isolation.** One session per job, running inside the job's own git
-  worktree (§5), never the user's checkout.
+  worktree (§5), never the user's checkout. `worker_status` and
+  `worker_result` expose the worktree as a structured block (`path`,
+  `branch`, resolved `base` commit) so the orchestrator can review and
+  integrate the branch with git-native commands — the bridge itself never
+  merges, pushes, or deletes (§5; [orchestration.md](orchestration.md)).
 - **Message-derived completion.** No reliance on `/session/status`, `wait`,
   SSE, or `active` — all empirically dead on 1.18.27. The watcher's settle
   rule (all assistant turns completed + newest has text/error + quiet window)
@@ -306,6 +310,13 @@ git -C <repo_path> branch -D agent-bridge/<job_id>   # only when discarding
 3. **Dispatch** queued jobs.
 
 The summary (`{"reconciled", "recovered", "dispatched"}`) is logged at startup.
+Recovery ownership is guarded by a **lease** (`<db>.lease`, holding the
+owner pid): a second bridge process that starts while another live bridge
+owns the database skips reconcile/recover/dispatch and serves read-only, so
+it cannot abort sessions the owner is actively watching. A lease with a dead
+pid is taken over at the next startup; a clean shutdown releases it. If a
+bridge died hard and a later one refuses to recover, verify the pid
+(`kill -0 <pid>`) and remove the lease file.
 
 **Known limitations (deliberate, documented):**
 
@@ -352,3 +363,11 @@ The summary (`{"reconciled", "recovered", "dispatched"}`) is logged at startup.
   explicit FAILED + orphan session reconciled). Takes several minutes per
   scenario because inference is slow; never touches the primary session or
   non-disposable repos.
+- `scripts/e2e_concurrent_real.py` — **Phase 2C** real harness for primary
+  agent orchestration: concurrent development (worker implements a geometry
+  module + tests while the primary implements packaging/docs, then scope
+  check, independent test run, explicit merge, combined tests), merge
+  conflict resolution keeping both sides, worker failure while the primary
+  keeps working, cancellation, MCP loss (bridge SIGKILL → fresh bridge takes
+  over), and session restart (orphan reconciliation). Same preconditions
+  and safety rules as the script above.

@@ -94,10 +94,15 @@ are documented in [docs/opencode-adapter.md](docs/opencode-adapter.md).
 ```bash
 .venv/bin/pytest                # hermetic; no real server needed
 
-# real end-to-end run against a live dedicated worker server (needs the
-# deployment from docs/opencode-adapter.md §4; takes several minutes per
-# scenario because inference is slow):
+# real single-job E2E against the live dedicated worker server (needs the
+# deployment from docs/opencode-adapter.md §4; several minutes per scenario
+# because inference is slow):
 .venv/bin/python scripts/e2e_opencode_real.py
+
+# Phase 2C concurrency/failure E2E (same preconditions; drives the full
+# delegate -> parallel work -> review -> integrate loop plus the failure
+# scenarios):
+.venv/bin/python scripts/e2e_concurrent_real.py
 ```
 
 ## Scope
@@ -137,3 +142,25 @@ are documented in [docs/opencode-adapter.md](docs/opencode-adapter.md).
   convention) and aborted before job-state recovery.
 - Verified end to end by `scripts/e2e_opencode_real.py` against the live
   worker: success, cancellation, server outage, and bridge-crash recovery.
+
+**Phase 2C (primary-agent orchestration):**
+
+- The primary OpenCode instance registers the bridge as an MCP **stdio**
+  server (`mcp.servers.agent-bridge` in `~/.config/opencode/opencode.jsonc`,
+  launched via `scripts/run-bridge.sh`); the primary agent calls the worker
+  tools directly and the user only ever talks to one agent.
+- **Orchestration instructions** for the primary agent:
+  [docs/orchestration.md](docs/orchestration.md) (canonical), summarized in
+  the repo `AGENTS.md` and the global `~/.config/opencode/AGENTS.md`.
+- `worker_status`/`worker_result` now return a structured **`worktree`**
+  block (`path`, `branch`, resolved `base` commit) so the primary agent can
+  review diffs, run tests in the worktree, and integrate **explicitly** with
+  git-native commands. The bridge never merges, pushes, or deletes.
+- **Recovery lease** (`<db>.lease`): only one live bridge process owns
+  startup recovery (reconcile/recover/dispatch) per database; a second live
+  bridge serves read-only instead of aborting jobs the owner is watching. A
+  lease with a dead pid is taken over automatically.
+- Verified by `scripts/e2e_concurrent_real.py`: concurrent development
+  (worker implements a module while the primary implements packaging/docs,
+  then reviewed merge + combined tests), merge conflicts, worker failure,
+  cancellation, MCP loss, and session restart — all against the live worker.

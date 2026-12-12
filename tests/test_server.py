@@ -1,9 +1,13 @@
 import asyncio
+import json
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from agent_bridge.models import JobState
+from agent_bridge.models import JobState, WorktreeInfo
 from agent_bridge.server import create_server
 from agent_bridge.service import BridgeService
 
@@ -157,3 +161,102 @@ async def test_restart_recovers_and_redispatches(tmp_path):
     assert summary["dispatched"] == 1
     assert second.manager.get_job(job.job_id).state is JobState.RUNNING
     await second.shutdown()
+
+# ------------------------------------------------- worktree info + lease guard
+
+
+def _dead_pid() -> int:
+    """A pid that is (almost certainly) reaped and dead."""
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+async def test_status_and_result_carry_worktree_info(tmp_path):
+    config_path = tmp_path / "workers.yaml"
+    config_path.write_text(CONFIG)
+    svc = BridgeService(str(tmp_path / "jobs.db"), str(config_path))
+    try:
+        job = svc.manager.create_job("t", "/r", worker_id="w1")
+        status = await svc.job_status(job.job_id)
+        assert status.worktree is None
+
+        svc._store.insert_worktree(
+            WorktreeInfo(
+                job_id=job.job_id,
+                repo_path="/r",
+                branch="agent-bridge/job-x",
+                path="/wt/job-x",
+                base="abc1234",
+            )
+        )
+        status = await svc.job_status(job.job_id)
+        assert status.worktree is not None
+        assert status.worktree.path == "/wt/job-x"
+        assert status.worktree.branch == "agent-bridge/job-x"
+        assert status.worktree.base == "abc1234"
+
+        result = await svc.job_result(job.job_id)
+        assert result.worktree is not None
+        assert result.worktree.job_id == job.job_id
+        assert result.worktree.repo_path == "/r"
+    finally:
+        await svc.shutdown()
+
+
+async def test_startup_skipped_while_foreign_bridge_alive(tmp_path):
+    config_path = tmp_path / "workers.yaml"
+    config_path.write_text(CONFIG)
+    db_path = str(tmp_path / "jobs.db")
+
+    owner = BridgeService(db_path, str(config_path))
+    try:
+        job = owner.manager.create_job("t", "/r", worker_id="w1")
+        owner.manager.assign_worker(job.job_id, "w1")
+        owner.manager.mark_running(job.job_id)
+
+        # A *different live process* (this test's parent) owns the lease.
+        foreign = os.getppid()
+        Path(owner.lease_path).write_text(json.dumps({"pid": foreign}))
+
+        restarted = BridgeService(db_path, str(config_path))
+        try:
+            summary = await restarted.startup()
+            assert summary["reconciled"] == 0
+            assert summary["recovered"] == 0
+            assert summary["dispatched"] == 0
+            assert "skipped" in summary
+            # The owner's active job must not be failed or re-dispatched.
+            assert restarted.manager.get_job(job.job_id).state is JobState.RUNNING
+        finally:
+            # A non-owner shutdown must not remove the owner's lease.
+            await restarted.shutdown()
+        assert json.loads(Path(owner.lease_path).read_text())["pid"] == foreign
+    finally:
+        await owner.shutdown()
+
+
+async def test_startup_takes_over_when_lease_owner_dead(tmp_path):
+    config_path = tmp_path / "workers.yaml"
+    config_path.write_text(CONFIG)
+    db_path = str(tmp_path / "jobs.db")
+
+    svc = BridgeService(db_path, str(config_path))
+    job = svc.manager.create_job("t", "/r", worker_id="w1")
+    svc.manager.assign_worker(job.job_id, "w1")
+    svc.manager.mark_running(job.job_id)
+
+    Path(svc.lease_path).write_text(json.dumps({"pid": _dead_pid()}))
+
+    summary = await svc.startup()
+    assert "skipped" not in summary
+    assert summary["recovered"] == 1
+    recovered = svc.manager.get_job(job.job_id)
+    assert recovered.state is JobState.FAILED
+    assert "restart" in recovered.error
+    # The lease was taken over by this process...
+    assert json.loads(Path(svc.lease_path).read_text())["pid"] == os.getpid()
+
+    await svc.shutdown()
+    # ...and released on shutdown.
+    assert not Path(svc.lease_path).exists()
