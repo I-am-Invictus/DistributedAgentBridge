@@ -13,6 +13,7 @@ import threading
 from typing import Any, Optional
 
 from .models import (
+    EventRecord,
     Job,
     JobLogRecord,
     JobState,
@@ -59,6 +60,352 @@ CREATE TABLE IF NOT EXISTS worktrees (
 );
 """
 
+#: Phase 4B migration (user_version 1): durable task layer, event log, and
+#: additive ``jobs`` columns. All statements are additive — no existing table
+#: or column is altered or dropped. Idempotent under repeated execution and
+#: safe on fresh databases (the base ``_SCHEMA`` above runs first).
+_SCHEMA_V1_TABLES = """
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS milestones (
+    milestone_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    title TEXT NOT NULL,
+    plan_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(project_id),
+    milestone_id TEXT REFERENCES milestones(milestone_id),
+    title TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    attempts_used INTEGER NOT NULL DEFAULT 0,
+    authorized_files TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_deps (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    depends_on TEXT NOT NULL REFERENCES tasks(task_id),
+    on_event TEXT NOT NULL DEFAULT 'completed',
+    PRIMARY KEY (task_id, depends_on)
+);
+
+CREATE TABLE IF NOT EXISTS task_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_no INTEGER NOT NULL,
+    job_id TEXT,
+    state TEXT NOT NULL DEFAULT 'submitted',
+    error_class TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    ended_at TEXT,
+    UNIQUE (task_id, attempt_no)
+);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    review_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT,
+    reviewer TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    findings TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS integrations (
+    integration_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    status TEXT NOT NULL,
+    branch TEXT,
+    base TEXT,
+    merged_commit TEXT,
+    conflict_notes TEXT,
+    rejection_reason TEXT,
+    decided_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    project_id TEXT,
+    payload TEXT NOT NULL DEFAULT '{}',
+    severity TEXT NOT NULL DEFAULT 'info'
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_entity
+    ON events (entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events (kind);
+
+CREATE TABLE IF NOT EXISTS manager_state (
+    consumer TEXT PRIMARY KEY,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"""
+#: Note: ``idx_jobs_task_id`` is deliberately NOT in this script — the
+#: ``jobs.task_id`` column does not exist until the additive-column step
+#: below runs, and the index is created there instead.
+
+#: Additive ``jobs`` columns applied by the v1 migration. SQLite has no
+#: ``ADD COLUMN IF NOT EXISTS``, so each column is checked against
+#: ``table_info`` first — this keeps the migration replay-safe even after a
+#: partially applied attempt.
+_V1_JOB_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("error_class", "TEXT"),
+    ("task_id", "TEXT"),
+)
+
+#: Phase 4D migration (user_version 2): the local engineering-manager layer.
+#: All statements are additive — no existing table or column is altered or
+#: dropped. Idempotent under repeated execution (``IF NOT EXISTS``) and safe
+#: on fresh databases (the base ``_SCHEMA`` and the v1 script run first).
+#:
+#: * ``escalations`` — deduplicated escalation records (Phase 4A §10.4, §12.1).
+#:   Phase 4D *prepares* them (fingerprint, dedupe, deterministic severity);
+#:   principal-packet rendering and resolution stay in Phase 4E, so 4D only
+#:   ever writes ``status = 'open'``. The ``detail`` column is a compact JSON
+#:   handoff (deterministic signals + the manager's bounded ask) so 4E can
+#:   render a packet without re-deriving context; it never holds raw logs or
+#:   transcripts.
+#: * ``manager_batches`` — one row per delivered event batch, keyed by a
+#:   deterministic ``batch_id`` derived from the event range it covers.
+#: * ``manager_decisions`` — the structured decision applied for a batch.
+#:   ``batch_id`` is UNIQUE: a redelivered batch can never apply a second
+#:   decision (Phase 4A §8.4 idempotency).
+#: * ``metrics_counters`` — cost-first operational counters (§13.4), derived
+#:   deterministically from events and job rows (never from LLM inference).
+_SCHEMA_V2_TABLES = """
+CREATE TABLE IF NOT EXISTS escalations (
+    escalation_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    task_id TEXT REFERENCES tasks(task_id),
+    fingerprint TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    packet_path TEXT,
+    resolution_ref TEXT,
+    detail TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_escalations_open_fp
+    ON escalations (fingerprint) WHERE status != 'resolved';
+
+CREATE TABLE IF NOT EXISTS manager_batches (
+    batch_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    cursor_start INTEGER NOT NULL,
+    cursor_end INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'delivered',
+    created_at TEXT NOT NULL,
+    acked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS manager_decisions (
+    decision_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    rationale TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_manager_decisions_project
+    ON manager_decisions (project_id);
+
+CREATE TABLE IF NOT EXISTS metrics_counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"""
+
+#: Phase 4E migration (user_version 3): the principal-engineer interface and
+#: cost-first controls. All statements are additive — no existing table or
+#: column is altered or dropped. Idempotent under repeated execution
+#: (``IF NOT EXISTS``) and safe on fresh databases.
+#:
+#: * ``principal_packets`` — rendered principal-engineer packets (Phase 4A
+#:   §10.1, §12.1). ``status`` is ``rendered`` until a response is accepted;
+#:   ``request_json`` is the compact packet payload (never raw logs or
+#:   transcripts); ``fingerprint`` is the content hash responses must match.
+#: * ``principal_responses`` — one row per submitted response. ``packet_id``
+#:   is UNIQUE: a duplicate submission can never apply a second set of
+#:   decisions. ``validation`` records the boundary outcome (``accepted`` /
+#:   ``rejected``) and ``applied_json`` the decisions actually applied.
+#: * ``cost_policy`` — runtime cost-policy overrides (key/value), layered
+#:   over the registry's ``cost:`` section; persists across restarts.
+#: * ``cost_usage`` — append-only external-usage accounting. ``source``
+#:   distinguishes ``measured``, ``estimated``, and ``operator_reported``
+#:   values; unknown usage is recorded explicitly, never as zero.
+_SCHEMA_V3_TABLES = """
+CREATE TABLE IF NOT EXISTS principal_packets (
+    packet_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'rendered',
+    fingerprint TEXT NOT NULL,
+    path TEXT,
+    request_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    answered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_principal_packets_project
+    ON principal_packets (project_id);
+
+CREATE TABLE IF NOT EXISTS principal_responses (
+    response_id TEXT PRIMARY KEY,
+    packet_id TEXT NOT NULL UNIQUE REFERENCES principal_packets(packet_id),
+    response_json TEXT NOT NULL,
+    validation TEXT NOT NULL,
+    validation_reason TEXT,
+    applied_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cost_policy (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cost_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_key TEXT NOT NULL,
+    counter TEXT NOT NULL,
+    source TEXT NOT NULL,
+    amount REAL NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cost_usage_period
+    ON cost_usage (period_key, counter);
+"""
+
+#: Phase 4F.2: additive columns on ``integrations`` backing the safe Git
+#: integration executor (worker-result binding, target branch, review and
+#: authorization evidence, verification evidence, failure classification,
+#: and the pre-merge rollback reference).
+_V4_INTEGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("worker_commit", "TEXT"),
+    ("target_branch", "TEXT"),
+    ("review_ref", "TEXT"),
+    ("authorization", "TEXT"),
+    ("verification", "TEXT"),
+    ("failure_class", "TEXT"),
+    ("rollback_ref", "TEXT"),
+)
+
+#: Schema version this code implements. Databases recording a *higher*
+#: version were written by newer code and are rejected explicitly rather
+#: than risked on an unknown schema (Phase 4B brief §5).
+SCHEMA_VERSION = 4
+
+
+class SchemaVersionError(Exception):
+    """Raised when the database records a newer schema than this code."""
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(row[1] == column for row in rows)
+
+
+def _migrate(conn: sqlite3.Connection) -> int:
+    """Bring ``conn`` up to :data:`SCHEMA_VERSION`; return the final version.
+
+    Additive and forward-only. Replay-safe by construction: the version
+    guard makes re-running a no-op, table/index DDL uses ``IF NOT EXISTS``,
+    and the ``jobs`` columns are added only when missing. The whole
+    migration runs inside one transaction where SQLite's script semantics
+    allow it; a crash mid-migration leaves the version at its old value and
+    the next startup re-applies it idempotently.
+    """
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version > SCHEMA_VERSION:
+        raise SchemaVersionError(
+            f"database schema version {version} is newer than this code "
+            f"supports (max {SCHEMA_VERSION}); refusing to operate on an "
+            "unknown schema"
+        )
+    if version < 1:
+        # Table/index DDL is idempotent (IF NOT EXISTS) and auto-committed
+        # per statement by executescript; the additive columns, index, and
+        # version bump run in one transaction. A crash anywhere leaves
+        # user_version at its old value, and the next startup re-applies
+        # the migration idempotently.
+        conn.executescript(_SCHEMA_V1_TABLES)
+        with conn:
+            for column, coltype in _V1_JOB_COLUMNS:
+                if not _column_exists(conn, "jobs", column):
+                    conn.execute(
+                        f"ALTER TABLE jobs ADD COLUMN {column} {coltype}"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_task_id ON jobs (task_id)"
+            )
+            conn.execute("PRAGMA user_version = 1")
+        version = 1
+    if version < 2:
+        # Phase 4D: engineering-manager layer (escalations, batch/decision
+        # idempotency, metrics counters). Table DDL is idempotent; the version
+        # bump runs in one transaction so a crash mid-migration re-applies on
+        # the next startup.
+        conn.executescript(_SCHEMA_V2_TABLES)
+        with conn:
+            conn.execute("PRAGMA user_version = 2")
+        version = 2
+    if version < 3:
+        # Phase 4E: principal-engineer interface and cost-first controls
+        # (principal packets/responses, cost-policy overrides, usage
+        # accounting). Table DDL is idempotent; the version bump runs in one
+        # transaction so a crash mid-migration re-applies on the next start.
+        conn.executescript(_SCHEMA_V3_TABLES)
+        with conn:
+            conn.execute("PRAGMA user_version = 3")
+        version = 3
+    if version < 4:
+        # Phase 4F.2: safe Git integration executor evidence columns on
+        # ``integrations``. Additive only; columns are added when missing so
+        # a crash mid-migration re-applies idempotently on the next start.
+        with conn:
+            for column, coltype in _V4_INTEGRATION_COLUMNS:
+                if not _column_exists(conn, "integrations", column):
+                    conn.execute(
+                        f"ALTER TABLE integrations ADD COLUMN {column} {coltype}"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_integrations_status "
+                "ON integrations (status)"
+            )
+            conn.execute("PRAGMA user_version = 4")
+        version = 4
+    return version
+
 
 class InvalidTransitionError(Exception):
     """Raised when a job state transition is not allowed."""
@@ -90,6 +437,30 @@ class JobStore:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        # Phase 4B: additive, versioned migration (task layer, event log,
+        # jobs columns). Rejects databases from newer code explicitly.
+        self._schema_version = _migrate(self._conn)
+
+    @property
+    def schema_version(self) -> int:
+        """The schema version this database is at after initialization."""
+        return self._schema_version
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The shared SQLite connection.
+
+        Internal to the package: cooperating stores (e.g.
+        :class:`~agent_bridge.taskstore.TaskStore`) use it so task-state and
+        event writes can share one transaction with job writes. All writes
+        must go through it while holding :attr:`lock`.
+        """
+        return self._conn
+
+    @property
+    def lock(self) -> threading.RLock:
+        """The store-wide reentrant lock guarding the connection."""
+        return self._lock
 
     # ------------------------------------------------------------------ jobs
 
@@ -99,8 +470,9 @@ class JobStore:
                 """
                 INSERT INTO jobs (
                     job_id, state, task, repo_path, worker_id, metadata,
-                    created_at, started_at, completed_at, result, error, status_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, started_at, completed_at, result, error,
+                    status_message, error_class, task_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -115,6 +487,8 @@ class JobStore:
                     json.dumps(job.result) if job.result is not None else None,
                     job.error,
                     job.status_message,
+                    job.error_class,
+                    job.task_id,
                 ),
             )
             self._conn.commit()
@@ -143,11 +517,19 @@ class JobStore:
         completed_at: Optional[str] = None,
         error: Optional[str] = None,
         status_message: Optional[str] = None,
+        error_class: Optional[str] = None,
+        event: Optional[tuple[str, str, dict[str, Any]]] = None,
     ) -> Job:
         """Atomically transition a job to ``target``, validating the edge.
 
         Raises :class:`InvalidTransitionError` if the edge is illegal and
         ``KeyError`` if the job does not exist.
+
+        When ``event`` is given as ``(kind, entity_id, payload)``, the event
+        row is inserted in the *same transaction* as the state change: a
+        transition can never succeed without its event being persisted, and
+        a rolled-back transition can never leave an event behind (Phase 4A
+        §8.2 atomicity requirement).
         """
         with self._lock:
             row = self._conn.execute(
@@ -176,15 +558,48 @@ class JobStore:
             if status_message is not None:
                 sets.append("status_message = ?")
                 params.append(status_message)
+            if error_class is not None:
+                sets.append("error_class = ?")
+                params.append(error_class)
             params.append(job_id)
             self._conn.execute(
                 f"UPDATE jobs SET {', '.join(sets)} WHERE job_id = ?", params
             )
+            if event is not None:
+                kind, entity_id, payload = event
+                self._insert_event(
+                    kind=kind,
+                    entity_type="job",
+                    entity_id=entity_id,
+                    payload=payload,
+                )
             self._conn.commit()
             updated = self._conn.execute(
                 "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
             return self._row_to_job(updated)  # type: ignore[arg-type]
+
+    def set_metadata(self, job_id: str, metadata: dict[str, Any]) -> None:
+        """Replace a job's metadata JSON (additive recovery bookkeeping)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET metadata = ? WHERE job_id = ?",
+                (json.dumps(metadata), job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown job: {job_id}")
+
+    def set_task_id(self, job_id: str, task_id: str) -> None:
+        """Link a job to its durable engineering task (additive)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET task_id = ? WHERE job_id = ?",
+                (task_id, job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown job: {job_id}")
 
     def update_status(self, job_id: str, status_message: str) -> None:
         """Update only the human-readable status message (no state change)."""
@@ -239,6 +654,134 @@ class JobStore:
             )
             for row in rows
         ]
+
+    # ---------------------------------------------------------- event log
+    #
+    # Append-only (Phase 4A §8.2). ``id`` is the durable cursor. Delivery
+    # guarantee is at-least-once: writers emit inside the same transaction
+    # as the state change they describe; consumers advance their own cursor
+    # and must be idempotent (replay is expected and safe).
+
+    def _insert_event(
+        self,
+        *,
+        kind: str,
+        entity_type: str,
+        entity_id: str,
+        payload: Optional[dict[str, Any]] = None,
+        project_id: Optional[str] = None,
+        severity: str = "info",
+        ts: Optional[str] = None,
+    ) -> int:
+        """Insert one event row WITHOUT committing (caller owns the
+        transaction). Returns the new event id."""
+        cur = self._conn.execute(
+            """
+            INSERT INTO events (ts, kind, entity_type, entity_id, project_id,
+                                payload, severity)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts or utc_now(),
+                kind,
+                entity_type,
+                entity_id,
+                project_id,
+                json.dumps(payload or {}),
+                severity,
+            ),
+        )
+        return int(cur.lastrowid)  # type: ignore[arg-type]
+
+    def append_event(
+        self,
+        *,
+        kind: str,
+        entity_type: str,
+        entity_id: str,
+        payload: Optional[dict[str, Any]] = None,
+        project_id: Optional[str] = None,
+        severity: str = "info",
+    ) -> int:
+        """Append one standalone event (own transaction)."""
+        with self._lock:
+            event_id = self._insert_event(
+                kind=kind,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                payload=payload,
+                project_id=project_id,
+                severity=severity,
+            )
+            self._conn.commit()
+            return event_id
+
+    def list_events(
+        self,
+        since_cursor: int = 0,
+        kinds: Optional[list[str]] = None,
+        limit: int = 100,
+    ) -> list[EventRecord]:
+        """Events with ``id > since_cursor`` in durable order, capped."""
+        limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            query = "SELECT * FROM events WHERE id > ?"
+            params: list[Any] = [since_cursor]
+            if kinds:
+                query += f" AND kind IN ({','.join('?' * len(kinds))})"
+                params.extend(kinds)
+            query += " ORDER BY id ASC LIMIT ?"
+            params.append(limit + 1)  # +1 lets callers detect has_more
+            rows = self._conn.execute(query, params).fetchall()
+        events = [self._row_to_event(row) for row in rows[:limit]]
+        return events
+
+    def has_more_events(
+        self,
+        since_cursor: int = 0,
+        kinds: Optional[list[str]] = None,
+        limit: int = 100,
+    ) -> bool:
+        limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            query = "SELECT COUNT(*) FROM events WHERE id > ?"
+            params: list[Any] = [since_cursor]
+            if kinds:
+                query += f" AND kind IN ({','.join('?' * len(kinds))})"
+                params.extend(kinds)
+            row = self._conn.execute(query, params).fetchone()
+        return int(row[0]) > limit
+
+    def last_event_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(id) FROM events").fetchone()
+        return int(row[0] or 0)
+
+    def get_consumer_cursor(self, consumer: str) -> int:
+        """Last acknowledged event id for ``consumer`` (0 if unseen)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT cursor FROM manager_state WHERE consumer = ?",
+                (consumer,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def set_consumer_cursor(self, consumer: str, cursor: int) -> None:
+        """Record ``consumer``'s processed-through event id (monotonic:
+        a stale ack can never move a cursor backwards)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO manager_state (consumer, cursor, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(consumer) DO UPDATE SET
+                    cursor = excluded.cursor,
+                    updated_at = excluded.updated_at
+                WHERE manager_state.cursor <= excluded.cursor
+                """,
+                (consumer, int(cursor), utc_now()),
+            )
+            self._conn.commit()
 
     # ---------------------------------------------------------- worktrees
 
@@ -304,6 +847,7 @@ class JobStore:
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> Job:
+        keys = row.keys()
         return Job(
             job_id=row["job_id"],
             state=JobState(row["state"]),
@@ -317,6 +861,21 @@ class JobStore:
             result=json.loads(row["result"]) if row["result"] else None,
             error=row["error"],
             status_message=row["status_message"],
+            error_class=row["error_class"] if "error_class" in keys else None,
+            task_id=row["task_id"] if "task_id" in keys else None,
+        )
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> EventRecord:
+        return EventRecord(
+            id=row["id"],
+            ts=row["ts"],
+            kind=row["kind"],
+            entity_type=row["entity_type"],
+            entity_id=row["entity_id"],
+            project_id=row["project_id"],
+            payload=json.loads(row["payload"] or "{}"),
+            severity=row["severity"],
         )
 
     def close(self) -> None:

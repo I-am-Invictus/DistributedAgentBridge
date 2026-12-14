@@ -1,0 +1,818 @@
+"""Runtime transport protocol (Phase 4C).
+
+The versioned JSON contract between the persistent runtime daemon and its
+clients (thin MCP servers today, manager integration later). Design rules
+(Phase 4C brief §6):
+
+* explicit request/response schemas — every operation has a pydantic params
+  model (``extra="forbid"``) and a result model;
+* predictable error handling — a closed error taxonomy with a stable HTTP
+  status mapping (:data:`HTTP_STATUS_BY_ERROR_CODE`);
+* protocol version identification — every envelope carries
+  ``protocol_version``; a mismatch is rejected explicitly;
+* orchestration operations only — the registry mirrors the MCP tool surface
+  1:1. There is no inference proxying and no shell execution endpoint.
+
+Cost-first orchestration (supplementary requirement): this transport moves
+compact structured data only — no transcripts, no raw logs, no model
+invocations. Every operation is deterministic; none requires LLM inference,
+so the runtime remains fully operational without any external model
+credentials, subscriptions, or quotas.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Optional, Union
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..adapters.base import WorkerUnavailableError
+from ..integration import IntegrationPrecheckError
+from ..jobs import JobNotFoundError
+from ..manager.models import EscalationRecord
+from ..models import (
+    CancelResponse,
+    EventBatchResponse,
+    Integration,
+    JobAwaitResponse,
+    JobResultResponse,
+    JobStartedResponse,
+    JobStatusManyResponse,
+    JobStatusResponse,
+    Project,
+    Task,
+    TaskListResponse,
+    TaskSubmitResponse,
+    WorkerListResponse,
+)
+from ..service import OwnershipLostError
+from ..storage import InvalidTransitionError
+from ..taskstore import InvalidTaskTransitionError, TaskConflictError, TaskNotFoundError
+from ..tasks import DependencyCycleError
+
+logger = logging.getLogger(__name__)
+
+#: Bumped whenever the wire contract changes incompatibly. Clients compare it
+#: on every response; the daemon rejects requests carrying a different value.
+PROTOCOL_VERSION = 1
+
+#: Stable identifier reported by the health endpoint.
+RUNTIME_NAME = "agent-bridge-runtime"
+
+# ---------------------------------------------------------------- error codes
+
+ERROR_UNAUTHORIZED = "unauthorized"
+ERROR_MALFORMED_REQUEST = "malformed_request"
+ERROR_PROTOCOL_VERSION_MISMATCH = "protocol_version_mismatch"
+ERROR_UNKNOWN_OPERATION = "unknown_operation"
+ERROR_PAYLOAD_TOO_LARGE = "payload_too_large"
+ERROR_METHOD_NOT_ALLOWED = "method_not_allowed"
+ERROR_INVALID_REQUEST = "invalid_request"
+ERROR_NOT_FOUND = "not_found"
+ERROR_CONFLICT = "conflict"
+ERROR_WORKER_UNAVAILABLE = "worker_unavailable"
+ERROR_OWNERSHIP_LOST = "ownership_lost"
+ERROR_RUNTIME_NOT_READY = "runtime_not_ready"
+ERROR_REQUEST_TIMEOUT = "request_timeout"
+ERROR_INTERNAL_ERROR = "internal_error"
+
+#: Closed HTTP status mapping for every error code. Unknown codes default to
+#: 500 at the transport layer (never leak a stack trace to the client).
+HTTP_STATUS_BY_ERROR_CODE: dict[str, int] = {
+    ERROR_UNAUTHORIZED: 401,
+    ERROR_MALFORMED_REQUEST: 400,
+    ERROR_PROTOCOL_VERSION_MISMATCH: 400,
+    ERROR_UNKNOWN_OPERATION: 404,
+    ERROR_PAYLOAD_TOO_LARGE: 413,
+    ERROR_METHOD_NOT_ALLOWED: 405,
+    ERROR_INVALID_REQUEST: 400,
+    ERROR_NOT_FOUND: 404,
+    ERROR_CONFLICT: 409,
+    ERROR_WORKER_UNAVAILABLE: 503,
+    ERROR_OWNERSHIP_LOST: 503,
+    ERROR_RUNTIME_NOT_READY: 503,
+    ERROR_REQUEST_TIMEOUT: 504,
+    ERROR_INTERNAL_ERROR: 500,
+}
+
+
+# ------------------------------------------------------------------ envelopes
+
+
+class RpcRequest(BaseModel):
+    """One operation request. ``params`` is validated per operation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    protocol_version: int
+    op: str = Field(min_length=1)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcErrorBody(BaseModel):
+    code: str
+    message: str
+
+
+class RpcSuccess(BaseModel):
+    ok: bool = True
+    protocol_version: int = PROTOCOL_VERSION
+    result: Any = None
+
+
+class RpcFailure(BaseModel):
+    ok: bool = False
+    protocol_version: int = PROTOCOL_VERSION
+    error: RpcErrorBody
+
+
+class HealthResponse(BaseModel):
+    """Liveness + readiness + protocol identification (GET /health)."""
+
+    status: str = "ok"
+    protocol_version: int = PROTOCOL_VERSION
+    runtime: str = RUNTIME_NAME
+    version: str
+    pid: int
+    ready: bool
+    uptime_seconds: float
+
+
+# ------------------------------------------------------------- params models
+
+
+class _StrictParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkerListParams(_StrictParams):
+    pass
+
+
+class WorkerStartParams(_StrictParams):
+    task: str = Field(min_length=1)
+    repo_path: str = Field(min_length=1)
+    worker_id: Optional[str] = None
+    metadata: Optional[dict[str, Any]] = None
+
+
+class JobIdParams(_StrictParams):
+    job_id: str = Field(min_length=1)
+
+
+class WorkerStatusManyParams(_StrictParams):
+    job_ids: list[str] = Field(min_length=1)
+
+
+class WorkerAwaitParams(_StrictParams):
+    job_id: str = Field(min_length=1)
+    timeout_seconds: float = 20.0
+
+
+class WorkerEventsParams(_StrictParams):
+    since_cursor: int = 0
+    kinds: Optional[list[str]] = None
+    limit: int = 100
+
+
+class ProjectCreateParams(_StrictParams):
+    name: str = Field(min_length=1)
+    repo_path: str = Field(min_length=1)
+
+
+class TaskCreateParams(_StrictParams):
+    title: str = Field(min_length=1)
+    spec: str = Field(min_length=1)
+    repo_path: str = Field(min_length=1)
+    project_id: Optional[str] = None
+    depends_on: Optional[list[str]] = None
+    acceptance_criteria: Optional[list[str]] = None
+    max_attempts: int = 3
+    authorized_files: Optional[list[str]] = None
+
+
+class TaskListParams(_StrictParams):
+    project_id: Optional[str] = None
+    state: Optional[str] = None
+    limit: int = 100
+
+
+class TaskGetParams(_StrictParams):
+    task_id: str = Field(min_length=1)
+
+
+class TaskSubmitParams(_StrictParams):
+    task_id: str = Field(min_length=1)
+    worker_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class TaskCancelParams(_StrictParams):
+    task_id: str = Field(min_length=1)
+    reason: str = "cancelled by user"
+
+
+class ProjectSetModeParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    mode: str = Field(min_length=1)
+
+
+class BridgeMetricsParams(_StrictParams):
+    pass
+
+
+class BridgeMetricsResponse(BaseModel):
+    """The cost-first telemetry snapshot (Phase 4D): maintained counters
+    merged with counters derived deterministically from the event log and job
+    rows. A plain mapping — no transcripts, no model invocation."""
+
+    counters: dict[str, int] = Field(default_factory=dict)
+
+
+# ------------------------------------------------- Phase 4E: principal models
+
+
+class PrincipalPacketSummary(BaseModel):
+    """Compact, transport-safe summary of one persisted principal packet.
+    Never carries rendered markdown or raw context."""
+
+    packet_id: str
+    project_id: str
+    kind: str
+    status: str = "rendered"
+    milestone_id: Optional[str] = None
+    escalation_id: Optional[str] = None
+    objective: str = ""
+    decision_requested: str = ""
+    fingerprint: str = ""
+    path: Optional[str] = None
+    created_at: str = ""
+    answered_at: Optional[str] = None
+
+
+class PrincipalPendingParams(_StrictParams):
+    project_id: Optional[str] = None
+
+
+class PrincipalPendingResponse(BaseModel):
+    """Packets awaiting a principal response (status ``rendered``)."""
+
+    packets: list[PrincipalPacketSummary] = Field(default_factory=list)
+    count: int = 0
+
+
+class PrincipalExportParams(_StrictParams):
+    kind: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    milestone_id: Optional[str] = None
+    escalation_id: Optional[str] = None
+    objective: str = ""
+    decision_requested: str = ""
+    requirements: Optional[list[str]] = None
+    alternatives: Optional[list[str]] = None
+    permitted: Optional[list[str]] = None
+
+
+class PrincipalExportResponse(BaseModel):
+    """One freshly rendered packet: summary plus the bounded markdown.
+    ``omitted`` reports that context was truncated to fit the cost-policy
+    context budget (never silent)."""
+
+    packet_id: str
+    fingerprint: str
+    kind: str
+    project_id: str
+    omitted: bool = False
+    path: Optional[str] = None
+    markdown: str = ""
+
+
+class PrincipalSubmitParams(_StrictParams):
+    packet_id: str = Field(min_length=1)
+    #: The principal's response: either the structured JSON object or the
+    #: raw text (bare JSON, fenced JSON, or JSON embedded in prose).
+    response: Union[dict[str, Any], str]
+
+
+class PrincipalSubmitResponse(BaseModel):
+    """Outcome of one submitted response. Rejections are returned here as
+    ``accepted=False`` with a reason — they are boundary outcomes, never
+    transport errors."""
+
+    packet_id: str
+    response_id: str = ""
+    accepted: bool = False
+    reason: str = ""
+    applied: dict[str, Any] = Field(default_factory=dict)
+    failures: list[dict[str, str]] = Field(default_factory=list)
+
+
+class PrincipalStatusParams(_StrictParams):
+    packet_id: Optional[str] = None
+    project_id: Optional[str] = None
+    status: Optional[str] = None
+
+
+class PrincipalStatusResponse(BaseModel):
+    """One packet's record plus its response (``packet_id`` given), or a
+    filtered packet list."""
+
+    packet: Optional[PrincipalPacketSummary] = None
+    response: Optional[dict[str, Any]] = None
+    packets: list[PrincipalPacketSummary] = Field(default_factory=list)
+    count: int = 0
+
+
+class CostStatusParams(_StrictParams):
+    pass
+
+
+class CostStatusResponse(BaseModel):
+    """The effective cost policy, current-period usage with source labels,
+    remaining budget, and the honesty note (Phase 4E brief §9/§12)."""
+
+    status: dict[str, Any] = Field(default_factory=dict)
+
+
+class CostPolicySetParams(_StrictParams):
+    key: str = Field(min_length=1)
+    #: ``None`` clears the override; a string sets it.
+    value: Optional[str] = None
+
+
+class CostPolicySetResponse(BaseModel):
+    """The merged effective policy after the override change."""
+
+    policy: dict[str, Any] = Field(default_factory=dict)
+
+
+# ------------------------------------------------ Phase 4F.2: operator visibility and safe integration
+
+
+class ProjectListParams(_StrictParams):
+    pass
+
+
+class ProjectListResponse(BaseModel):
+    """All projects with their metadata (orchestration mode, autonomous
+    integration opt-in, verification command) — operator discovery."""
+
+    projects: list[Project] = Field(default_factory=list)
+    count: int = 0
+
+
+class ProjectUpdateMetadataParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    #: Closed key set: ``autonomous_integration`` (bool) and
+    #: ``verification_command`` (str; empty clears).
+    updates: dict[str, Any]
+
+
+class EscalationListParams(_StrictParams):
+    project_id: Optional[str] = None
+    status: Optional[str] = None
+
+
+class EscalationListResponse(BaseModel):
+    """Escalation records, oldest first (operator visibility)."""
+
+    escalations: list[EscalationRecord] = Field(default_factory=list)
+    count: int = 0
+
+
+class IntegrationListParams(_StrictParams):
+    status: Optional[str] = None
+    task_id: Optional[str] = None
+    project_id: Optional[str] = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class IntegrationListResponse(BaseModel):
+    """Integration records, newest first — requests, outcomes, and the
+    executor's evidence (worker commit, review binding, verification,
+    failure class, rollback reference)."""
+
+    integrations: list[Integration] = Field(default_factory=list)
+    count: int = 0
+
+
+class TaskIntegrateParams(_StrictParams):
+    task_id: str = Field(min_length=1)
+    #: The identity authorizing this integration execution (re-checked
+    #: against the integration authorization policy at execution time).
+    decided_by: str = Field(default="operator", min_length=1)
+
+
+# ----------------------------------------------------------------- handlers
+
+
+async def _op_worker_list(service: Any, params: WorkerListParams) -> WorkerListResponse:
+    result = service.list_workers()
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_worker_start(service: Any, params: WorkerStartParams) -> JobStartedResponse:
+    return await service.start_job(
+        task=params.task,
+        repo_path=params.repo_path,
+        worker_id=params.worker_id,
+        metadata=params.metadata,
+    )
+
+
+async def _op_worker_status(service: Any, params: JobIdParams) -> JobStatusResponse:
+    return await service.job_status(params.job_id)
+
+
+async def _op_worker_result(service: Any, params: JobIdParams) -> JobResultResponse:
+    return await service.job_result(params.job_id)
+
+
+async def _op_worker_cancel(service: Any, params: JobIdParams) -> CancelResponse:
+    return await service.cancel_job(params.job_id)
+
+
+async def _op_worker_status_many(
+    service: Any, params: WorkerStatusManyParams
+) -> JobStatusManyResponse:
+    return await service.job_status_many(params.job_ids)
+
+
+async def _op_worker_await(service: Any, params: WorkerAwaitParams) -> JobAwaitResponse:
+    return await service.job_await(params.job_id, timeout_seconds=params.timeout_seconds)
+
+
+async def _op_worker_events(
+    service: Any, params: WorkerEventsParams
+) -> EventBatchResponse:
+    return await service.worker_events(
+        since_cursor=params.since_cursor, kinds=params.kinds, limit=params.limit
+    )
+
+
+async def _op_project_create(service: Any, params: ProjectCreateParams) -> Project:
+    result = service.create_project(name=params.name, repo_path=params.repo_path)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_task_create(service: Any, params: TaskCreateParams) -> Task:
+    result = service.create_task(**params.model_dump())
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_task_list(service: Any, params: TaskListParams) -> TaskListResponse:
+    result = service.list_tasks(
+        project_id=params.project_id, state=params.state, limit=params.limit
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_task_get(service: Any, params: TaskGetParams) -> Task:
+    result = service.get_task(params.task_id)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_task_submit(service: Any, params: TaskSubmitParams) -> TaskSubmitResponse:
+    return await service.submit_task(
+        task_id=params.task_id, worker_id=params.worker_id, notes=params.notes
+    )
+
+
+async def _op_task_cancel(service: Any, params: TaskCancelParams) -> Task:
+    return await service.cancel_task(params.task_id, reason=params.reason)
+
+
+async def _op_project_set_mode(
+    service: Any, params: ProjectSetModeParams
+) -> Project:
+    result = service.set_project_mode(
+        project_id=params.project_id, mode=params.mode
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _op_bridge_metrics(
+    service: Any, params: BridgeMetricsParams
+) -> BridgeMetricsResponse:
+    result = service.bridge_metrics()
+    if inspect.isawaitable(result):
+        result = await result
+    return BridgeMetricsResponse(counters=dict(result))
+
+
+# ------------------------------------------------- Phase 4E: principal handlers
+
+
+async def _op_principal_pending(
+    service: Any, params: PrincipalPendingParams
+) -> PrincipalPendingResponse:
+    result = service.principal_pending(project_id=params.project_id)
+    if inspect.isawaitable(result):
+        result = await result
+    return PrincipalPendingResponse.model_validate(result)
+
+
+async def _op_principal_export(
+    service: Any, params: PrincipalExportParams
+) -> PrincipalExportResponse:
+    result = service.principal_export(
+        params.kind,
+        params.project_id,
+        milestone_id=params.milestone_id,
+        escalation_id=params.escalation_id,
+        objective=params.objective,
+        decision_requested=params.decision_requested,
+        requirements=params.requirements,
+        alternatives=params.alternatives,
+        permitted=params.permitted,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return PrincipalExportResponse.model_validate(result)
+
+
+async def _op_principal_submit(
+    service: Any, params: PrincipalSubmitParams
+) -> PrincipalSubmitResponse:
+    result = service.principal_submit(params.packet_id, params.response)
+    if inspect.isawaitable(result):
+        result = await result
+    return PrincipalSubmitResponse.model_validate(result)
+
+
+async def _op_principal_status(
+    service: Any, params: PrincipalStatusParams
+) -> PrincipalStatusResponse:
+    result = service.principal_status(
+        packet_id=params.packet_id,
+        project_id=params.project_id,
+        status=params.status,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return PrincipalStatusResponse.model_validate(result)
+
+
+async def _op_cost_status(
+    service: Any, params: CostStatusParams
+) -> CostStatusResponse:
+    result = service.cost_status()
+    if inspect.isawaitable(result):
+        result = await result
+    return CostStatusResponse(status=dict(result))
+
+
+async def _op_cost_policy_set(
+    service: Any, params: CostPolicySetParams
+) -> CostPolicySetResponse:
+    result = service.cost_policy_set(key=params.key, value=params.value)
+    if inspect.isawaitable(result):
+        result = await result
+    return CostPolicySetResponse(policy=dict(result))
+
+
+# ------------------------------------------- Phase 4F.2 handlers (visibility + integration)
+
+
+async def _op_project_list(
+    service: Any, params: ProjectListParams
+) -> ProjectListResponse:
+    result = service.list_projects()
+    if inspect.isawaitable(result):
+        result = await result
+    return ProjectListResponse.model_validate(result)
+
+
+async def _op_project_update_metadata(
+    service: Any, params: ProjectUpdateMetadataParams
+) -> Project:
+    result = service.update_project_metadata(
+        project_id=params.project_id, updates=params.updates
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return Project.model_validate(result)
+
+
+async def _op_escalation_list(
+    service: Any, params: EscalationListParams
+) -> EscalationListResponse:
+    result = service.list_escalations(
+        project_id=params.project_id, status=params.status
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return EscalationListResponse.model_validate(result)
+
+
+async def _op_integration_list(
+    service: Any, params: IntegrationListParams
+) -> IntegrationListResponse:
+    result = service.list_integrations(
+        status=params.status,
+        task_id=params.task_id,
+        project_id=params.project_id,
+        limit=params.limit,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return IntegrationListResponse.model_validate(result)
+
+
+async def _op_task_integrate(service: Any, params: TaskIntegrateParams) -> Integration:
+    # Blocking git work runs off the event loop inside the service; the
+    # executor serializes concurrent executions through its internal lock.
+    result = await service.integrate_task(
+        params.task_id, decided_by=params.decided_by
+    )
+    return Integration.model_validate(result)
+
+
+# ------------------------------------------------------------------ registry
+
+
+@dataclass(frozen=True)
+class OperationSpec:
+    """One runtime operation: name, params schema, result schema, handler."""
+
+    name: str
+    params_model: type[BaseModel]
+    result_model: type[BaseModel]
+    handler: Callable[[Any, BaseModel], Awaitable[Any]]
+
+
+_OPERATION_SPECS: tuple[OperationSpec, ...] = (
+    OperationSpec("worker_list", WorkerListParams, WorkerListResponse, _op_worker_list),
+    OperationSpec("worker_start", WorkerStartParams, JobStartedResponse, _op_worker_start),
+    OperationSpec("worker_status", JobIdParams, JobStatusResponse, _op_worker_status),
+    OperationSpec("worker_result", JobIdParams, JobResultResponse, _op_worker_result),
+    OperationSpec("worker_cancel", JobIdParams, CancelResponse, _op_worker_cancel),
+    OperationSpec(
+        "worker_status_many",
+        WorkerStatusManyParams,
+        JobStatusManyResponse,
+        _op_worker_status_many,
+    ),
+    OperationSpec(
+        "worker_await", WorkerAwaitParams, JobAwaitResponse, _op_worker_await
+    ),
+    OperationSpec(
+        "worker_events", WorkerEventsParams, EventBatchResponse, _op_worker_events
+    ),
+    OperationSpec(
+        "project_create", ProjectCreateParams, Project, _op_project_create
+    ),
+    OperationSpec("task_create", TaskCreateParams, Task, _op_task_create),
+    OperationSpec("task_list", TaskListParams, TaskListResponse, _op_task_list),
+    OperationSpec("task_get", TaskGetParams, Task, _op_task_get),
+    OperationSpec(
+        "task_submit", TaskSubmitParams, TaskSubmitResponse, _op_task_submit
+    ),
+    OperationSpec("task_cancel", TaskCancelParams, Task, _op_task_cancel),
+    OperationSpec(
+        "project_set_mode",
+        ProjectSetModeParams,
+        Project,
+        _op_project_set_mode,
+    ),
+    OperationSpec(
+        "bridge_metrics",
+        BridgeMetricsParams,
+        BridgeMetricsResponse,
+        _op_bridge_metrics,
+    ),
+    # Phase 4E: principal-engineer interface + cost-first controls. The
+    # registry mirrors the MCP tool surface 1:1 (22 operations).
+    OperationSpec(
+        "principal_pending",
+        PrincipalPendingParams,
+        PrincipalPendingResponse,
+        _op_principal_pending,
+    ),
+    OperationSpec(
+        "principal_export",
+        PrincipalExportParams,
+        PrincipalExportResponse,
+        _op_principal_export,
+    ),
+    OperationSpec(
+        "principal_submit",
+        PrincipalSubmitParams,
+        PrincipalSubmitResponse,
+        _op_principal_submit,
+    ),
+    OperationSpec(
+        "principal_status",
+        PrincipalStatusParams,
+        PrincipalStatusResponse,
+        _op_principal_status,
+    ),
+    OperationSpec(
+        "cost_status", CostStatusParams, CostStatusResponse, _op_cost_status
+    ),
+    OperationSpec(
+        "cost_policy_set",
+        CostPolicySetParams,
+        CostPolicySetResponse,
+        _op_cost_policy_set,
+    ),
+    # Phase 4F.2: operator visibility + safe integration execution. The
+    # registry mirrors the MCP tool surface 1:1 (27 operations).
+    OperationSpec(
+        "project_list", ProjectListParams, ProjectListResponse, _op_project_list
+    ),
+    OperationSpec(
+        "project_update_metadata",
+        ProjectUpdateMetadataParams,
+        Project,
+        _op_project_update_metadata,
+    ),
+    OperationSpec(
+        "escalation_list",
+        EscalationListParams,
+        EscalationListResponse,
+        _op_escalation_list,
+    ),
+    OperationSpec(
+        "integration_list",
+        IntegrationListParams,
+        IntegrationListResponse,
+        _op_integration_list,
+    ),
+    OperationSpec(
+        "task_integrate", TaskIntegrateParams, Integration, _op_task_integrate
+    ),
+)
+
+#: The complete operation surface, keyed by name. Mirrors the MCP tool names
+#: 1:1; clients translate tool calls into operations without redefinition.
+OPERATIONS: dict[str, OperationSpec] = {spec.name: spec for spec in _OPERATION_SPECS}
+
+
+# ---------------------------------------------------------- error translation
+
+
+def _key_error_message(exc: KeyError) -> str:
+    arg = exc.args[0] if exc.args else None
+    if isinstance(arg, str) and arg:
+        return arg
+    return str(exc)
+
+
+def validation_message(exc: ValidationError) -> str:
+    """Compact, bounded message for a pydantic validation failure."""
+    parts: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = str(err.get("msg", "invalid"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts)[:500] or "invalid parameters"
+
+
+def map_operation_exception(exc: BaseException) -> tuple[str, str]:
+    """Map a domain exception raised by an operation handler to the closed
+    error taxonomy: ``(code, message)``.
+
+    Order matters: subclasses are checked before their bases
+    (:class:`OwnershipLostError` before ``ValueError``,
+    :class:`JobNotFoundError` before ``KeyError``). Unclassified exceptions
+    become a safe generic internal error — stack traces and internal details
+    are logged by the transport, never sent to the client.
+    """
+    if isinstance(exc, OwnershipLostError):
+        return ERROR_OWNERSHIP_LOST, str(exc)
+    if isinstance(exc, WorkerUnavailableError):
+        return ERROR_WORKER_UNAVAILABLE, str(exc)
+    if isinstance(exc, (JobNotFoundError, TaskNotFoundError, KeyError)):
+        return ERROR_NOT_FOUND, _key_error_message(exc)
+    if isinstance(
+        exc,
+        (
+            InvalidTransitionError,
+            TaskConflictError,
+            InvalidTaskTransitionError,
+            DependencyCycleError,
+            IntegrationPrecheckError,
+        ),
+    ):
+        return ERROR_CONFLICT, str(exc)
+    if isinstance(exc, ValidationError):
+        return ERROR_INVALID_REQUEST, validation_message(exc)
+    if isinstance(exc, ValueError):
+        return ERROR_INVALID_REQUEST, str(exc)
+    return ERROR_INTERNAL_ERROR, "internal runtime error"

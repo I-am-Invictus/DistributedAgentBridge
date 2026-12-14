@@ -21,3 +21,5 @@ data/
 *.db
 *.db-wal
 *.db-shm
+# Parked superseded material (Phase 3B remote-execution; see docs/adr/0001)
+/parked/

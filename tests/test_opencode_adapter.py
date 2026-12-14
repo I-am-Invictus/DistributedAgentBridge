@@ -440,17 +440,29 @@ async def test_service_cancel_while_running(oc_service, fake):
 
 
 async def test_restart_recovery_opencode_worker(oc_service, tmp_path, oc_config):
+    """Phase 4B: a RUNNING job whose session cannot be located is NOT failed
+    by the restart. It becomes recovery-pending (bounded retries, explicit
+    infrastructure classification only after the budget is exhausted) and
+    stays non-terminal."""
     job = oc_service.manager.create_job("doomed", "/repo/x", worker_id="oc1")
     oc_service.manager.assign_worker(job.job_id, "oc1")
     oc_service.manager.mark_running(job.job_id)
 
     restarted = BridgeService(str(tmp_path / "jobs.db"), oc_config)
     summary = await restarted.startup()
-    assert summary["recovered"] == 1
+    assert summary["recovered"] == 0
+    assert summary["pending"] == 1
+    assert summary["collected"] == 0
+    assert summary["reattached"] == 0
 
     recovered = restarted.manager.get_job(job.job_id)
-    assert recovered.state is JobState.FAILED
-    assert "restart" in recovered.error
+    assert recovered.state is JobState.RUNNING
+    assert recovered.metadata.get("recovery", {}).get("pending") is True
+
+    # The recovery decision is recorded in the event log, not just logs.
+    kinds = [e.kind for e in restarted.store.list_events(since_cursor=0)]
+    assert "job.recovered_from_restart" in kinds
+
     await restarted.shutdown()
 
 
@@ -571,15 +583,20 @@ async def test_worktree_failure_prevents_session_creation(
     await wt_adapter.shutdown()
 
 
-# ------------------------------------------------------------ reconciliation
+# --------------------------------------------- Phase 4B: job recovery
 
 
-async def test_reconcile_aborts_unfinished_sessions(fake, adapter):
-    # no messages at all: the loop may still be running -> abort
-    sid_running = fake.create_session(
-        "/repo/x", "agent-bridge job-x", {"bridge_job_id": "job-x"}
-    )
-    # a session whose assistant turns are all completed -> skip
+def _job(job_id, state=JobState.RUNNING):
+    return Job(job_id=job_id, task="t", repo_path="/repo/x", state=state)
+
+
+async def test_recover_jobs_collects_settled_and_reattaches_running(
+    fake, adapter, finishes
+):
+    """Phase 4B replaces abort-on-restart: a session that settled during the
+    outage is collected (result delivered), a still-running session gets its
+    watcher reattached, and nothing is aborted."""
+    # Settled: every assistant turn completed with text.
     sid_done = fake.create_session(
         "/repo/x", "agent-bridge job-y", {"bridge_job_id": "job-y"}
     )
@@ -593,27 +610,58 @@ async def test_reconcile_aborts_unfinished_sessions(fake, adapter):
             "parts": [{"type": "text", "text": "all done"}],
         }
     )
-    # metadata alone must not match: reconcile keys on the title convention
-    # (GET /api/session carries no metadata on 1.18.27)
+    # Still running: no completed assistant turns.
+    sid_running = fake.create_session(
+        "/repo/x", "agent-bridge job-x", {"bridge_job_id": "job-x"}
+    )
+    # Unrelated session must not match: recovery keys on the title convention.
     fake.create_session("/repo/x", "unrelated", {"bridge_job_id": "job-z"})
 
-    count = await adapter.reconcile({"job-x", "job-y", "job-z"})
-    assert count == 1
-    assert fake.aborted_sessions == [sid_running]
-    assert sid_done not in fake.aborted_sessions
+    report = await adapter.recover_jobs([_job("job-x"), _job("job-y")])
+
+    assert report.collected == ["job-y"]
+    assert report.reattached == ["job-x"]
+    assert report.pending == []
+    assert report.cancelled == []
+    assert fake.aborted_sessions == []
+    # The collected job delivered its result through the normal finish path.
+    assert any(jid == "job-y" for jid, *_ in finishes)
     await adapter.shutdown()
 
 
-async def test_reconcile_empty_set_is_noop(fake, adapter):
+async def test_recover_jobs_unlocatable_becomes_pending(fake, adapter):
+    report = await adapter.recover_jobs([_job("job-missing")])
+    assert report.pending == ["job-missing"]
+    assert report.resolved == {"job-missing"}
+    assert "not located" in report.reasons["job-missing"]
+    await adapter.shutdown()
+
+
+async def test_recover_jobs_honors_cancel_requests(fake, adapter):
+    sid = fake.create_session(
+        "/repo/x", "agent-bridge job-c", {"bridge_job_id": "job-c"}
+    )
+    report = await adapter.recover_jobs(
+        [_job("job-c", state=JobState.CANCEL_REQUESTED)]
+    )
+    assert report.cancelled == ["job-c"]
+    assert sid in fake.aborted_sessions
+    await adapter.shutdown()
+
+
+async def test_recover_jobs_empty_is_noop(fake, adapter):
     fake.create_session("/repo/x", "agent-bridge job-x", {"bridge_job_id": "job-x"})
-    assert await adapter.reconcile(set()) == 0
+    report = await adapter.recover_jobs([])
+    assert report.resolved == set()
     assert fake.aborted_sessions == []
     await adapter.shutdown()
 
 
-async def test_service_startup_reconciles_orphans(
+async def test_service_startup_reattaches_live_session(
     oc_service, fake, tmp_path, oc_config
 ):
+    """Phase 4B: a restart against a session that is still running reattaches
+    the watcher instead of aborting it and failing the job."""
     job = oc_service.manager.create_job("orphan", "/repo/x", worker_id="oc1")
     oc_service.manager.assign_worker(job.job_id, "oc1")
     oc_service.manager.mark_running(job.job_id)
@@ -624,11 +672,48 @@ async def test_service_startup_reconciles_orphans(
 
     restarted = BridgeService(str(tmp_path / "jobs.db"), oc_config)
     summary = await restarted.startup()
-    assert summary["reconciled"] == 1
-    assert sid in fake.aborted_sessions
+    assert summary["reattached"] == 1
+    assert summary["recovered"] == 0
+    assert sid not in fake.aborted_sessions
 
     recovered = restarted.manager.get_job(job.job_id)
-    assert recovered.state is JobState.FAILED
+    assert recovered.state is JobState.RUNNING
+    kinds = [e.kind for e in restarted.store.list_events(since_cursor=0)]
+    assert "job.reattached" in kinds
+    await restarted.shutdown()
+
+
+async def test_service_startup_collects_session_settled_during_outage(
+    oc_service, fake, tmp_path, oc_config
+):
+    """A job whose worker finished while the bridge was down is collected
+    into COMPLETED at startup — recoverable work is never destroyed."""
+    job = oc_service.manager.create_job("settled", "/repo/x", worker_id="oc1")
+    oc_service.manager.assign_worker(job.job_id, "oc1")
+    oc_service.manager.mark_running(job.job_id)
+
+    sid = fake.create_session(
+        "/repo/x", f"agent-bridge {job.job_id}", {"bridge_job_id": job.job_id}
+    )
+    fake.sessions[sid]["messages"].append(
+        {
+            "info": {
+                "id": "msg_done",
+                "role": "assistant",
+                "time": {"created": 1, "completed": 2},
+            },
+            "parts": [{"type": "text", "text": "finished during outage"}],
+        }
+    )
+
+    restarted = BridgeService(str(tmp_path / "jobs.db"), oc_config)
+    summary = await restarted.startup()
+    assert summary["collected"] == 1
+    assert summary["recovered"] == 0
+
+    recovered = restarted.manager.get_job(job.job_id)
+    assert recovered.state is JobState.COMPLETED
+    assert recovered.result is not None
     await restarted.shutdown()
 
 

@@ -20,11 +20,12 @@ the full orchestration loop against the live dedicated worker server:
   cancel      a long job is cancelled; the worker confirms; CANCELLED; the
               worktree is preserved.
   mcp-loss    the bridge process is SIGKILLed mid-job (primary loses MCP
-              access); a fresh bridge takes over, the orphaned job fails
-              explicitly, and new work is accepted again.
+              access); a fresh bridge takes over, reattaches to the
+              surviving worker session, collects the result, and new work is
+              accepted again (Phase 4B: recoverable work is never destroyed).
   restart     the primary "session" ends gracefully while a job runs; a new
-              session's bridge reconciles the orphaned OpenCode session and
-              fails the job explicitly — nothing is silently discarded.
+              session's bridge reattaches to the orphaned OpenCode session
+              and the job completes — nothing is silently discarded.
 
 Preconditions (same as e2e_opencode_real.py):
   * dedicated worker server running:
@@ -56,6 +57,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from e2e_opencode_real import (  # noqa: E402
+    CRASH_RECOVERY_TIMEOUT,
     WORKER_UNIT,
     Bridge,
     kill_bridge_processes,
@@ -549,15 +551,26 @@ async def scenario_mcp_loss(run_dir: Path) -> dict:
                 "in SQLite and are recovered by the next bridge")
 
     async with Bridge(db, base / "bridge-b.log") as bridge_b:
+        # Phase 4B: the worker session survived the SIGKILL, so the fresh
+        # bridge reattaches and the job runs to its natural conclusion
+        # instead of being failed by crash recovery. NOTE: expectation
+        # updated from "FAILED (explicit)" to "COMPLETED (collected)"; this
+        # script was NOT re-executed during Phase 4B implementation.
         status = await bridge_b.status(job_id)
-        deadline = time.monotonic() + 15
+        assert status["state"] != "FAILED", (
+            f"bridge crash must not fail a recoverable job, got {status}"
+        )
+        deadline = time.monotonic() + CRASH_RECOVERY_TIMEOUT
         while not status.get("is_terminal") and time.monotonic() < deadline:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(5.0)
             status = await bridge_b.status(job_id)
-        assert status["state"] == "FAILED", f"expected FAILED, got {status}"
-        assert status["error"], "recovered failure must be explicit"
-        log(f"[mcp-loss] fresh bridge took over; job explicitly {status['state']}: "
-            f"{status['error'][:120]}")
+        assert status["state"] == "COMPLETED", (
+            f"expected COMPLETED after reattach, got {status}"
+        )
+        result = await bridge_b.result(job_id)
+        assert result.get("result"), "collected result must be present"
+        log(f"[mcp-loss] fresh bridge took over; job {status['state']} with result "
+            f"collected from the surviving session")
 
         started2 = await bridge_b.start_job(
             "Create note.txt containing the single word recovered.", repo
@@ -566,12 +579,14 @@ async def scenario_mcp_loss(run_dir: Path) -> dict:
         log(f"[mcp-loss] new job {job2} accepted (bridge healthy again); cancelling "
             "to keep the run cheap")
         await bridge_b.cancel(job2)
-        return {"job_id": job_id, "repo": repo, "recovered_error": status["error"][:200]}
+        return {"job_id": job_id, "repo": repo, "recovered_state": status["state"]}
 
 
 async def scenario_session_restart(run_dir: Path) -> dict:
-    """§7: the primary session ends gracefully while a job runs; the next
-    session's bridge reconciles the orphan and fails the job explicitly."""
+    """§7 (Phase 4B semantics): the primary session ends gracefully while a
+    job runs; the next session's bridge reattaches to the surviving worker
+    session and the job runs to its natural conclusion — it is no longer
+    failed and the session is no longer aborted."""
     base = run_dir / "restart"
     base.mkdir(parents=True)
     repo = make_repo(base / "repo", {"README.md": "# restart test\n"})
@@ -590,27 +605,35 @@ async def scenario_session_restart(run_dir: Path) -> dict:
     await asyncio.sleep(1.0)
 
     async with Bridge(db, base / "bridge-b.log") as bridge_b:
+        # Phase 4B: the job's session survived the graceful session end;
+        # bridge B reattaches instead of failing the job. NOTE: expectation
+        # updated from "FAILED (explicit)" to "COMPLETED (collected)"; this
+        # script was NOT re-executed during Phase 4B implementation.
         status = await bridge_b.status(job_id)
-        deadline = time.monotonic() + 15
-        while not status.get("is_terminal") and time.monotonic() < deadline:
-            await asyncio.sleep(2.0)
-            status = await bridge_b.status(job_id)
-        assert status["state"] == "FAILED", f"expected FAILED, got {status}"
-        error = status["error"] or ""
-        assert "interrupted" in error.lower() or "restart" in error.lower(), (
-            f"recovery error must be explicit, got: {error!r}"
+        assert status["state"] != "FAILED", (
+            f"session restart must not fail a recoverable job, got {status}"
         )
-        log(f"[restart] session B sees job explicitly {status['state']}: {error[:130]}")
+        deadline = time.monotonic() + CRASH_RECOVERY_TIMEOUT
+        while not status.get("is_terminal") and time.monotonic() < deadline:
+            await asyncio.sleep(5.0)
+            status = await bridge_b.status(job_id)
+        assert status["state"] == "COMPLETED", (
+            f"expected COMPLETED after reattach, got {status}"
+        )
+        log(f"[restart] session B reattached; job {status['state']} with result collected")
 
         log_text = (base / "bridge-b.log").read_text(errors="replace")
         match = re.search(r"bridge startup: (\{.*?\})", log_text)
         log(f"[restart] bridge B startup summary: {match.group(1) if match else '(see log)'}")
+        assert "reattached" in (match.group(1) if match else ""), (
+            "startup summary must report the reattachment"
+        )
 
         worktree = status.get("worktree")
         assert worktree and os.path.isdir(worktree["path"]), "worktree must be preserved"
-        log(f"[restart] worktree preserved: {worktree['path']}; the task can be "
-            "re-delegated; nothing was silently discarded")
-        return {"job_id": job_id, "repo": repo, "error": error[:200]}
+        log(f"[restart] worktree preserved: {worktree['path']}; the result was "
+            "collected, nothing was silently discarded")
+        return {"job_id": job_id, "repo": repo, "state": status["state"]}
 
 
 SCENARIOS = {

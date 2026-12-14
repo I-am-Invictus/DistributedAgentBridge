@@ -138,11 +138,19 @@ Terminal states (`COMPLETED`, `FAILED`, `CANCELLED`) have no outgoing edges;
      re-submitting is the contract. `ASSIGNED` jobs → `QUEUED`.
   3. **Dispatch** — re-dispatch all queued jobs if a worker is available.
 - **Recovery lease.** Steps 1–3 are guarded by a lease file next to the
-  database (`<db>.lease`, holding the owning pid): when another *live* bridge
-  process owns the lease, this process skips recovery entirely and serves
-  read-only — otherwise a second session's bridge would abort jobs the first
-  is actively watching. A lease whose pid is dead is taken over; a clean
-  shutdown releases it. Two services in one process share ownership.
+  database (`<db>.lease`). The lease carries a `lease_id` ownership token,
+  the owning pid, and a `heartbeat_at` timestamp refreshed every 10 s; a
+  heartbeat older than the 60 s TTL marks the owner stale. When another
+  *live* bridge process owns the lease with a fresh heartbeat, this process
+  skips recovery entirely and serves read-only — otherwise a second
+  session's bridge would abort jobs the first is actively watching. A lease
+  whose pid is dead — or whose heartbeat has gone stale — is taken over at
+  the next startup; a clean shutdown releases it, but only while the
+  releasing process still owns it. Ownership is re-checked before every
+  recovery phase and every dispatch sweep, so a bridge taken over by a live
+  peer stops dispatching even while still alive. Two services in one process
+  share one `lease_id`. Legacy payloads without `heartbeat_at` are honored
+  conservatively (only dead-pid takeover).
 - Timestamps are ISO 8601 UTC everywhere.
 
 ## 5. Async execution contract
@@ -230,13 +238,19 @@ never leave orphan QUEUED jobs behind.
 9. **Worktrees accumulate.** Nothing deletes a job's worktree automatically;
    cleanup is an explicit operator action (commands in
    [opencode-adapter.md](opencode-adapter.md) §5).
-10. **Single recovery owner per database** *(Phase 2C)*. The lease guard lets
-    only one live bridge process run reconcile/recover/dispatch for a given
-    DB; additional live processes serve read-only. There is no lease TTL or
-    heartbeat: a hung (not dead) owner keeps the lease until an operator
-    removes it (`kill -0 <pid>` to verify, then `rm <db>.lease`). Multiple
-    processes may share one DB concurrently (WAL + busy timeout), but only
-    the owner mutates job state from startup recovery.
+10. **Single recovery owner per database** *(Phase 2C; lease v2 in Phase 3B)*.
+    The lease guard lets only one live bridge process run
+    reconcile/recover/dispatch for a given DB; additional live processes
+    serve read-only. The lease carries a heartbeat (10 s default) and TTL
+    (60 s default): a hung (not dead) owner is taken over automatically at
+    the next startup, and the stale owner's next ownership check fences it
+    from dispatching. Multiple processes may share one DB concurrently
+    (WAL + busy timeout), but only the owner mutates job state from startup
+    recovery. Residual gaps: the heartbeat write is not an atomic CAS (a
+    takeover landing in that window is reasserted by the new owner's next
+    heartbeat), and a read-only (never-owned) process can still dispatch
+    jobs it accepted via `worker_start` — single-writer discipline for
+    non-owners is operational, not enforced.
 11. **Integration is orchestrator-side by design.** The bridge exposes
     worktree/branch/base information and nothing more; merging, cherry-pick,
     conflict resolution, and test verification after integration are

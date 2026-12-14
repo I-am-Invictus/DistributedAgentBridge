@@ -194,15 +194,18 @@ sqlite3 data/agent_bridge.db "SELECT ts, level, message FROM job_logs WHERE job_
 # a job's OpenCode session (title convention: agent-bridge <job_id>)
 #   see docs/opencode-adapter.md §4 for authenticated inspection commands
 
-# stale recovery lease (only if a bridge process died hard and a new one
-# refuses to recover: "live bridge (pid N) owns recovery"):
-#   verify the pid is really dead, then remove the lease:
+# stale recovery lease (pathological fallback only: lease v2 takes over
+# dead-pid and stale-heartbeat owners automatically at the next startup;
+# manual removal is for corrupt or foreign lease files):
+#   verify no bridge process is alive, then remove the lease:
 kill -0 <pid>; rm data/agent_bridge.db.lease
 ```
 
 The lease (`<db>.lease`) exists so that a second bridge process never
-aborts jobs a *live* bridge is actively watching. A lease whose pid is dead
-is taken over automatically at the next startup.
+aborts jobs a *live* bridge is actively watching. It carries a `lease_id`,
+the owner pid, and a heartbeat timestamp (10 s refresh, 60 s TTL): dead-pid
+and stale-heartbeat leases are taken over automatically at the next
+startup, and a taken-over owner fences itself from dispatching.
 
 ## 10. Verifying all of this
 

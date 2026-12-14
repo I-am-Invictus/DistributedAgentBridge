@@ -3,12 +3,19 @@
 A worker adapter knows how to run (or reach) a coding agent on a machine.
 Phase 1 ships the mock adapter only; real adapters (e.g. OpenCode on a
 remote host) implement the same contract without touching core logic.
+
+Phase 4B replaces the old destructive ``reconcile`` (abort orphaned
+sessions, fail their jobs) with :meth:`WorkerAdapter.recover_jobs`:
+adapters that can observe worker-side state *classify* each interrupted job
+(collect a settled result, reattach to a live session, or declare the state
+undeterminable) instead of destroying recoverable work.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional, Sequence
 
 from ..models import Job
 
@@ -22,11 +29,36 @@ class WorkerUnavailableError(Exception):
         super().__init__(f"worker {worker_id!r} unavailable: {reason}")
 
 
+@dataclass
+class RecoveryReport:
+    """Outcome of one :meth:`WorkerAdapter.recover_jobs` call.
+
+    ``resolved`` lists every job the adapter took responsibility for — the
+    service must then fall back to legacy crash recovery only for jobs it
+    did *not* resolve. ``collected``/``reattached``/``pending``/``cancelled``
+    describe what happened to each resolved job; ``reasons`` explains
+    pending/cancelled decisions for logs and events.
+    """
+
+    resolved: set[str] = field(default_factory=set)
+    collected: list[str] = field(default_factory=list)
+    reattached: list[str] = field(default_factory=list)
+    pending: list[str] = field(default_factory=list)
+    cancelled: list[str] = field(default_factory=list)
+    reasons: dict[str, str] = field(default_factory=dict)
+
+
 class WorkerAdapter(ABC):
     """Contract every worker execution backend must implement."""
 
     #: Stable identifier matching ``WorkerConfig.worker_id``.
     worker_id: str
+
+    #: True when the adapter can classify interrupted jobs from
+    #: worker-side evidence (collect/reattach recovery, Phase 4B). Adapters
+    #: that cannot (e.g. the in-process mock) leave ``recover_jobs``
+    #: unresolved so legacy crash recovery applies to their jobs.
+    supports_recovery: bool = False
 
     @abstractmethod
     def is_available(self) -> bool:
@@ -60,12 +92,18 @@ class WorkerAdapter(ABC):
         """Release resources; running jobs are abandoned (persistence is the
         source of truth, not in-memory state)."""
 
-    async def reconcile(self, job_ids: set[str]) -> int:
-        """Abort orphaned worker-side work for jobs in ``job_ids``.
+    async def recover_jobs(self, jobs: Sequence[Job]) -> RecoveryReport:
+        """Classify and recover non-terminal jobs after a bridge restart.
 
-        Called at bridge startup for jobs that were still active when the
-        process died. Returns the number of orphaned sessions/work items
-        stopped. The default implementation does nothing; adapters with
-        persistent worker-side state (e.g. OpenCode sessions) override it.
+        Called at startup for jobs that were still active when the process
+        died. Adapters with persistent worker-side state (e.g. OpenCode
+        sessions) *collect* results from settled sessions, *reattach* to
+        still-running ones, and mark undeterminable jobs pending for bounded
+        retries — they must not abort recoverable work or fail jobs solely
+        because their original watcher is gone (Phase 4B).
+
+        Jobs left out of ``report.resolved`` fall back to legacy crash
+        recovery in the service. The default implementation resolves
+        nothing, preserving legacy behavior for stateless adapters.
         """
-        return 0
+        return RecoveryReport()

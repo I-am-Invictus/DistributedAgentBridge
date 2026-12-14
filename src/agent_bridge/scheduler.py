@@ -13,7 +13,15 @@ from typing import Optional
 
 from .adapters.base import WorkerAdapter, WorkerUnavailableError
 from .jobs import JobManager
-from .models import TERMINAL_STATES, Job, JobState, WorkerConfig, WorkerStatus
+from .models import (
+    TERMINAL_STATES,
+    InferenceGroupConfig,
+    Job,
+    JobState,
+    WorkerConfig,
+    WorkerStatus,
+    classify_job_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +32,19 @@ _ACTIVE_STATES = frozenset({JobState.ASSIGNED, JobState.RUNNING, JobState.CANCEL
 class Scheduler:
     """Routes jobs to adapters and requests cancellation of running work."""
 
-    def __init__(self, manager: JobManager) -> None:
+    def __init__(
+        self,
+        manager: JobManager,
+        inference_groups: Optional[list[InferenceGroupConfig]] = None,
+    ) -> None:
         self._manager = manager
         self._adapters: dict[str, WorkerAdapter] = {}
         self._configs: dict[str, WorkerConfig] = {}
+        #: Aggregate concurrent-job caps per inference group (Phase 3B R3);
+        #: empty when the registry declares no ``inference:`` section.
+        self._inference_caps: dict[str, int] = {
+            g.group: int(g.max_concurrent_jobs) for g in (inference_groups or [])
+        }
 
     # ----------------------------------------------------------- registry
 
@@ -102,6 +119,14 @@ class Scheduler:
                     job, f"worker {worker_id} marked unavailable; job stays queued"
                 )
                 return self._manager.get_job(job.job_id)
+            blocked = self._capacity_block(worker_id)
+            if blocked:
+                # Decision D5: caps are hard limits — an explicitly pinned
+                # job queues like any other instead of exceeding the cap;
+                # the event-driven sweep re-dispatches it when capacity
+                # frees (plan §10.1 test 5).
+                self._queue_and_log(job, f"{blocked}; job stays queued")
+                return self._manager.get_job(job.job_id)
 
         assert worker_id is not None
         adapter = self._adapters[worker_id]
@@ -109,7 +134,10 @@ class Scheduler:
         try:
             await adapter.submit(job)
         except Exception as exc:
-            self._manager.fail_job(job.job_id, f"dispatch failed: {exc}")
+            error = f"dispatch failed: {exc}"
+            self._manager.fail_job(
+                job.job_id, error, error_class=classify_job_error(error)
+            )
             return self._manager.get_job(job.job_id)
         return self._manager.mark_running(job.job_id)
 
@@ -128,10 +156,60 @@ class Scheduler:
         return dispatched
 
     def _pick_worker(self) -> Optional[str]:
+        """Least-loaded eligible worker, respecting concurrency budgets.
+
+        A worker is eligible when it is available (registry flag + adapter
+        health) and has capacity under its own ``max_concurrent_jobs`` cap
+        and its inference group's aggregate cap (see ``_capacity_block``;
+        group caps count *jobs*, never inference requests). Ties break by
+        registry order, so an unloaded registry behaves exactly like the old
+        first-fit selection.
+        """
+        active = self._active_job_counts()
+        best: Optional[str] = None
+        best_count: Optional[int] = None
         for worker_id, config in self._configs.items():
             adapter = self._adapters.get(worker_id)
-            if config.available and adapter is not None and adapter.is_available():
-                return worker_id
+            if not (config.available and adapter is not None and adapter.is_available()):
+                continue
+            if self._capacity_block(worker_id, active) is not None:
+                continue
+            count = active.get(worker_id, 0)
+            if best_count is None or count < best_count:
+                best, best_count = worker_id, count
+        return best
+
+    def _capacity_block(
+        self, worker_id: str, active: Optional[dict[str, int]] = None
+    ) -> Optional[str]:
+        """Reason string when ``worker_id`` cannot take another job right now.
+
+        Covers the per-worker ``max_concurrent_jobs`` cap and the inference
+        group cap (decision D5; plan §10.1 test 5). Returns ``None`` when the
+        worker has capacity. Both dispatch paths consult this single source of
+        truth, so a job pinned with an explicit ``worker_id`` can never exceed
+        either cap — it queues like any other job and the event-driven sweep
+        re-dispatches it when capacity frees.
+        """
+        config = self._configs.get(worker_id)
+        if config is None:
+            return None
+        if active is None:
+            active = self._active_job_counts()
+        cap = config.max_concurrent_jobs
+        if cap is not None and active.get(worker_id, 0) >= cap:
+            return f"worker {worker_id} at its concurrency cap ({cap})"
+        group = config.inference_group
+        if group:
+            group_cap = self._inference_caps.get(group)
+            if group_cap is not None:
+                group_active = 0
+                for wid, count in active.items():
+                    cfg = self._configs.get(wid)
+                    if cfg is not None and cfg.inference_group == group:
+                        group_active += count
+                if group_active >= group_cap:
+                    return f"inference group {group} at its cap ({group_cap})"
         return None
 
     def _queue_and_log(self, job: Job, reason: str) -> None:

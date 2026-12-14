@@ -1,0 +1,65 @@
+# DistributedAgentBridge engineering-manager OpenCode server — systemd USER
+# unit template (Phase 4D).
+#
+# TEMPLATE ONLY — this phase installs and starts nothing. The manager is an
+# *optional* layer engaged only by projects in `hierarchical` orchestration
+# mode; deploying it is a separate operator step requiring approval (Phase 4A
+# Q4: new unit, new port). To deploy (after review):
+#
+#   1. Create the isolated server config + credentials (see below).
+#   2. Copy this unit to ~/.config/systemd/user/agent-bridge-manager.service.
+#   3. systemctl --user daemon-reload
+#   4. systemctl --user start agent-bridge-manager
+#   5. systemctl --user status agent-bridge-manager
+#
+# Isolation (mirrors the dedicated worker servers, docs/opencode-adapter.md
+# §4): the manager runs its OWN `opencode serve` on its own port (4100), with
+# fully isolated XDG directories and its own credentials. It never shares a
+# process, session, config, or credential with the primary session (4097),
+# worker A (4098), worker B (4099), or the runtime daemon (4310).
+#
+# The manager's model/provider configuration lives in the server's own
+# opencode.json (NOT in the bridge registry and NOT in this unit); the bridge
+# only ever sees the server URL via the `manager:` section of workers.yaml.
+# Suggested provider config for ~/.config/agent-bridge-manager/opencode/
+# opencode.json: model "thor2/qwen4-35b-a3b", provider `thor2` =
+# @ai-sdk/openai-compatible with baseURL http://127.0.0.1:8080/v1 (local
+# inference), permission {"*": "allow"} (non-interactive). Adjust to the
+# deployment's actual inference endpoint.
+#
+# Server-side credentials (~/.config/agent-bridge/manager-serve.env, chmod
+# 600): OPENCODE_SERVER_USERNAME / OPENCODE_SERVER_PASSWORD. The bridge-side
+# credentials (OPENCODE_MANAGER_USERNAME / OPENCODE_MANAGER_PASSWORD, see
+# config/manager.example.env) MUST hold the same values.
+
+[Unit]
+Description=DistributedAgentBridge engineering manager (dedicated OpenCode server)
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=/home/nmc220
+# Fully isolated XDG dirs: the manager never reads/writes the primary session's
+# or a worker's config, data, state, or cache.
+Environment=XDG_CONFIG_HOME=/home/nmc220/.config/agent-bridge-manager
+Environment=XDG_DATA_HOME=/home/nmc220/.local/share/agent-bridge-manager
+Environment=XDG_STATE_HOME=/home/nmc220/.local/state/agent-bridge-manager
+Environment=XDG_CACHE_HOME=/home/nmc220/.cache/agent-bridge-manager
+Environment=OPENCODE_DISABLE_AUTOUPDATE=true
+EnvironmentFile=/home/nmc220/.config/agent-bridge/manager-serve.env
+# Loopback-only, dedicated port 4100 (Phase 4A Q4). Not 4097/4098/4099/4310.
+ExecStart=/home/nmc220/.opencode/bin/opencode serve --hostname 127.0.0.1 --port 4100
+Restart=always
+RestartSec=5
+# Graceful shutdown; the manager is stateless-per-batch, so there is no
+# in-flight session to preserve (any settled session is not an active one).
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening: loopback-only server, no privilege escalation.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

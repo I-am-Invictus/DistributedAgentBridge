@@ -1,0 +1,40 @@
+# DistributedAgentBridge persistent runtime daemon — systemd USER unit template.
+#
+# TEMPLATE ONLY — this phase does not install anything. To deploy (after
+# review), copy to ~/.config/systemd/user/agent-bridge-runtime.service,
+# adjust paths, create the private env file (see
+# config/runtime.example.env), then:
+#
+#   systemctl --user daemon-reload
+#   systemctl --user start agent-bridge-runtime
+#   systemctl --user status agent-bridge-runtime
+#
+# The daemon owns orchestration independently of any MCP client or OpenCode
+# session. It exits 0 on SIGTERM (graceful: lease released, remote worker
+# sessions and worktrees preserved) and non-zero on startup failure or
+# ownership loss, so Restart=on-failure brings it back into the correct
+# ownership state.
+
+[Unit]
+Description=DistributedAgentBridge persistent runtime daemon
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=/home/nmc220/code/DistributedAgentBridge
+EnvironmentFile=/home/nmc220/.config/agent-bridge/runtime.env
+ExecStart=/home/nmc220/code/DistributedAgentBridge/scripts/run-runtime.sh
+Restart=on-failure
+RestartSec=5
+# Graceful shutdown: the daemon stops accepting, persists state, and releases
+# the ownership lease. Remote worker sessions are never aborted by shutdown.
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening: loopback-only control API, no privilege escalation.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

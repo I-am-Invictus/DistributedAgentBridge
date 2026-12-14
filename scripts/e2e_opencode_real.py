@@ -14,9 +14,10 @@ Scenarios
   3. failure  — worker server stopped mid-job (job fails, not silently
                 completed); a second job fails dispatch while the server
                 is down; server restarted and health-checked
-  4. crash    — bridge process SIGKILLed mid-job; on restart the orphaned
-                OpenCode session is reconciled (aborted) and the job is
-                marked FAILED with an explicit error
+  4. crash    — bridge process SIGKILLed mid-job; on restart the bridge
+                reattaches to the surviving OpenCode session (Phase 4B:
+                recoverable work is never destroyed) and the job runs to its
+                natural conclusion
 
 Preconditions
   * dedicated worker server running:
@@ -62,6 +63,10 @@ CREDS_FILE = Path.home() / ".config" / "agent-bridge" / "bridge.env"
 SUCCESS_TIMEOUT = 600.0
 CANCEL_TIMEOUT = 120.0
 FAILURE_TIMEOUT = 120.0
+# Phase 4B crash-recovery scenario: the reattached job must finish its real
+# work, and the bounded reconciliation retries (3 attempts, 60 s apart by
+# default) can delay classification, so the window is generous.
+CRASH_RECOVERY_TIMEOUT = 600.0
 
 
 # --------------------------------------------------------------------- utils
@@ -197,13 +202,20 @@ def kill_bridge_processes(db_path: Path) -> list[int]:
 class Bridge:
     """One bridge subprocess speaking real MCP over stdio."""
 
-    def __init__(self, db_path: Path, log_path: Path) -> None:
+    def __init__(
+        self, db_path: Path, log_path: Path, config_path: Path | None = None
+    ) -> None:
         self.db_path = db_path
         self._log_path = log_path
         self._log = open(log_path, "a", encoding="utf-8")
         self._params = StdioServerParameters(
             command=str(BRIDGE_SCRIPT),
-            args=["--db", str(db_path), "--config", str(CONFIG_PATH)],
+            args=[
+                "--db",
+                str(db_path),
+                "--config",
+                str(config_path or CONFIG_PATH),
+            ],
             env=dict(os.environ),
             cwd=str(REPO_ROOT),
         )
@@ -244,9 +256,14 @@ class Bridge:
             raise RuntimeError(f"tool {name} failed: {text}")
         return result.structured_content
 
-    async def start_job(self, task: str, repo_path: str) -> dict:
+    async def start_job(
+        self, task: str, repo_path: str, worker_id: str | None = None
+    ) -> dict:
         return await self.tool(
-            "worker_start", task=task, repo_path=repo_path, worker_id=WORKER_ID
+            "worker_start",
+            task=task,
+            repo_path=repo_path,
+            worker_id=worker_id or WORKER_ID,
         )
 
     async def status(self, job_id: str) -> dict:
@@ -426,23 +443,31 @@ async def scenario_bridge_crash(db_path: Path, repo: str, run_dir: Path) -> dict
 
     print("[crash] restarting the bridge against the same database")
     async with Bridge(db_path, run_dir / "bridge-crash2.log") as bridge:
-        status = await bridge.wait_terminal(job_id, FAILURE_TIMEOUT)
-        assert status["state"] == "FAILED", f"expected FAILED after crash, got {status}"
-        error = status["error"] or ""
-        assert "restart" in error.lower(), f"error must explain the restart: {error}"
-        print(f"[crash] job {job_id} FAILED after restart with: {error[:160]}")
+        # Phase 4B: the worker session survived the bridge crash. The
+        # restarted bridge reattaches its watcher instead of aborting the
+        # session and failing the job, so the job runs to its natural
+        # conclusion — recoverable work is never destroyed by a restart.
+        #
+        # NOTE (Phase 4B): this expectation was updated from
+        # "FAILED + session aborted by reconciliation" to "COMPLETED +
+        # session left alone". The script was NOT re-executed during the
+        # Phase 4B implementation (it requires the dedicated worker server
+        # and credentials); run it manually before trusting crash recovery
+        # in production. The longer timeout accounts for the bounded
+        # reconciliation retries (default: 3 attempts, 60 s apart) should
+        # the session list lag session discovery.
+        status = await bridge.wait_terminal(job_id, CRASH_RECOVERY_TIMEOUT)
+        assert (
+            status["state"] == "COMPLETED"
+        ), f"expected COMPLETED after crash recovery, got {status}"
+        result = await bridge.result(job_id)
+        assert result.get("result"), f"collected result must be present: {result}"
+        print(f"[crash] job {job_id} COMPLETED after restart (reattached)")
 
-        # the orphaned session must have been reconciled (aborted) on the server
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            statuses = worker_server_get("/session/status") or {}
-            entry = statuses.get(session_id) or {}
-            if entry.get("type") not in ("busy", "retry"):
-                break
-            await asyncio.sleep(1.0)
-        else:
-            raise TimeoutError(f"orphaned session {session_id} was never reconciled")
-        print(f"[crash] orphaned session {session_id} reconciled (no longer busy)")
+        # Phase 4B no longer aborts orphaned sessions, so there is nothing
+        # to wait for on the server side; the job's COMPLETED state above
+        # already proves the session settled on its own.
+        print(f"[crash] session {session_id} left intact (not reconciled away)")
     return {"job_id": job_id, "session_id": session_id}
 
 
@@ -454,7 +479,7 @@ async def main() -> int:
     parser.add_argument(
         "--skip-crash",
         action="store_true",
-        help="skip the bridge-crash/reconciliation scenario",
+        help="skip the bridge-crash/recovery scenario",
     )
     args = parser.parse_args()
 

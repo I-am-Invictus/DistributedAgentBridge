@@ -39,6 +39,12 @@ The message log's exact behavior (observed):
 - `patch` parts carry `files`: **absolute paths** (includes `__pycache__`
   noise) — the reliable source for `files_changed` (the diff endpoint is kept
   only as a fallback).
+- Assistant `info` carries the model as **flat `modelID`/`providerID`
+  strings** and usage as `tokens {total, input, output, reasoning, cache}` —
+  the OpenAPI schema instead describes a nested `model {id, providerID,
+  variant?}` object. The driver reads the wire shape first and accepts the
+  nested one as a fallback (confirmed on the first real run; plan §9 R2
+  acceptance A1).
 - Turns can be quiet for **6+ minutes** mid-flight (an assistant message with
   zero parts for ~6 min, then completing normally) — stall detection must be
   generous (default 900 s).
@@ -176,6 +182,9 @@ from the **bridge process environment**, never from this file. The distinct
 ```sh
 OPENCODE_BRIDGE_WORKER_USERNAME=agent-bridge-worker
 OPENCODE_BRIDGE_WORKER_PASSWORD=<generated secret>
+# Worker B (port 4099, Phase 3B R5):
+OPENCODE_BRIDGE_WORKER2_USERNAME=bridge-worker2
+OPENCODE_BRIDGE_WORKER2_PASSWORD=<generated secret>
 ```
 
 Start the bridge through `scripts/run-bridge.sh`, which sources that file
@@ -239,6 +248,77 @@ curl -su "$OPENCODE_SERVER_USERNAME:$OPENCODE_SERVER_PASSWORD" \
 journalctl --user -u agent-bridge-opencode-worker -f
 tail -f ~/.local/share/agent-bridge-worker/opencode/log/*.log
 ```
+
+### Second worker: worker2 (port 4099, Phase 3B R5)
+
+Worker B mirrors worker A exactly — same `opencode serve` binary, same
+provider config (provider `thor2` → `http://127.0.0.1:8082/v1`, model
+`qwen4-35b-a3b`, `permission: {"*": "allow"}`) — with everything isolated
+along a parallel axis:
+
+| Piece | Worker A | Worker B (worker2) |
+| --- | --- | --- |
+| Port | 4098 | 4099 |
+| Unit | `agent-bridge-opencode-worker.service` | `agent-bridge-opencode-worker2.service` |
+| XDG dirs | `agent-bridge-worker` (config/data/state/cache) | `agent-bridge-worker2` (config/data/state/cache) |
+| Server credentials | `worker-serve.env` (`OPENCODE_SERVER_*`) | `worker2-serve.env` (`OPENCODE_SERVER_*`) |
+| Bridge-side credentials | `OPENCODE_BRIDGE_WORKER_*` | `OPENCODE_BRIDGE_WORKER2_*` |
+| Registry entry | `thor128-opencode-qwen4` | `thor128-opencode-qwen4-b` (`max_concurrent_jobs: 1`) |
+| Worktree root | `…/agent-bridge/worktrees` | `…/agent-bridge/worktrees/worker-b` |
+
+Both entries declare `inference_group: qwen4-thor128-2`; the registry's
+`inference:` section caps the group at 2 concurrent jobs total (decision D5).
+Lifecycle and health commands are worker A's with the `worker2`/4099
+substitutions:
+
+```bash
+systemctl --user status agent-bridge-opencode-worker2
+set -a; . ~/.config/agent-bridge/worker2-serve.env; set +a
+curl -su "$OPENCODE_SERVER_USERNAME:$OPENCODE_SERVER_PASSWORD" \
+  http://127.0.0.1:4099/global/health
+journalctl --user -u agent-bridge-opencode-worker2 -f
+```
+
+#### Removing worker2
+
+1. `systemctl --user disable --now agent-bridge-opencode-worker2`
+2. Registry: set the `thor128-opencode-qwen4-b` entry `available: false`
+   (soft) or delete the entry (hard) in `config/workers.yaml`.
+3. Optional cleanup: the unit file, the four `agent-bridge-worker2` XDG
+   dirs, `worker2-serve.env`, the `OPENCODE_BRIDGE_WORKER2_*` lines in
+   `bridge.env`, and `…/agent-bridge/worktrees/worker-b` (after reviewing
+   any preserved job worktrees).
+4. Nothing else is affected: worker A, the primary server, llama-swap on
+   thor128-2, and the tunnel are independent of worker2.
+
+#### Inference tunnel dependency (decision D6)
+
+Both workers reach Qwen4 on thor128-2 through a **local port forward**:
+
+```
+127.0.0.1:8082 (thor128)  --ssh-->  127.0.0.1:8081 (thor128-2, llama-swap)
+```
+
+The tunnel is a bare `ssh` process — deliberately not systemd-managed (D6):
+
+```bash
+ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:8082:127.0.0.1:8081 nmc220@thor128-2
+```
+
+Operational assumptions:
+
+- It has no boot persistence: after a thor128 reboot it must be re-established
+  manually (the command above; the running instance uses exactly these flags).
+- If it dies, worker servers stay *healthy* (`/global/health` does not touch
+  :8082) but jobs fail at inference time. Detect with a smoke job or
+  `scripts/verify_worker_config.py` (compares the registry's expected
+  `inference_endpoint` against each server's provider config), then
+  re-establish the tunnel.
+- Nothing in the bridge or the workers should restart, reconfigure, or
+  monitor llama-swap on thor128-2 — inference infrastructure is out of scope
+  by design (docs/architecture.md §1).
 
 The primary instance (`~/.config/systemd/user/opencode-serve.service`, port
 4097, `OPENCODE_SERVER_*` env) must not be modified for bridge work; the two
@@ -310,13 +390,18 @@ git -C <repo_path> branch -D agent-bridge/<job_id>   # only when discarding
 3. **Dispatch** queued jobs.
 
 The summary (`{"reconciled", "recovered", "dispatched"}`) is logged at startup.
-Recovery ownership is guarded by a **lease** (`<db>.lease`, holding the
-owner pid): a second bridge process that starts while another live bridge
-owns the database skips reconcile/recover/dispatch and serves read-only, so
-it cannot abort sessions the owner is actively watching. A lease with a dead
-pid is taken over at the next startup; a clean shutdown releases it. If a
-bridge died hard and a later one refuses to recover, verify the pid
-(`kill -0 <pid>`) and remove the lease file.
+Recovery ownership is guarded by a **lease** (`<db>.lease`): the file carries
+a `lease_id` ownership token, the owner pid, and a `heartbeat_at` timestamp
+refreshed every 10 s (TTL 60 s). A second bridge process that starts while
+another live bridge owns the database with a fresh heartbeat skips
+reconcile/recover/dispatch and serves read-only, so it cannot abort sessions
+the owner is actively watching. A lease with a dead pid — or a live pid
+whose heartbeat has gone stale (hung owner) — is taken over at the next
+startup; ownership is re-checked before every recovery phase and dispatch
+sweep, so a taken-over bridge stops dispatching new work even while still
+alive. A clean shutdown releases the lease only while the releasing process
+still owns it. Legacy lease files without `heartbeat_at` are honored
+conservatively: only a dead pid is taken over.
 
 **Known limitations (deliberate, documented):**
 

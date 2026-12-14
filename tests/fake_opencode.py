@@ -28,6 +28,21 @@ class FakeOpenCode:
         self.require_auth: tuple[str, str] | None = None
         self.complete_after = 0.1
         self.complete_mode = "text"
+        # Optional override for the assistant reply text (Phase 4D manager
+        # tests need the session to return a structured decision JSON). None
+        # preserves the default "worker completed task: ..." reply.
+        self.reply_text: str | None = None
+        # Dynamic reply hook (Phase 4F.2): ``reply_fn(session, body) -> str``
+        # takes precedence over ``reply_text`` — used by the process-level
+        # hierarchical simulation, where the scripted manager inspects the
+        # rendered packet and answers per batch.
+        self.reply_fn = None
+        # Controlled-worker hook (Phase 4F.2): ``work_fn(session, body)``
+        # runs on the success path *before* the assistant reply is produced
+        # (e.g. real git commits inside ``session["directory"]``, the job's
+        # worktree), so a simulated worker leaves deterministic repository
+        # state with zero inference.
+        self.work_fn = None
         self.error_name = "APIError"
         self.error_message = "upstream provider failed"
         self.wait_cap = 5.0
@@ -42,6 +57,16 @@ class FakeOpenCode:
         self.last_prompt: tuple[str, dict] | None = None
         self.aborted_sessions: list[str] = []
         self.prompt_count = 0
+
+        # R2: server configuration reported by GET /config/providers, and the
+        # telemetry attached to assistant messages (info.model / info.tokens).
+        # Shapes verified against the installed OpenCode 1.18.27 API.
+        self.provider_id = "thor2"
+        self.model_id = "qwen4-35b-a3b"
+        self.base_url = "http://127.0.0.1:8082/v1"
+        self.model_limits = {"context": 262144, "output": 32768}
+        self.telemetry = True
+        self.message_tokens = {"input": 1000, "output": 200, "reasoning": 50}
 
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -100,6 +125,29 @@ class FakeOpenCode:
         user, password = self.require_auth or ("", "")
         token = base64.b64encode(f"{user}:{password}".encode()).decode()
         return f"Basic {token}"
+
+    def providers_payload(self) -> dict:
+        """GET /config/providers shape (verified against OpenCode 1.18.27):
+        a list of Provider objects with ``options.baseURL`` and ``models``
+        keyed by model id, each carrying its ``limit`` block."""
+        return {
+            "providers": [
+                {
+                    "id": self.provider_id,
+                    "name": f"Fake {self.provider_id}",
+                    "options": {"baseURL": self.base_url},
+                    "models": {
+                        self.model_id: {
+                            "id": self.model_id,
+                            "providerID": self.provider_id,
+                            "name": f"Fake {self.model_id}",
+                            "limit": dict(self.model_limits),
+                        }
+                    },
+                }
+            ],
+            "default": {},
+        }
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -169,6 +217,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(
                 200, {"healthy": self.fake.health_healthy, "version": "1.18.27-fake"}
             )
+            return
+
+        if path == "/config/providers":
+            self._send_json(200, self.fake.providers_payload())
             return
 
         if path == "/session/status":
@@ -339,6 +391,22 @@ class _Handler(BaseHTTPRequestHandler):
                 "role": "assistant",
                 "time": {"created": now, "completed": now},
             }
+            if fake.telemetry:
+                # Real wire shape (OpenCode 1.18.27, verified against a live
+                # server): flat modelID/providerID strings; tokens carry
+                # total + cache alongside the three counters.
+                t_in = fake.message_tokens.get("input", 0)
+                t_out = fake.message_tokens.get("output", 0)
+                t_rea = fake.message_tokens.get("reasoning", 0)
+                info["modelID"] = fake.model_id
+                info["providerID"] = fake.provider_id
+                info["tokens"] = {
+                    "total": t_in + t_out + t_rea,
+                    "input": t_in,
+                    "output": t_out,
+                    "reasoning": t_rea,
+                    "cache": {"read": 0, "write": 0},
+                }
             if session["aborted"]:
                 info["error"] = {
                     "name": "MessageAbortedError",
@@ -352,18 +420,26 @@ class _Handler(BaseHTTPRequestHandler):
                 }
                 session["messages"].append({"info": info, "parts": []})
             else:
-                task_text = ""
-                for part in body.get("parts") or []:
-                    if part.get("type") == "text":
-                        task_text = part.get("text", "")
-                        break
+                if fake.work_fn is not None:
+                    fake.work_fn(session, body)
+                if fake.reply_fn is not None:
+                    reply = fake.reply_fn(session, body)
+                elif fake.reply_text is not None:
+                    reply = fake.reply_text
+                else:
+                    task_text = ""
+                    for part in body.get("parts") or []:
+                        if part.get("type") == "text":
+                            task_text = part.get("text", "")
+                            break
+                    reply = f"worker completed task: {task_text[:80]}"
                 session["messages"].append(
                     {
                         "info": info,
                         "parts": [
                             {
                                 "type": "text",
-                                "text": f"worker completed task: {task_text[:80]}",
+                                "text": reply,
                             }
                         ],
                     }

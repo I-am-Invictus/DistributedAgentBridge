@@ -13,6 +13,18 @@
 mock:
   delay_seconds: 2.0
 
+# Shared inference backends (Phase 3B R3). Workers that use the same
+# inference endpoint declare it via `inference_group`; the scheduler then
+# caps the TOTAL concurrent jobs across all workers in the group. The cap
+# counts jobs, never inference requests or tokens — the bridge is not an
+# inference proxy. The value is an experimental limit (decision D5), not a
+# proven backend capacity; it is calibrated by the R6 performance
+# comparison. Worker execution capacity remains the separate per-worker
+# `max_concurrent_jobs` field.
+inference:
+  - group: qwen4-thor128-2
+    max_concurrent_jobs: 2
+
 workers:
   - worker_id: thor128-2-qwen4
     machine: thor128-2
@@ -50,11 +62,19 @@ workers:
 # Each job gets its own git worktree (branch agent-bridge/<job_id>) under
 # `worktree.root`, created from the target repo's clean HEAD; worktrees are
 # preserved for review and removed only explicitly.
+  # `model` and `inference_endpoint` below are EXPECTED values used only by
+  # scripts/verify_worker_config.py to check this worker's server against the
+  # registry (string comparison; the bridge core never dereferences them and
+  # never sends inference traffic). The authoritative inference configuration
+  # lives in this worker server's own opencode.json (Phase 3B R2, plan §6).
   - worker_id: thor128-opencode-qwen4
     machine: thor128
     worker_type: opencode-session
     adapter: opencode
     available: true
+    model: qwen4-35b-a3b
+    inference_endpoint: http://127.0.0.1:8082/v1
+    inference_group: qwen4-thor128-2
     metadata:
       opencode:
         url: http://127.0.0.1:4098
@@ -62,3 +82,27 @@ workers:
         password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
       worktree:
         root: /home/nmc220/.local/share/agent-bridge/worktrees
+
+  # Worker B (Phase 3B R5): second dedicated OpenCode worker — same inference
+  # path (Qwen4 on thor128-2 via the local tunnel), but its own port (4099),
+  # XDG dirs (agent-bridge-worker2), credentials (OPENCODE_BRIDGE_WORKER2_*),
+  # and worktree root (worktrees/worker-b). Per-worker cap 1; the shared
+  # inference group cap (2) bounds the pair jointly (decisions D5/D8).
+  # Removal: stop/disable the worker2 unit, set `available: false` here, or
+  # delete the entry (docs/opencode-adapter.md §4).
+  - worker_id: thor128-opencode-qwen4-b
+    machine: thor128
+    worker_type: opencode-session
+    adapter: opencode
+    available: true
+    max_concurrent_jobs: 1
+    model: qwen4-35b-a3b
+    inference_endpoint: http://127.0.0.1:8082/v1
+    inference_group: qwen4-thor128-2
+    metadata:
+      opencode:
+        url: http://127.0.0.1:4099
+        username_env: OPENCODE_BRIDGE_WORKER2_USERNAME
+        password_env: OPENCODE_BRIDGE_WORKER2_PASSWORD
+      worktree:
+        root: /home/nmc220/.local/share/agent-bridge/worktrees/worker-b

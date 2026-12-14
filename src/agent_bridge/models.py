@@ -61,6 +61,165 @@ def is_valid_transition(current: JobState, target: JobState) -> bool:
     return target in ALLOWED_TRANSITIONS[current]
 
 
+#: Failure classification taxonomy (Phase 4A design §11.4). The runtime
+#: classifies *deterministic* failure signals only; semantic correctness
+#: verdicts belong to the review layers (manager / principal engineer) and
+#: never to this taxonomy. ``None`` means "not classified" (records written
+#: before Phase 4B, or paths that did not classify).
+ERROR_CLASS_INFRASTRUCTURE = "infrastructure"
+ERROR_CLASS_WORKER = "worker"
+ERROR_CLASS_SEMANTIC = "semantic"
+ERROR_CLASS_CANCELLED = "cancelled"
+ERROR_CLASS_UNKNOWN = "unknown"
+ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        ERROR_CLASS_INFRASTRUCTURE,
+        ERROR_CLASS_WORKER,
+        ERROR_CLASS_SEMANTIC,
+        ERROR_CLASS_CANCELLED,
+        ERROR_CLASS_UNKNOWN,
+    }
+)
+
+
+def classify_job_error(error: Optional[str]) -> str:
+    """Deterministically classify a job error string (Phase 4A §11.4).
+
+    The bridge's own failure messages have stable, controlled formats; this
+    maps them to the taxonomy without any inference. Unknown shapes default
+    to ``worker`` (the worker surfaced the failure); internal watcher bugs
+    map to ``unknown``. This function never claims semantic understanding of
+    an implementation's correctness — that is a review-layer decision.
+    """
+    if not error:
+        return ERROR_CLASS_UNKNOWN
+    if error.startswith("opencode connection error:"):
+        return ERROR_CLASS_INFRASTRUCTURE
+    if error.startswith("dispatch failed:"):
+        return ERROR_CLASS_INFRASTRUCTURE
+    if "interrupted by server restart" in error:
+        return ERROR_CLASS_INFRASTRUCTURE
+    if "unavailable:" in error and error.startswith("worker '"):
+        return ERROR_CLASS_INFRASTRUCTURE
+    if error.startswith("opencode watcher error:"):
+        return ERROR_CLASS_UNKNOWN
+    # Stall / wait-bound / no-reply / assistant-typed errors are all
+    # worker-side outcomes.
+    return ERROR_CLASS_WORKER
+
+
+class TaskState(str, enum.Enum):
+    """Lifecycle states of a durable engineering task (Phase 4A §5.2).
+
+    A task is engineering intent; a :class:`Job` is one execution attempt's
+    vehicle. Task completion is distinct from job completion: a COMPLETED
+    job only makes implementation *available for review* — the task reaches
+    its own COMPLETED state only after an explicit review approval and a
+    recorded integration decision.
+    """
+
+    PENDING_DEPS = "PENDING_DEPS"
+    READY = "READY"
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    AWAITING_REVIEW = "AWAITING_REVIEW"
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+    AWAITING_INTEGRATION = "AWAITING_INTEGRATION"
+    COMPLETED = "COMPLETED"
+    FAILED_ATTEMPTS = "FAILED_ATTEMPTS"
+    BLOCKED = "BLOCKED"
+    ESCALATED = "ESCALATED"
+    CANCELLED = "CANCELLED"
+
+
+TASK_TERMINAL_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.COMPLETED, TaskState.CANCELLED}
+)
+
+#: Legal task transitions (Phase 4A §5.2). Terminal states have no outgoing
+#: edges except CANCELLED's absence; FAILED_ATTEMPTS may only be escalated
+#: or cancelled (a fresh budget is an explicit operator/manager action via
+#: ESCALATED -> READY).
+ALLOWED_TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
+    TaskState.PENDING_DEPS: frozenset(
+        {TaskState.READY, TaskState.BLOCKED, TaskState.ESCALATED, TaskState.CANCELLED}
+    ),
+    TaskState.READY: frozenset(
+        {
+            TaskState.QUEUED,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.QUEUED: frozenset(
+        {
+            TaskState.RUNNING,
+            # QUEUED -> READY releases a claimed-but-never-executed attempt
+            # (dispatch setup failure, crash reconciliation, or an
+            # infrastructure-classified job failure that must not consume
+            # the task's attempt budget).
+            TaskState.READY,
+            TaskState.FAILED_ATTEMPTS,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.RUNNING: frozenset(
+        {
+            TaskState.AWAITING_REVIEW,
+            TaskState.READY,
+            TaskState.FAILED_ATTEMPTS,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.AWAITING_REVIEW: frozenset(
+        {
+            TaskState.CHANGES_REQUESTED,
+            TaskState.AWAITING_INTEGRATION,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.CHANGES_REQUESTED: frozenset(
+        {
+            TaskState.READY,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.AWAITING_INTEGRATION: frozenset(
+        {
+            TaskState.COMPLETED,
+            TaskState.BLOCKED,
+            TaskState.ESCALATED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.COMPLETED: frozenset(),
+    TaskState.FAILED_ATTEMPTS: frozenset(
+        {TaskState.ESCALATED, TaskState.CANCELLED}
+    ),
+    TaskState.BLOCKED: frozenset(
+        {TaskState.READY, TaskState.ESCALATED, TaskState.CANCELLED}
+    ),
+    TaskState.ESCALATED: frozenset(
+        {TaskState.READY, TaskState.BLOCKED, TaskState.CANCELLED}
+    ),
+    TaskState.CANCELLED: frozenset(),
+}
+
+
+def is_valid_task_transition(current: TaskState, target: TaskState) -> bool:
+    """True if ``current -> target`` is a legal task transition."""
+    return target in ALLOWED_TASK_TRANSITIONS[current]
+
+
 class Job(BaseModel):
     """A single delegated task and its execution metadata."""
 
@@ -76,6 +235,12 @@ class Job(BaseModel):
     result: Optional[dict[str, Any]] = None
     error: Optional[str] = None
     status_message: Optional[str] = None
+    #: Deterministic failure classification (Phase 4B; ``None`` for records
+    #: written before the migration or by paths that did not classify).
+    error_class: Optional[str] = None
+    #: Durable engineering task this job executes as an attempt of (Phase
+    #: 4B); ``None`` for direct-mode jobs that predate the task layer.
+    task_id: Optional[str] = None
 
 
 class TestResult(BaseModel):
@@ -99,6 +264,15 @@ class JobResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
     log_ref: str
     duration_seconds: Optional[float] = None
+    #: Optional telemetry (Phase 3B R2, decision D9 — additive; MCP tool
+    #: signatures unchanged): the model the worker session *actually used*
+    #: ("providerID/modelID", from assistant messages' ``info.model``) and
+    #: per-job token usage summed over the session's assistant turns.
+    #: ``None`` when the server reported none (older results lack these).
+    model_used: Optional[str] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    reasoning_tokens: Optional[int] = None
 
 
 class WorkerConfig(BaseModel):
@@ -115,6 +289,37 @@ class WorkerConfig(BaseModel):
     adapter: str = "mock"
     available: bool = True
     metadata: dict[str, Any] = Field(default_factory=dict)
+    #: Maximum concurrent jobs this worker will accept; ``None`` = no explicit
+    #: cap. Used by the scheduler for budget-aware selection. The bridge is
+    #: the only dispatcher, so the scheduler is the enforcing point.
+    max_concurrent_jobs: Optional[int] = None
+    #: Optional capability tags (e.g. ``["opencode", "git"]``) for filtering
+    #: which workers can serve a job. Empty = no capability filtering.
+    capabilities: list[str] = Field(default_factory=list)
+    #: Optional inference-group identifier (Phase 3B R3). Workers that share
+    #: the same inference backend declare the same group; the scheduler then
+    #: enforces the registry-level aggregate cap on *concurrent jobs* for the
+    #: whole group (see :class:`InferenceGroupConfig`). ``None`` = not grouped.
+    inference_group: Optional[str] = None
+
+
+class InferenceGroupConfig(BaseModel):
+    """Aggregate concurrency limit for a shared inference backend.
+
+    Worker execution capacity and inference capacity are separate concepts
+    (decision D5): several workers may share one inference endpoint, and they
+    declare that sharing via ``WorkerConfig.inference_group``. The scheduler
+    refuses to dispatch more than ``max_concurrent_jobs`` concurrent jobs in
+    total across all workers of a group. The cap counts *jobs*, never
+    inference requests or tokens — the bridge is not an inference proxy or
+    router, and the value is an experimental limit calibrated by measurement,
+    not a proven backend capacity.
+    """
+
+    #: Group identifier referenced by ``WorkerConfig.inference_group``.
+    group: str
+    #: Maximum concurrent jobs across all workers in this group (>= 1).
+    max_concurrent_jobs: int
 
 
 class WorkerStatus(BaseModel):
@@ -155,6 +360,10 @@ class JobStatusResponse(BaseModel):
     #: branch and resolved base commit needed to review and integrate the
     #: work explicitly. ``None`` when the job has no worktree (yet).
     worktree: Optional[WorktreeInfo] = None
+    #: Deterministic failure classification (additive, Phase 4B).
+    error_class: Optional[str] = None
+    #: Durable engineering task this job is an attempt of (additive, Phase 4B).
+    task_id: Optional[str] = None
 
 
 class JobResultResponse(BaseModel):
@@ -201,3 +410,151 @@ class WorktreeInfo(BaseModel):
     base: Optional[str] = None
     created_at: str = Field(default_factory=utc_now)
     removed_at: Optional[str] = None
+
+
+# ------------------------------------------------------------ task layer
+#
+# Durable engineering entities (Phase 4A §5, §12.1). They live above jobs:
+# a task is engineering intent that survives failed execution attempts,
+# while a job is one attempt's execution vehicle.
+
+
+class EventRecord(BaseModel):
+    """One append-only event-log row (Phase 4A §8.2). ``id`` is the cursor."""
+
+    id: int
+    ts: str
+    kind: str
+    entity_type: str
+    entity_id: str
+    project_id: Optional[str] = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    severity: str = "info"
+
+
+class Project(BaseModel):
+    project_id: str
+    name: str
+    repo_path: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now)
+
+
+class Milestone(BaseModel):
+    milestone_id: str
+    project_id: str
+    title: str
+    plan_ref: Optional[str] = None
+    status: str = "draft"
+    created_at: str = Field(default_factory=utc_now)
+
+
+class Task(BaseModel):
+    """A durable engineering task (Phase 4A §5.1)."""
+
+    task_id: str
+    project_id: Optional[str] = None
+    milestone_id: Optional[str] = None
+    title: str
+    spec: str
+    repo_path: str
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    state: TaskState = TaskState.PENDING_DEPS
+    max_attempts: int = 3
+    attempts_used: int = 0
+    authorized_files: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now)
+    updated_at: str = Field(default_factory=utc_now)
+
+
+class TaskAttempt(BaseModel):
+    """One submission of a task to a worker (Phase 4A §5.4)."""
+
+    attempt_id: str
+    task_id: str
+    attempt_no: int
+    job_id: Optional[str] = None
+    state: str = "submitted"
+    error_class: Optional[str] = None
+    notes: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now)
+    ended_at: Optional[str] = None
+
+
+class Review(BaseModel):
+    review_id: str
+    task_id: str
+    attempt_id: Optional[str] = None
+    reviewer: str
+    verdict: str
+    findings: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now)
+
+
+class Integration(BaseModel):
+    integration_id: str
+    task_id: str
+    status: str
+    branch: Optional[str] = None
+    base: Optional[str] = None
+    merged_commit: Optional[str] = None
+    conflict_notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    decided_by: str
+    created_at: str = Field(default_factory=utc_now)
+    #: Phase 4F.2 executor evidence (``None`` for records written by the
+    #: manual record-only path or by pre-4F.2 code).
+    #: Exact worker commit the reviewed result was produced at.
+    worker_commit: Optional[str] = None
+    #: Branch the executor merges into (repo's checked-out branch).
+    target_branch: Optional[str] = None
+    #: Id of the approving review binding this integration to an attempt.
+    review_ref: Optional[str] = None
+    #: JSON snapshot of the authorization decision (mode, decided_by, risk).
+    authorization: Optional[dict] = None
+    #: JSON verification evidence (command, exit_code, status, output_tail).
+    verification: Optional[dict] = None
+    #: Failure classification for non-merged outcomes.
+    failure_class: Optional[str] = None
+    #: Target-branch tip recorded before the merge (recovery reference).
+    rollback_ref: Optional[str] = None
+
+
+# ------------------------------------------------- Phase 4B response models
+
+
+class JobStatusManyResponse(BaseModel):
+    """Batched status for ``worker_status_many`` (direct-mode cost cut)."""
+
+    statuses: list[JobStatusResponse] = Field(default_factory=list)
+    missing: list[str] = Field(default_factory=list)
+
+
+class EventBatchResponse(BaseModel):
+    """Compact event deltas for ``worker_events`` (Phase 4A §8.3)."""
+
+    events: list[EventRecord] = Field(default_factory=list)
+    #: Cursor to pass as ``since_cursor`` on the next call.
+    cursor: int = 0
+    has_more: bool = False
+
+
+class JobAwaitResponse(BaseModel):
+    """Bounded-wait result for ``worker_await`` (Phase 4A §8.1)."""
+
+    status: JobStatusResponse
+    #: True when the wait timed out before a terminal state was reached.
+    pending: bool
+
+
+class TaskSubmitResponse(BaseModel):
+    task: Task
+    attempt: Optional[TaskAttempt] = None
+    job: Optional[JobStartedResponse] = None
+    message: str = ""
+
+
+class TaskListResponse(BaseModel):
+    tasks: list[Task] = Field(default_factory=list)
+    count: int = 0

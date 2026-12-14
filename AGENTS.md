@@ -49,3 +49,19 @@ Full orchestration rules: `docs/orchestration.md`.
 - Workers never merge, push, or delete branches; integration is explicit
   and git-native, performed by the reviewing agent.
 - Do not commit changes without explicit user approval.
+
+## Cost-first orchestration (binding requirement)
+
+Cost minimization is a primary system design requirement: optimize for
+**verified engineering output per dollar**, not model utilization, token
+throughput, or development speed.
+
+The 15 canonical cost-first principles are authoritative and preserved in
+`docs/cost-first-orchestration.md`. **Every implementation phase must consult
+that document and report per-principle compliance with supporting evidence —
+never claim compliance without evidence.** The default operating profile is
+**Economy Hybrid**: a deterministic runtime for all monitoring/scheduling,
+local models for routine management/implementation, external frontier models
+only for high-value decisions, automatic paid API invocation disabled by
+default, and local-only operation fully supported. Phase 4C compliance is
+mapped in `docs/phase-4c-results.md` §3.

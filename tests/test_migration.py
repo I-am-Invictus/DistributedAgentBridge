@@ -1,0 +1,349 @@
+"""Phase 4B/4D/4E: versioned SQLite migration tests.
+
+Covers the v0 -> v1 migration (table creation, additive ``jobs`` columns,
+replay safety, the forward-only guard against newer schemas, and migration of
+a pre-existing v0 database with live rows), the Phase 4D v1 -> v2 migration
+(the engineering-manager layer: ``escalations``, ``manager_batches``,
+``manager_decisions``, ``metrics_counters``), and the Phase 4E v2 -> v3
+migration (the principal-engineer interface and cost-first controls:
+``principal_packets``, ``principal_responses``, ``cost_policy``,
+``cost_usage``), including migration of pre-existing databases with live rows.
+"""
+
+import sqlite3
+
+import pytest
+
+from agent_bridge import storage
+from agent_bridge.storage import (
+    SCHEMA_VERSION,
+    JobStore,
+    SchemaVersionError,
+    _column_exists,
+    _migrate,
+)
+
+
+def test_fresh_database_is_at_schema_version(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        assert _column_exists(store.connection, "jobs", "error_class")
+        assert _column_exists(store.connection, "jobs", "task_id")
+        # v1 tables exist.
+        tables = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        for name in (
+            "projects",
+            "milestones",
+            "tasks",
+            "task_deps",
+            "task_attempts",
+            "reviews",
+            "integrations",
+            "events",
+            "manager_state",
+        ):
+            assert name in tables
+    finally:
+        store.close()
+
+
+def test_migration_is_replay_safe(tmp_path):
+    """Re-applying the migration to an already-migrated database changes
+    nothing and raises nothing."""
+    db_path = tmp_path / "jobs.db"
+    store = JobStore(db_path)
+    store.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        before = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        version = _migrate(conn)
+        assert version == before == SCHEMA_VERSION
+        # Columns are not duplicated (still exactly one of each).
+        cols = [
+            row[1]
+            for row in conn.execute("PRAGMA table_info(jobs)")
+        ]
+        assert cols.count("error_class") == 1
+        assert cols.count("task_id") == 1
+    finally:
+        conn.close()
+
+
+def test_newer_schema_version_is_rejected(tmp_path):
+    db_path = tmp_path / "jobs.db"
+    store = JobStore(db_path)
+    store.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.commit()
+        with pytest.raises(SchemaVersionError):
+            _migrate(conn)
+        with pytest.raises(SchemaVersionError):
+            JobStore(db_path)
+    finally:
+        conn.close()
+
+
+def test_v0_database_migrates_with_live_rows(tmp_path):
+    """A database written by pre-4B code (no v1 tables, no new job columns)
+    migrates in place; existing rows survive and gain NULL new columns."""
+    db_path = tmp_path / "jobs.db"
+    # Build a minimal v0-shaped database: jobs + job_logs only.
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            job_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            task TEXT NOT NULL,
+            repo_path TEXT NOT NULL,
+            worker_id TEXT,
+            result TEXT,
+            error TEXT,
+            status_message TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            metadata TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE job_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            ts TEXT NOT NULL,
+            level TEXT NOT NULL,
+            message TEXT NOT NULL
+        );
+        PRAGMA user_version = 0;
+        """
+    )
+    conn.execute(
+        "INSERT INTO jobs (job_id, state, task, repo_path, created_at) "
+        "VALUES ('job-old', 'COMPLETED', 'legacy', '/repo/x', '2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        job = store.get_job("job-old")
+        assert job is not None
+        assert job.error_class is None
+        assert job.task_id is None
+        # The new event log works on the migrated database.
+        event_id = store.append_event(
+            kind="job.created", entity_type="job", entity_id="job-old"
+        )
+        assert event_id >= 1
+    finally:
+        store.close()
+
+
+def test_schema_version_property_and_accessors(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        assert store.connection is not None
+        assert store.lock is not None
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------- Phase 4D: v1 -> v2
+
+
+def _v2_tables():
+    return {"escalations", "manager_batches", "manager_decisions", "metrics_counters"}
+
+
+def test_fresh_database_has_v2_tables(tmp_path):
+    """A database created by current code is at the current schema version
+    and carries the engineering-manager tables."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        tables = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert _v2_tables() <= tables
+    finally:
+        store.close()
+
+
+def test_v1_database_migrates_to_current_with_live_rows(tmp_path):
+    """A database written by pre-4D code (v1: no manager tables) migrates in
+    place all the way to the current version; existing rows survive and the
+    v2/v3 tables are added and usable."""
+    db_path = tmp_path / "jobs.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        # Build a v1-shaped database: base schema + v1 tables + additive job
+        # columns, pinned at user_version = 1.
+        conn.executescript(storage._SCHEMA)
+        conn.executescript(storage._SCHEMA_V1_TABLES)
+        with conn:
+            for column, coltype in storage._V1_JOB_COLUMNS:
+                if not _column_exists(conn, "jobs", column):
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {coltype}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_task_id ON jobs (task_id)"
+            )
+            conn.execute("PRAGMA user_version = 1")
+        # A live v1 row (the event log exists in both versions).
+        conn.execute(
+            "INSERT INTO events (ts, kind, entity_type, entity_id, payload) "
+            "VALUES ('2026-01-01T00:00:00+00:00', 'job.created', 'job', 'j1', '{}')"
+        )
+        conn.commit()
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+    finally:
+        conn.close()
+
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        tables = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert _v2_tables() <= tables
+        assert _v3_tables() <= tables
+        # The pre-existing v1 event row survived the migration.
+        row = store.connection.execute(
+            "SELECT kind FROM events WHERE entity_id = 'j1'"
+        ).fetchone()
+        assert row is not None and row[0] == "job.created"
+        # The new v2 tables are writable.
+        store.connection.execute(
+            "INSERT INTO metrics_counters (name, value, updated_at) "
+            "VALUES ('manager.invocations', 1, '2026-01-01T00:00:00+00:00')"
+        )
+        store.connection.commit()
+        # The new v3 tables are writable.
+        store.connection.execute(
+            "INSERT INTO cost_policy (key, value, updated_at) "
+            "VALUES ('profile', 'economy_hybrid', '2026-01-01T00:00:00+00:00')"
+        )
+        store.connection.commit()
+    finally:
+        store.close()
+
+
+def test_v2_migration_is_replay_safe(tmp_path):
+    """Re-applying the migration to an already-current database is a no-op:
+    the version is unchanged and no v2/v3 table is duplicated."""
+    db_path = tmp_path / "jobs.db"
+    store = JobStore(db_path)
+    store.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        before = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        version = _migrate(conn)
+        assert version == before == SCHEMA_VERSION
+        for name in _v2_tables() | _v3_tables():
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+                (name,),
+            ).fetchall()
+            assert len(rows) == 1
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------- Phase 4E: v2 -> v3
+
+
+def _v3_tables():
+    return {
+        "principal_packets",
+        "principal_responses",
+        "cost_policy",
+        "cost_usage",
+    }
+
+
+def test_fresh_database_has_v3_tables(tmp_path):
+    """A database created by current code carries the principal-engineer and
+    cost-control tables alongside the v2 manager tables."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        tables = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert _v3_tables() <= tables
+    finally:
+        store.close()
+
+
+def test_v2_database_migrates_to_v3_with_live_rows(tmp_path):
+    """A database written by pre-4E code (v2: no principal/cost tables)
+    migrates in place; existing rows survive and the v3 tables are added and
+    usable."""
+    db_path = tmp_path / "jobs.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        # Build a v2-shaped database: base schema + v1 + v2 tables, pinned at
+        # user_version = 2.
+        conn.executescript(storage._SCHEMA)
+        conn.executescript(storage._SCHEMA_V1_TABLES)
+        conn.executescript(storage._SCHEMA_V2_TABLES)
+        with conn:
+            conn.execute("PRAGMA user_version = 2")
+        # Live v2 rows in both a base and a v2 table.
+        conn.execute(
+            "INSERT INTO events (ts, kind, entity_type, entity_id, payload) "
+            "VALUES ('2026-01-01T00:00:00+00:00', 'job.created', 'job', 'j2', '{}')"
+        )
+        conn.execute(
+            "INSERT INTO metrics_counters (name, value, updated_at) "
+            "VALUES ('manager.invocations', 7, '2026-01-01T00:00:00+00:00')"
+        )
+        conn.commit()
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+    finally:
+        conn.close()
+
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        tables = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert _v2_tables() <= tables
+        assert _v3_tables() <= tables
+        # Pre-existing v2 rows survived the migration.
+        row = store.connection.execute(
+            "SELECT value FROM metrics_counters WHERE name = 'manager.invocations'"
+        ).fetchone()
+        assert row is not None and row[0] == 7
+        # The new v3 tables are writable.
+        store.connection.execute(
+            "INSERT INTO cost_usage (period_key, counter, source, amount, recorded_at) "
+            "VALUES ('2026-01-01', 'external.invocations', 'measured', 1, "
+            "'2026-01-01T00:00:00+00:00')"
+        )
+        store.connection.commit()
+    finally:
+        store.close()

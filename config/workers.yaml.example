@@ -1,0 +1,181 @@
+# DistributedAgentBridge worker registry — REFERENCE EXAMPLE.
+#
+# Copy to `workers.yaml` and adjust for your deployment. This file is the
+# ONLY place hostnames, model names, and inference endpoints may appear;
+# core code is model-agnostic and deployment-agnostic (architecture §1).
+#
+# Sections:
+#   mock:              optional mock-worker defaults (hermetic testing)
+#   inference:         shared inference groups (scheduler concurrency caps)
+#   workers:           the worker registry (mock + opencode adapters)
+#   manager:           OPTIONAL engineering-manager layer (Phase 4D).
+#                      ABSENT => the manager is disabled and the runtime is
+#                      fully functional in direct mode. PRESENT => the
+#                      persistent daemon owns the manager dispatcher's
+#                      lifecycle (the daemon is its only lifecycle owner;
+#                      never run a second dispatcher against the same
+#                      database).
+#   cost:              OPTIONAL cost-first controls (Phase 4E). ABSENT =>
+#                      safe defaults: economy-hybrid profile, external
+#                      inference disabled, zero automatic budget.
+#   integration_auth:  OPTIONAL integration authorization mode (Phase 4E).
+#                      ABSENT => manager_routine (the default).
+#
+# Not configured here (deliberately):
+#   - Project orchestration mode and autonomous-integration opt-in live in
+#     the database (projects.metadata: orchestration_mode,
+#     autonomous_integration, verification_command), set through the
+#     project_set_mode / project_update_metadata tools — not in this file.
+#   - Runtime transport details (port, token) come from the daemon's CLI
+#     options and environment (AGENT_BRIDGE_RUNTIME_TOKEN), not the registry.
+#   - Worker credentials (OPENCODE_BRIDGE_WORKER*_USERNAME/PASSWORD) and
+#     manager credentials (OPENCODE_MANAGER_USERNAME/PASSWORD) come from the
+#     bridge process environment (scripts/run-bridge.sh sources
+#     ~/.config/agent-bridge/bridge.env), never from this file.
+
+mock:
+  delay_seconds: 2.0
+
+# Shared inference backends (Phase 3B R3). Workers that use the same
+# inference endpoint declare it via `inference_group`; the scheduler caps
+# the TOTAL concurrent jobs across all workers in the group. The cap counts
+# jobs, never inference requests or tokens — the bridge is not an inference
+# proxy. Worker execution capacity remains the separate per-worker
+# `max_concurrent_jobs` field.
+inference:
+  - group: qwen4-thor128-2
+    max_concurrent_jobs: 2
+
+workers:
+  # Mock workers: hermetic testing only. Keep `available: false` outside
+  # test deployments so real jobs never land on a mock.
+  - worker_id: thor128-2-qwen4
+    machine: thor128-2
+    worker_type: remote-model
+    model: qwen4-35b-a3b
+    adapter: mock
+    available: false
+
+  # Real OpenCode worker A (Phase 2A/2B): a *dedicated* `opencode serve`
+  # instance isolated from the primary session (own port, own XDG
+  # config/data/state/cache dirs, own credentials).
+  #
+  # `model` and `inference_endpoint` below are EXPECTED values used only by
+  # scripts/verify_worker_config.py to check this worker's server against
+  # the registry (string comparison; the bridge core never dereferences
+  # them and never sends inference traffic). The authoritative inference
+  # configuration lives in this worker server's own opencode.json.
+  #
+  # Deployment note (Phase 4F.1 §4): point `inference_endpoint` at the
+  # worker's DEDICATED inference server (e.g. http://127.0.0.1:8083/v1,
+  # the llama-server unit reserved for worker A) rather than sharing the
+  # tunnel endpoint with worker B; the inference group below still bounds
+  # the pair's joint concurrency.
+  - worker_id: thor128-opencode-qwen4
+    machine: thor128
+    worker_type: opencode-session
+    adapter: opencode
+    available: true
+    model: qwen4-35b-a3b
+    inference_endpoint: http://127.0.0.1:8083/v1
+    inference_group: qwen4-thor128-2
+    metadata:
+      opencode:
+        url: http://127.0.0.1:4098
+        username_env: OPENCODE_BRIDGE_WORKER_USERNAME
+        password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
+      worktree:
+        root: /home/nmc220/.local/share/agent-bridge/worktrees
+
+  # Real OpenCode worker B (Phase 3B R5): second dedicated OpenCode worker
+  # — same inference family, but its own port (4099), XDG dirs
+  # (agent-bridge-worker2), credentials (OPENCODE_BRIDGE_WORKER2_*), and
+  # worktree root (worktrees/worker-b). Per-worker cap 1; the shared
+  # inference group cap (2) bounds the pair jointly.
+  - worker_id: thor128-opencode-qwen4-b
+    machine: thor128
+    worker_type: opencode-session
+    adapter: opencode
+    available: true
+    max_concurrent_jobs: 1
+    model: qwen4-35b-a3b
+    inference_endpoint: http://127.0.0.1:8082/v1
+    inference_group: qwen4-thor128-2
+    metadata:
+      opencode:
+        url: http://127.0.0.1:4099
+        username_env: OPENCODE_BRIDGE_WORKER2_USERNAME
+        password_env: OPENCODE_BRIDGE_WORKER2_PASSWORD
+      worktree:
+        root: /home/nmc220/.local/share/agent-bridge/worktrees/worker-b
+
+# ---------------------------------------------------------------------------
+# OPTIONAL: engineering manager (Phase 4D). Uncomment to enable.
+#
+# When present, the persistent daemon builds and supervises the manager
+# dispatcher automatically (daemon startup step 9). When absent, the runtime
+# runs fully in direct mode — no manager invocations, no manager cost.
+#
+# Only projects whose metadata sets orchestration_mode=hierarchical engage
+# the manager; direct-mode projects never trigger a manager invocation.
+# Routine event kinds (task state transitions, worker results) require zero
+# manager invocations: the dispatcher invokes the manager only on qualifying
+# events (review requests, integration pending, escalations).
+# ---------------------------------------------------------------------------
+# manager:
+#   url: http://127.0.0.1:4100        # dedicated manager OpenCode server
+#   worker_id: manager
+#   username_env: OPENCODE_MANAGER_USERNAME
+#   password_env: OPENCODE_MANAGER_PASSWORD
+#   event_kinds:                      # qualifying events that build a batch
+#     - task.review_requested
+#     - task.integration_pending
+#   debounce_seconds: 2.0             # batch consolidation window
+#   poll_interval_seconds: 5.0        # dispatcher loop idle poll
+#   consumer_prefix: manager          # cursor namespace (per-project cursors)
+#   max_batch_size: 20                # events per batch
+#   packet_budget_bytes: 8192         # rendered-packet budget (cost-first)
+
+# ---------------------------------------------------------------------------
+# OPTIONAL: cost-first controls (Phase 4E). Uncomment to override the safe
+# defaults. Absent => economy-hybrid profile, external inference disabled,
+# zero automatic budget, local-only operation fully supported.
+# ---------------------------------------------------------------------------
+# cost:
+#   profile: economy_hybrid           # local_only | economy_hybrid | performance_hybrid
+#   external_inference_enabled: false
+#   automatic_external_inference: false
+#   allowed_providers: []
+#   allowed_models: []
+#   budget:
+#     invocations_per_period: 0
+#     estimated_cost_per_period: 0.0
+#     tokens_per_period: null         # null = unmeasured/unlimited; 0 = forbidden
+#     escalations_per_period: 20
+#     period: day                     # day | week | month
+#   per_invocation:
+#     max_context_bytes: 8192
+#     max_output_bytes: 4096
+#   routing:
+#     max_automatic_tier: local_manager
+
+# ---------------------------------------------------------------------------
+# OPTIONAL: integration authorization mode (Phase 4E). Uncomment to change.
+#
+#   manual         — every integration decision requires operator/principal.
+#   manager_routine — (default) routine changes: manager allowed; high-risk:
+#                     operator/principal only. Workers never self-approve in
+#                     any mode; merged decisions always require an approving
+#                     review (verification evidence).
+#   locked_down    — every integration requires operator/principal (explicit
+#                     spelling of the manual boundary).
+#
+# This governs the DECISION boundary. The Phase 4F.2 executor additionally
+# re-checks authorization at execution time and requires, for autonomous
+# (unattended) integration, an explicit per-project opt-in
+# (projects.metadata.autonomous_integration) — see the project_update_metadata
+# tool. Without the opt-in, merged decisions stay record-only and the
+# reviewer performs the git merge by hand.
+# ---------------------------------------------------------------------------
+# integration_auth:
+#   mode: manager_routine
