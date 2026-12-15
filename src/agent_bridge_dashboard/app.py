@@ -230,6 +230,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
             return
+        if path == "/sw.js":
+            self._send(200, (STATIC / "sw.js").read_bytes(), "application/javascript")
+            return
         if path == "/manifest.webmanifest":
             self._send(200, (STATIC / "manifest.webmanifest").read_bytes(), "application/manifest+json")
             return
@@ -250,6 +253,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path == "/api/logout":
+            self._send(
+                200,
+                {"authenticated": False},
+                extra={"Set-Cookie": "dab_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"},
+            )
+            return
         if path != "/api/login":
             self._send(404, safe_error("not found"))
             return

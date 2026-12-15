@@ -5,6 +5,12 @@
 DAB-UI-M6 prepared. Gate D reached; production activation intentionally not
 performed.
 
+Authentication acceptance follow-up verified. The root cause was the
+`.login-shell { display: grid }` rule overriding the HTML `hidden` attribute,
+so the authenticated dashboard rendered beneath a persistent login layer.
+The fix adds an explicit `[hidden]` rule, explicit auth state transitions, and
+logout/session revocation.
+
 ## Completed
 
 - M0: audited the committed runtime protocol, models, stores, deployment
@@ -22,6 +28,9 @@ performed.
   honesty notes.
 - M6: packaging, systemd template, config template, design/security/runbook
   material, targeted tests and isolated preview verification.
+- Acceptance follow-up: Chromium coverage for login, invalid credentials,
+  authenticated cookies, all routes, refresh, logout, mobile navigation,
+  service-worker control, and runtime disconnect handling.
 
 ## Commands
 
@@ -39,9 +48,10 @@ development fixture. Stop with Ctrl-C. For a remote browser use:
 
 ## Verification
 
-Targeted dashboard tests are in `tests/dashboard/`. The browser smoke check
-uses the standard library HTTP client and checks authentication, snapshot
-shape, static assets, and rejection of non-read-only runtime operations.
+Targeted dashboard tests are in `tests/dashboard/`. Browser tests use Playwright
+Chromium and check authentication, navigation, cookies, refresh, logout,
+mobile layout, service-worker scope, and disconnect behavior. The complete
+repository suite runs in `.venv`.
 Visual browser automation is not available in this environment; desktop and
 mobile layout was reviewed from responsive CSS rules but screenshots were not
 captured.

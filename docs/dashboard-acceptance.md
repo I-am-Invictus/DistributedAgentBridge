@@ -16,21 +16,21 @@
 - [x] Mobile CSS supports 320px-plus layouts, drawer navigation, card-based
   tables, touch-sized controls, and no hover-only information.
 - [x] PWA manifest and local SVG icon are bundled; no CDN or analytics exists.
-- [x] `PYTHONPATH=src pytest -q tests/dashboard --confcutdir=tests/dashboard`
-  passes: 3 tests.
+- [x] `.venv/bin/pytest -q tests/dashboard --confcutdir=tests/dashboard`
+  passes: 7 tests, including Chromium browser coverage.
+- [x] `.venv/bin/pytest -q` passes the complete repository regression suite.
 - [x] `node --check src/agent_bridge_dashboard/static/app.js` passes.
-- [x] HTTP smoke test verified health, 401 protection, login cookie, snapshot,
-  and static application serving.
+- [x] HTTP and browser smoke tests verify health, 401 protection, login cookie,
+  snapshot, logout revocation, static serving, and protected API requests.
+- [x] Chromium verifies desktop/mobile navigation, refresh, invalid credentials,
+  runtime disconnect handling, and root-scoped service-worker control.
 - [x] No production service was restarted, no production database was opened,
   and no worker/inference configuration was changed.
 
 ## Not verified or unavailable
 
-- [ ] Full repository regression suite: blocked by missing system `pydantic`;
-  no virtual environment was present and host package installation was not
-  performed.
-- [ ] Automated browser screenshots: browser automation tooling is not
-  available in this environment.
+- [ ] Automated screenshots were not captured; browser DOM/layout checks were
+  performed at desktop and 375px mobile viewports.
 - [ ] Live runtime snapshot: intentionally not connected without explicit
   operator approval.
 - [ ] Live job history and host telemetry: current runtime protocol does not
