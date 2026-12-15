@@ -327,6 +327,26 @@ the milestones that own those capabilities.
 - Continuity verification: OpenCode worker PID `2340` and its service start timestamp were unchanged. Runtime, OpenCode, worker, and inference services were not restarted.
 - Manual acceptance remains partial: the operator-facing exact-session and Jobs & Events corrections are deployed and production-verified. Project registration, full project-integrated conversation layout, structured progress reporting, historical usage collection, and visual screenshot acceptance remain outstanding.
 
+## M20C Cost-First Compliance
+
+| Principle | Status and evidence |
+|---|---|
+| 1. Deterministic operations | Implemented and verified: routing, filtering, source collection, and idempotency use deterministic code; no summarization model was added. |
+| 2. Prefer local inference | Deferred: this increment does not select or invoke engineering models. |
+| 3. External inference optional and authorized | Implemented and verified by existing authenticated model/project allowlists; no new inference was invoked. |
+| 4. Credential-independent operation | Partially implemented: monitoring remains read-only and source failures are explicit; authenticated session viewing still requires configured credentials. |
+| 5. No automatic paid API use | Implemented and verified: tests and production verification made no inference requests. |
+| 6. Event-triggered manager calls | Deferred: no manager invocation was added. |
+| 7. Batch decisions | Deferred: no model decision workflow was added. |
+| 8. Compact context | Implemented and verified: session monitoring remains bounded to 15 messages and Jobs & Events is bounded to 100 records. |
+| 9. Duplicate prevention | Implemented and verified: durable idempotency remains on session creation/prompt mutations; navigation uses returned IDs rather than retries. |
+| 10. Interchangeable providers | Implemented and verified by existing provider/model identifier validation; no provider-specific dashboard contract was added. |
+| 11. Lowest-cost capable routing | Deferred to runtime policy; dashboard does not route models. |
+| 12. Usage tracking | Partially implemented by existing runtime counters; historical dashboard collection remains deferred to M24A. |
+| 13. Budgets and disablement | Implemented and verified by existing runtime cost policy; this increment adds no invoker. |
+| 14. No speed-based escalation | Implemented by scope: no escalation behavior was added. |
+| 15. Quality and verification | Implemented and verified: 633 full tests, 8 browser tests, syntax/diff checks, production source checks, and service continuity checks passed. |
+
 - Runtime: not modified or restarted
 - Dashboard: deployed from the current checkout; no commit was created because repository policy requires explicit approval
 - Production verification: dashboard health and authenticated snapshot verified
