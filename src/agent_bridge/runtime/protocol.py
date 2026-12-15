@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import socket
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Union
@@ -53,6 +54,7 @@ from ..service import OwnershipLostError
 from ..storage import InvalidTransitionError
 from ..taskstore import InvalidTaskTransitionError, TaskConflictError, TaskNotFoundError
 from ..tasks import DependencyCycleError
+from ..remote_telemetry import collect_remote_host
 from ..telemetry import classify_stall, collect_host, collect_inference_endpoint
 
 logger = logging.getLogger(__name__)
@@ -538,6 +540,21 @@ async def _op_telemetry_snapshot(service: Any, params: TelemetrySnapshotParams) 
               "power": (host.get("gpu", {}).get("power_mw", 0) / 1000
                         if host.get("gpu", {}).get("power_mw") is not None else None),
               "source": host.get("source")}]
+    remote_url = os.environ.get("HOST_TELEMETRY_URL", "")
+    remote = collect_remote_host(remote_url, os.environ.get("HOST_TELEMETRY_TOKEN", ""))
+    if remote.get("status") != "unconfigured":
+        nodes.append({"hostname": remote.get("hostname", "remote"), "status": remote.get("status"),
+                      "last_update": remote.get("observed_at"), "cpu": remote.get("cpu_percent"),
+                      "memory": remote.get("memory_percent"),
+                      "available_memory_bytes": remote.get("memory_available_bytes"),
+                      "disk": remote.get("disk_percent"),
+                      "temperature": (max(remote.get("thermal", {}).values(), default=None) or
+                                      remote.get("gpu", {}).get("temperature_celsius")),
+                      "gpu": remote.get("gpu", {}).get("raw_fields", {}).get("GR3D_FREQ"),
+                      "power": (remote.get("gpu", {}).get("power_mw", 0) / 1000
+                                if remote.get("gpu", {}).get("power_mw") is not None else None),
+                      "source": "authenticated_remote_collector",
+                      "reason": remote.get("reason")})
     warnings = []
     for job in jobs["jobs"]:
         activity = workers.get(job.get("worker_id"))
