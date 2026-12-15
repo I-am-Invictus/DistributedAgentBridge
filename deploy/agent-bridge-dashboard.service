@@ -1,0 +1,20 @@
+[Unit]
+Description=DistributedAgentBridge Engineering Control Center (read-only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/DistributedAgentBridge-dashboard
+EnvironmentFile=%h/.config/agent-bridge/dashboard.env
+ExecStart=%h/DistributedAgentBridge-dashboard/.venv/bin/agent-bridge-dashboard
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.cache/agent-bridge-dashboard
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

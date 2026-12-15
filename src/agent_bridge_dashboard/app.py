@@ -1,0 +1,310 @@
+"""Small authenticated dashboard server.
+
+The dashboard is intentionally a presentation layer. It only calls an explicit
+read-only allowlist on the runtime and never forwards arbitrary RPC requests.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "static"
+LOG = logging.getLogger("agent_bridge_dashboard")
+PROTOCOL_VERSION = 1
+READ_ONLY_OPS = frozenset({
+    "worker_list", "worker_status", "worker_status_many", "worker_events",
+    "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
+    "principal_pending", "principal_status", "escalation_list", "integration_list",
+})
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def json_bytes(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def safe_error(message: str) -> dict[str, str]:
+    return {"message": message[:300]}
+
+
+class RuntimeErrorState(Exception):
+    pass
+
+
+class RuntimeClient:
+    """Authenticated runtime client with a closed read-only operation set."""
+
+    def __init__(self, url: str, token: str, timeout: float = 4.0) -> None:
+        self.url = url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def get_health(self) -> dict[str, Any]:
+        return self._request("GET", "/health")
+
+    def rpc(self, operation: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if operation not in READ_ONLY_OPS:
+            raise RuntimeErrorState("dashboard operation is not read-only")
+        body = json_bytes({"protocol_version": PROTOCOL_VERSION, "op": operation, "params": params or {}})
+        return self._request("POST", "/v1/rpc", body)
+
+    def _request(self, method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self.url + path,
+            data=body,
+            method=method,
+            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read(1_500_000))
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeErrorState(f"runtime unavailable: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeErrorState("runtime returned malformed JSON")
+        if payload.get("ok") is False:
+            error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            raise RuntimeErrorState(str(error.get("message", "runtime rejected request")))
+        return payload
+
+
+def _dt(minutes: int = 0) -> str:
+    return datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - minutes * 60, timezone.utc).isoformat()
+
+
+def mock_data() -> dict[str, Any]:
+    """Deterministic, richly populated fixture for development and tests."""
+    return {
+        "health": {"status": "ok", "runtime": "mock-runtime", "ready": True, "version": "fixture", "uptime_seconds": 18420},
+        "workers": [
+            {"worker_id": "worker-thor-a", "display_name": "Thor A", "available": True, "enabled": True, "active_jobs": 1, "message": "Running implementation", "machine": "thor128", "model": "qwen4-35b-a3b", "execution_host": "thor128", "inference_host": "thor128-2", "current_job_id": "job-1042", "status": "running", "last_observed": _dt(), "tokens": {"input": 18420, "output": 9420, "cached": 2100}},
+            {"worker_id": "worker-thor-b", "display_name": "Thor B", "available": True, "enabled": True, "active_jobs": 0, "message": "Idle", "machine": "thor128-2", "model": "qwen4-35b-a3b", "execution_host": "thor128-2", "inference_host": "thor128-2", "current_job_id": None, "status": "idle", "last_observed": _dt(1), "tokens": {"input": 41200, "output": 18500, "cached": 3900}},
+            {"worker_id": "worker-orin", "display_name": "Orin lab", "available": False, "enabled": False, "active_jobs": 0, "message": "Disabled by operator", "machine": "orin-01", "model": None, "execution_host": "orin-01", "inference_host": "orin-01", "current_job_id": None, "status": "disabled", "last_observed": _dt(98), "tokens": {"input": None, "output": None, "cached": None}},
+        ],
+        "projects": [
+            {"project_id": "proj-forgecad", "name": "ForgeCAD", "repo_path": "/srv/forgecad", "metadata": {"orchestration_mode": "hierarchical", "verification_command": "cargo test", "autonomous_integration": False}, "status": "active", "milestone": "Sketch solver foundations", "objective": "Reliable constraint solving for parametric sketches", "acceptance": ["Solver handles coincident constraints", "Regression suite passes"], "progress": {"implementation": 62, "verification": 38, "integration": 25, "acceptance": 0}},
+            {"project_id": "proj-runtime", "name": "Bridge Runtime", "repo_path": "/srv/DistributedAgentBridge", "metadata": {"orchestration_mode": "direct", "verification_command": "pytest", "autonomous_integration": False}, "status": "active", "milestone": "Operator visibility", "objective": "Expose safe, deterministic runtime telemetry", "acceptance": ["Read-only protocol remains compatible"], "progress": {"implementation": 84, "verification": 76, "integration": 64, "acceptance": 50}},
+        ],
+        "tasks": [
+            {"task_id": "task-sketch", "project_id": "proj-forgecad", "title": "Implement constraint propagation", "spec": "Add exact propagation for coincident and horizontal constraints.", "state": "RUNNING", "attempts_used": 1, "max_attempts": 3, "acceptance_criteria": ["No panic on malformed constraint graph", "Solver regression tests pass"], "worker_id": "worker-thor-a", "dependencies": []},
+            {"task_id": "task-fixtures", "project_id": "proj-forgecad", "title": "Add solver regression fixtures", "spec": "Cover under-constrained and conflicting sketches.", "state": "AWAITING_REVIEW", "attempts_used": 1, "max_attempts": 3, "acceptance_criteria": ["Fixtures are deterministic"], "worker_id": "worker-thor-b", "dependencies": ["task-sketch"]},
+            {"task_id": "task-dashboard", "project_id": "proj-runtime", "title": "Publish operator telemetry", "spec": "Expose bounded visibility without mutation.", "state": "COMPLETED", "attempts_used": 1, "max_attempts": 2, "acceptance_criteria": ["RPC allowlist is enforced"], "worker_id": "worker-thor-b", "dependencies": []},
+            {"task_id": "task-blocked", "project_id": "proj-runtime", "title": "Enable remote Orin collector", "spec": "Requires operator-approved collector deployment.", "state": "BLOCKED", "attempts_used": 0, "max_attempts": 1, "acceptance_criteria": ["Collector deployment reviewed"], "worker_id": None, "dependencies": []},
+        ],
+        "jobs": [
+            {"job_id": "job-1042", "project": "ForgeCAD", "project_id": "proj-forgecad", "task": "Implement constraint propagation", "task_id": "task-sketch", "worker": "worker-thor-a", "model": "qwen4-35b-a3b", "state": "RUNNING", "created_at": _dt(18), "started_at": _dt(17), "completed_at": None, "duration_seconds": 1020, "summary": "Implementing solver propagation", "worktree": "/var/worktrees/job-1042", "branch": "agent-bridge/job-1042"},
+            {"job_id": "job-1041", "project": "ForgeCAD", "project_id": "proj-forgecad", "task": "Add solver regression fixtures", "task_id": "task-fixtures", "worker": "worker-thor-b", "model": "qwen4-35b-a3b", "state": "COMPLETED", "created_at": _dt(52), "started_at": _dt(51), "completed_at": _dt(24), "duration_seconds": 1620, "summary": "Added 8 deterministic fixtures", "worktree": "/var/worktrees/job-1041", "branch": "agent-bridge/job-1041", "tokens": 51200},
+            {"job_id": "job-1039", "project": "Bridge Runtime", "project_id": "proj-runtime", "task": "Publish operator telemetry", "task_id": "task-dashboard", "worker": "worker-thor-b", "model": "qwen4-35b-a3b", "state": "FAILED", "created_at": _dt(180), "started_at": _dt(179), "completed_at": _dt(150), "duration_seconds": 1740, "summary": "Verification command failed", "error": "pytest: 2 failures", "error_class": "worker", "tokens": 28400},
+        ],
+        "nodes": [
+            {"hostname": "thor128", "node_type": "Jetson Thor", "status": "online", "last_update": _dt(), "cpu": 47, "memory": 61, "available_memory_gb": 49.8, "temperature": 54, "gpu": 68, "disk": 42, "endpoints": [{"name": "worker-a inference", "status": "healthy", "model": "qwen4-35b-a3b", "slots": 2, "active": 1}], "history": [42, 48, 44, 53, 47, 47]},
+            {"hostname": "thor128-2", "node_type": "Jetson Thor", "status": "online", "last_update": _dt(1), "cpu": 31, "memory": 48, "available_memory_gb": 66.5, "temperature": 49, "gpu": 39, "disk": 28, "endpoints": [{"name": "worker-b inference", "status": "healthy", "model": "qwen4-35b-a3b", "slots": 2, "active": 0}], "history": [35, 29, 31, 34, 27, 31]},
+            {"hostname": "orin-01", "node_type": "Jetson AGX Orin", "status": "offline", "last_update": _dt(42), "cpu": None, "memory": None, "available_memory_gb": None, "temperature": None, "gpu": None, "disk": None, "endpoints": [], "history": []},
+        ],
+        "approvals": [{"id": "pkt-204", "kind": "milestone_acceptance", "project": "ForgeCAD", "project_id": "proj-forgecad", "title": "Accept solver foundations milestone", "requested": "Review verification evidence and accept or request changes.", "created_at": _dt(35), "status": "rendered", "evidence": "8 regression fixtures completed; integration pending."}],
+        "escalations": [{"escalation_id": "esc-17", "project_id": "proj-runtime", "severity": "high", "status": "open", "title": "Verification failures need review", "detail": "Two tests failed after telemetry changes.", "created_at": _dt(28), "occurrences": 2}],
+        "events": [{"id": 1042, "ts": _dt(2), "kind": "job.started", "severity": "info", "entity_id": "job-1042", "project_id": "proj-forgecad", "description": "Worker Thor A started Implement constraint propagation"}, {"id": 1041, "ts": _dt(24), "kind": "job.completed", "severity": "success", "entity_id": "job-1041", "project_id": "proj-forgecad", "description": "Worker Thor B completed Add solver regression fixtures"}, {"id": 1040, "ts": _dt(28), "kind": "escalation.created", "severity": "warning", "entity_id": "esc-17", "project_id": "proj-runtime", "description": "Escalation raised: Verification failures need review"}, {"id": 1039, "ts": _dt(50), "kind": "integration.requested", "severity": "info", "entity_id": "int-88", "project_id": "proj-forgecad", "description": "Integration request recorded for solver fixtures"}],
+        "metrics": {"jobs_completed": 18, "jobs_failed": 3, "tokens_input": 142800, "tokens_output": 68400, "tokens_cached": 9200, "integrations_landed": 7, "verification_passed": 15, "verification_failed": 3, "manager_invocations": 12, "tasks_accepted": 7},
+        "cost": {"policy": {"profile": "local_only", "external_inference_enabled": False, "automatic_external_inference": False, "budget": {"estimated_cost_per_period": 0}}, "usage": {"external_spend": None, "local_tokens": 211200, "measured": True}, "honesty_note": "Local inference is not equivalent to zero hardware cost; external spend is unmeasured."},
+        "integrations": [{"integration_id": "int-88", "task_id": "task-fixtures", "status": "open", "decided_by": "manager", "created_at": _dt(50), "worker_commit": "a1b2c3d", "verification": {"status": "passed"}}],
+    }
+
+
+class DashboardState:
+    def __init__(self, mode: str, runtime: RuntimeClient | None) -> None:
+        self.mode = mode
+        self.runtime = runtime
+        self.fixture = mock_data()
+        self.lock = threading.Lock()
+        self.last_success: str | None = None
+        self.last_error: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        if self.mode == "mock":
+            data = self.fixture
+        else:
+            data = self._live_snapshot()
+        data = dict(data)
+        data["mode"] = self.mode
+        data["read_only"] = True
+        data["refreshed_at"] = now()
+        data["last_successful_update"] = self.last_success
+        data["runtime_error"] = self.last_error
+        return data
+
+    def _live_snapshot(self) -> dict[str, Any]:
+        if self.runtime is None:
+            raise RuntimeErrorState("live runtime is not configured")
+        result: dict[str, Any] = {"health": {}, "workers": [], "projects": [], "tasks": [], "events": [], "metrics": {}, "approvals": [], "escalations": [], "integrations": [], "nodes": [], "jobs": [], "capabilities": {"job_history": False, "hardware_telemetry": False}}
+        calls = [("health", self.runtime.get_health, None), ("workers", lambda: self.runtime.rpc("worker_list"), "workers"), ("projects", lambda: self.runtime.rpc("project_list"), "projects"), ("tasks", lambda: self.runtime.rpc("task_list", {"limit": 200}), "tasks"), ("events", lambda: self.runtime.rpc("worker_events", {"since_cursor": 0, "limit": 100}), "events"), ("metrics", lambda: self.runtime.rpc("bridge_metrics"), "counters"), ("cost", lambda: self.runtime.rpc("cost_status"), None), ("approvals", lambda: self.runtime.rpc("principal_pending"), None), ("escalations", lambda: self.runtime.rpc("escalation_list"), None), ("integrations", lambda: self.runtime.rpc("integration_list", {"limit": 100}), None)]
+        for name, call, key in calls:
+            try:
+                payload = call()
+                value = payload.get("result", payload) if isinstance(payload, dict) else payload
+                if key and isinstance(value, dict):
+                    value = value.get(key, value)
+                result[name] = value
+            except RuntimeErrorState as exc:
+                result["runtime_error"] = str(exc)
+                if name == "health":
+                    raise
+        result["jobs"] = []
+        result["nodes"] = []
+        result["approvals"] = result.get("approvals", {}).get("packets", []) if isinstance(result.get("approvals"), dict) else []
+        result["escalations"] = result.get("escalations", {}).get("escalations", []) if isinstance(result.get("escalations"), dict) else []
+        result["integrations"] = result.get("integrations", {}).get("integrations", []) if isinstance(result.get("integrations"), dict) else []
+        self.last_success, self.last_error = now(), None
+        return result
+
+
+def _secret_cookie(value: str, secret: str) -> str:
+    sig = hmac.new(secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+    return value + "." + sig
+
+
+def _valid_cookie(value: str, secret: str) -> bool:
+    try:
+        raw, sig = value.rsplit(".", 1)
+    except ValueError:
+        return False
+    expected = hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected) and raw
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "EngineeringControlCenter/0.1"
+
+    def _app(self) -> "DashboardServer":
+        return self.server  # type: ignore[return-value]
+
+    def _auth(self) -> bool:
+        if self._app().config["mode"] == "mock" and self._app().config["auth_disabled"]:
+            return True
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Bearer ") and hmac.compare_digest(header[7:], self._app().config["token"]):
+            return True
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            if part.strip().startswith("dab_session=") and _valid_cookie(part.strip().split("=", 1)[1], self._app().config["secret"]):
+                return True
+        return False
+
+    def _send(self, status: int, payload: Any, content_type: str = "application/json", extra: dict[str, str] | None = None) -> None:
+        body = payload if isinstance(payload, bytes) else (json_bytes(payload) if content_type == "application/json" else str(payload).encode())
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/static/"):
+            file = STATIC / path.removeprefix("/static/")
+            if file.is_file() and file.resolve().is_relative_to(STATIC.resolve()):
+                content_type = "text/css" if file.suffix == ".css" else "application/javascript" if file.suffix == ".js" else "image/svg+xml" if file.suffix == ".svg" else "text/plain"
+                self._send(200, file.read_bytes(), content_type)
+                return
+        if path in ("/", "/index.html"):
+            self._send(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        if path == "/manifest.webmanifest":
+            self._send(200, (STATIC / "manifest.webmanifest").read_bytes(), "application/manifest+json")
+            return
+        if path == "/api/health":
+            self._send(200, {"status": "ok", "mode": self._app().config["mode"], "read_only": True})
+            return
+        if path == "/api/snapshot":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            try:
+                self._send(200, self._app().state.snapshot())
+            except RuntimeErrorState as exc:
+                self._app().state.last_error = str(exc)
+                self._send(503, {"error": safe_error(str(exc)), "mode": self._app().config["mode"], "stale": True})
+            return
+        self._send(404, safe_error("not found"))
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path != "/api/login":
+            self._send(404, safe_error("not found"))
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length", "0")), 4096)
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, json.JSONDecodeError):
+            self._send(400, safe_error("invalid request"))
+            return
+        config = self._app().config
+        username = str(body.get("username", ""))
+        password = str(body.get("password", ""))
+        if hmac.compare_digest(username, config["username"]) and hmac.compare_digest(password, config["password"]):
+            token = _secret_cookie(secrets.token_urlsafe(18), config["secret"])
+            self._send(200, {"authenticated": True, "mode": config["mode"]}, extra={"Set-Cookie": f"dab_session={token}; HttpOnly; SameSite=Strict; Path=/"})
+            return
+        self._send(401, safe_error("invalid credentials"))
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        LOG.info("%s - %s", self.address_string(), fmt % args)
+
+
+class DashboardServer(ThreadingHTTPServer):
+    def __init__(self, address: tuple[str, int], state: DashboardState, config: dict[str, Any]) -> None:
+        super().__init__(address, Handler)
+        self.state, self.config = state, config
+        self.daemon_threads = True
+
+
+def make_config() -> dict[str, Any]:
+    mode = os.getenv("DASHBOARD_MODE", "mock").lower()
+    if mode not in {"mock", "live"}:
+        raise ValueError("DASHBOARD_MODE must be mock or live")
+    password = os.getenv("DASHBOARD_PASSWORD", "")
+    token = os.getenv("DASHBOARD_TOKEN", "")
+    if mode == "live" and not (password or token):
+        raise ValueError("DASHBOARD_PASSWORD or DASHBOARD_TOKEN is required in live mode")
+    return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1"}
+
+
+def main() -> None:
+    logging.basicConfig(level=os.getenv("DASHBOARD_LOG_LEVEL", "INFO"))
+    config = make_config()
+    runtime = None
+    if config["mode"] == "live":
+        runtime = RuntimeClient(os.getenv("AGENT_BRIDGE_RUNTIME_URL", "http://127.0.0.1:4310"), os.getenv("AGENT_BRIDGE_RUNTIME_TOKEN", ""))
+    server = DashboardServer((config["host"], config["port"]), DashboardState(config["mode"], runtime), config)
+    LOG.info("dashboard listening on http://%s:%d (%s, read-only)", config["host"], config["port"], config["mode"])
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
