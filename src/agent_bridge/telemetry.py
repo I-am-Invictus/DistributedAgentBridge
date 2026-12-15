@@ -78,6 +78,11 @@ def parse_opencode_messages(messages: list[dict[str, Any]], *, session_id: str,
         for item in reversed(tools):
             if item["tool"] != newest: break
             repeated += 1
+    def category(tool: dict[str, Any]) -> str:
+        name = tool["tool"].lower()
+        prefix = "test" if any(word in name for word in ("test", "pytest", "cargo_test")) else "build" if any(word in name for word in ("build", "compile", "cargo")) else "tool"
+        suffix = "started" if tool["status"] in {"pending", "running"} else "completed" if tool["success"] else "failed"
+        return f"{prefix}_{suffix}"
     return {
         "schema_version": 1,
         "worker_id": worker_id, "job_id": job_id, "session_id": session_id,
@@ -101,7 +106,7 @@ def parse_opencode_messages(messages: list[dict[str, Any]], *, session_id: str,
                        "output_tokens": output_tokens if token_seen else None,
                        "cached_tokens": cached_tokens if token_seen else None},
         "timeline": [{"ts": t["started_at"] or t["completed_at"],
-                      "category": "tool_completed" if t["success"] else "tool_failed",
+                      "category": category(t),
                       "status": "success" if t["success"] else "failure",
                       "tool": t["tool"], "duration_ms": t["duration_ms"]}
                      for t in tools[-50:]],
