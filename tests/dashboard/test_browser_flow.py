@@ -140,3 +140,29 @@ def test_mobile_navigation_and_runtime_disconnect(dashboard_url):
         assert "Connection unavailable" in page.locator("#banner").inner_text()
         assert page.locator("#app").is_visible()
         browser.close()
+
+
+def test_live_operations_detail_warning_and_notifications(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="live-operations"]').click()
+        assert page.locator("#page-title").inner_text() == "Live Operations"
+        assert page.locator(".ops-card").count() >= 2
+        assert "No observable activity" in page.locator(".ops-card").nth(2).inner_text()
+        page.locator(".worker-detail").first.click()
+        page.locator("#page-title").wait_for()
+        page.wait_for_function("location.hash.startsWith('#worker/')")
+        assert page.locator("#page-title").inner_text() == "Worker detail"
+        assert page.locator(".timeline").count() == 1
+        page.locator('[data-page="notifications"]').click()
+        assert page.locator("#page-title").inner_text() == "Notifications"
+        assert "Potential worker stall" in page.locator("#content").inner_text()
+        page.reload(wait_until="domcontentloaded")
+        assert page.locator("#page-title").inner_text() == "Notifications"
+        browser.close()

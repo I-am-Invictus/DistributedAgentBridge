@@ -46,3 +46,18 @@
 - [ ] Approve any future additive runtime `job_list` or `telemetry_snapshot`
   extension independently.
 - [ ] Activate the dashboard service only after Gate D approval.
+
+## V1 live acceptance status
+
+- [x] Live adapter uses only existing read-only runtime operations.
+- [x] Live mode never falls back to mock data when a source is missing.
+- [x] Partial source failures are marked unavailable and stale.
+- [x] Event collection is cursor-bounded to 100 records per poll.
+- [x] Runtime listener was inspected read-only on loopback; unauthenticated
+  health returned `401`.
+- [x] Permanent-service unit is prepared but not installed or activated.
+- [ ] Operator supplies the live token and verifies actual ForgeCAD records in
+  the authenticated desktop preview.
+- [ ] Operator approves installation and activation of the dashboard unit.
+- [ ] Runtime job history and execution telemetry extension are approved and
+  deployed, if required for the execution-observability checkpoint.

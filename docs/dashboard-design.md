@@ -1,6 +1,7 @@
 # Engineering Control Center Design
 
-Status: initial read-only release, deployment prepared but not activated.
+Status: read-only Live Operations release prepared, live adapter verified against
+the runtime protocol, deployment prepared but not activated.
 
 ## Architecture
 
@@ -29,6 +30,10 @@ read-only operations. No inference endpoint is contacted and no LLM is used.
 | Integrations | task store | `integration_list` | 10s | Supported; decisions and landed outcomes remain distinct |
 | Metrics/cost | metrics and policy stores | `bridge_metrics`, `cost_status` | 30s target | Supported; unknown remains unknown |
 | Hardware telemetry | hosts/collectors | none | 5s target | Explicitly unavailable live; mock only. No remote collector installed |
+| Tool execution/activity | adapter/session records | none in current live protocol | bounded fixture/cursor | Mock timeline only; unavailable live |
+| Source/worktree progress | registered worktree | none in current live protocol | bounded fixture summary | No arbitrary filesystem inspection |
+| Per-worker inference | session/request records | none in current live protocol | aggregate counters only | Never attributed from endpoint totals |
+| Operational warnings | deterministic classifier | mock evidence only | snapshot | Suspected and informational |
 
 ## Semantics
 
@@ -70,3 +75,20 @@ measurements.
 
 The PWA service worker caches only the application shell. It bypasses every
 `/api/` request, so authenticated records and credentials are never cached.
+
+## Live snapshot semantics
+
+Live snapshots retain successful source results and expose `source_status`,
+`unavailable`, `stale`, and `runtime_error` fields when an individual read
+operation fails. The dashboard never replaces a failed live source with the
+mock fixture. Runtime events are read incrementally from the last returned
+cursor, with a maximum batch of 100 records per poll. A health failure returns
+503; a partial source failure returns a stale, explicitly incomplete snapshot.
+
+## Live Operations
+
+Live Operations presents bounded worker timelines, assignments, activity phases,
+tool outcomes, source/test timestamps, inference evidence, warnings, and human
+intervention requirements where available. Missing measurements remain
+unavailable rather than zero. Warnings combine independent signals and never
+cancel, restart, approve, integrate, or create formal escalations.

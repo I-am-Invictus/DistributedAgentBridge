@@ -50,6 +50,39 @@ private env file if desired, and use the prior dashboard build. Do not stop or
 restart `agent-bridge-runtime.service`; rollback cannot affect jobs, workers,
 the runtime database, or inference services.
 
+## Live V1 installation
+
+Use the service-preparation commands above after changing `DASHBOARD_MODE=live`
+and setting `AGENT_BRIDGE_RUNTIME_TOKEN` to the existing runtime token in the
+protected env file. Verify without changing the runtime:
+
+The checked-in unit targets the current thor128 checkout at
+`%h/code/DistributedAgentBridge-dashboard`. If the checkout is installed at a
+different path, edit `WorkingDirectory` and `ExecStart` in the unit before
+installing it.
+
+```bash
+curl -i http://127.0.0.1:4390/api/health
+curl -i http://127.0.0.1:4310/health
+```
+
+The dashboard health response proves the presentation process is alive. The
+runtime health response must be `200` with the token supplied only to the
+dashboard process; an unauthenticated runtime response is expected to be `401`.
+Then use the SSH tunnel, sign in, and confirm the header says `LIVE MODE`.
+Do not enable autonomous integration or modify any runtime/worker unit as part
+of dashboard installation.
+
+## Recovery and bounded logging
+
+The dashboard has no durable state and can be restarted independently. A
+runtime disconnect produces an incomplete/stale view or a reconnect retry; it
+does not stop workers or alter jobs. `Restart=on-failure`, `TimeoutStopSec`,
+`MemoryMax`, `TasksMax`, `LimitNOFILE`, and restrictive systemd sandboxing bound
+failure impact. Inspect logs with `journalctl --user -u
+agent-bridge-dashboard.service`; do not enable verbose request logging in a
+production environment.
+
 ## Threshold guidance
 
 The mock UI illustrates warnings. A future telemetry extension should document

@@ -2,8 +2,9 @@
 
 ## Current milestone
 
-DAB-UI-M6 prepared. Gate D reached; production activation intentionally not
-performed.
+DAB-UI-M16 V1 preparation is complete in the isolated dashboard worktree.
+Production activation, runtime extension deployment, and mobile access work are
+intentionally not performed.
 
 Authentication acceptance follow-up verified. The root cause was the
 `.login-shell { display: grid }` rule overriding the HTML `hidden` attribute,
@@ -31,6 +32,18 @@ logout/session revocation.
 - Acceptance follow-up: Chromium coverage for login, invalid credentials,
   authenticated cookies, all routes, refresh, logout, mobile navigation,
   service-worker control, and runtime disconnect handling.
+- M8-M11: deterministic telemetry schema and capability matrix, Live Operations
+  cards/timelines/detail views, multi-signal warnings, intervention separation,
+  mobile behavior, and future Web Push/security documentation.
+- M12: live server-side adapter verified against the versioned runtime protocol;
+  source failures are explicit and event polling is cursor-bounded.
+- M13: existing runtime capability audit completed. Worker status, projects,
+  tasks, events, approvals, escalations, integrations, and aggregate metrics are
+  available; execution telemetry remains unavailable without a runtime change.
+- M14: hardened independent systemd unit and loopback-only live runbook
+  prepared. It has not been installed or activated.
+- M16: safe acceptance tests and read-only host checks completed. Operator live
+  ForgeCAD verification remains approval-gated.
 
 ## Commands
 
@@ -66,3 +79,11 @@ captured.
   LAN exposure needs an operator-approved HTTPS/authentication boundary.
 - No production runtime, service, database, worker, model, tunnel, or port was
   modified.
+- Per-worker execution, source, session inference, host resources, and bounded
+  job history remain unavailable in live mode and are displayed explicitly.
+- Web Push is future architecture only; no notification service or background
+  delivery is enabled.
+- The runtime listener was active on `127.0.0.1:4310` during read-only
+  inspection, but its bearer token was not used in this session. The dashboard
+  service is now independently installed and active after explicit V1.0
+  deployment approval. The runtime and worker services were not restarted.

@@ -126,6 +126,51 @@ def mock_data() -> dict[str, Any]:
         "metrics": {"jobs_completed": 18, "jobs_failed": 3, "tokens_input": 142800, "tokens_output": 68400, "tokens_cached": 9200, "integrations_landed": 7, "verification_passed": 15, "verification_failed": 3, "manager_invocations": 12, "tasks_accepted": 7},
         "cost": {"policy": {"profile": "local_only", "external_inference_enabled": False, "automatic_external_inference": False, "budget": {"estimated_cost_per_period": 0}}, "usage": {"external_spend": None, "local_tokens": 211200, "measured": True}, "honesty_note": "Local inference is not equivalent to zero hardware cost; external spend is unmeasured."},
         "integrations": [{"integration_id": "int-88", "task_id": "task-fixtures", "status": "open", "decided_by": "manager", "created_at": _dt(50), "worker_commit": "a1b2c3d", "verification": {"status": "passed"}}],
+        "telemetry": {
+            "schema_version": 1,
+            "collected_at": _dt(),
+            "retention": {"events": 100, "seconds": 3600},
+            "workers": [
+                {
+                    "worker_id": "worker-thor-a", "phase": "implementation", "activity": "Modified solver propagation source", "activity_source": "tool_execution",
+                    "inference": {"state": "generating", "input_tokens": 18420, "output_tokens": 9420, "cached_tokens": 2100, "tokens_per_minute": 552, "last_token_at": _dt(), "attribution": "worker_job"},
+                    "tools": {"current": None, "last": "apply_patch", "last_success": _dt(1), "last_failure": None, "successful": 12, "failed": 0, "consecutive_failures": 0, "repeated_identical": 1},
+                    "progress": {"last_source_modified": _dt(2), "last_test": _dt(8), "last_activity": _dt(), "changed_files": 3, "added_lines": 84, "deleted_lines": 12, "branch": "agent-bridge/job-1042", "head": "8af31c2", "commits": 0, "worktree_label": "job-1042"},
+                    "timeline": [
+                        {"ts": _dt(12), "category": "source_read", "status": "success", "tool": "read", "duration_ms": 94, "description": "Read solver constraint module"},
+                        {"ts": _dt(8), "category": "test_started", "status": "started", "tool": "cargo test", "duration_ms": None, "description": "Started targeted solver tests"},
+                        {"ts": _dt(7), "category": "test_completed", "status": "success", "tool": "cargo test", "duration_ms": 61300, "description": "Targeted solver tests passed"},
+                        {"ts": _dt(2), "category": "source_modified", "status": "success", "tool": "apply_patch", "duration_ms": 182, "description": "Modified src/solver/propagation.rs"},
+                    ],
+                    "warnings": [], "intervention": None,
+                },
+                {
+                    "worker_id": "worker-thor-b", "phase": "testing", "activity": "Running long compilation", "activity_source": "tool_execution",
+                    "inference": {"state": "waiting", "input_tokens": None, "output_tokens": None, "cached_tokens": None, "tokens_per_minute": None, "last_token_at": _dt(19), "attribution": "unavailable"},
+                    "tools": {"current": "cargo build --release", "current_started": _dt(14), "last": "cargo build --release", "last_success": _dt(32), "last_failure": None, "successful": 7, "failed": 0, "consecutive_failures": 0, "repeated_identical": 1},
+                    "progress": {"last_source_modified": _dt(40), "last_test": _dt(32), "last_activity": _dt(1), "changed_files": 8, "added_lines": 231, "deleted_lines": 4, "branch": "agent-bridge/job-1041", "head": "a1b2c3d", "commits": 1, "worktree_label": "job-1041"},
+                    "timeline": [{"ts": _dt(14), "category": "build_started", "status": "started", "tool": "cargo build --release", "duration_ms": None, "description": "Started release compilation"}],
+                    "warnings": [], "intervention": None,
+                },
+                {
+                    "worker_id": "worker-orin", "phase": "unresponsive", "activity": "No observable activity", "activity_source": "runtime_event",
+                    "inference": {"state": "unknown", "input_tokens": None, "output_tokens": None, "cached_tokens": None, "tokens_per_minute": None, "last_token_at": _dt(28), "attribution": "unavailable"},
+                    "tools": {"current": None, "last": "read", "last_success": _dt(31), "last_failure": _dt(30), "successful": 1, "failed": 3, "consecutive_failures": 3, "repeated_identical": 3},
+                    "progress": {"last_source_modified": _dt(34), "last_test": None, "last_activity": _dt(31), "changed_files": 0, "added_lines": 0, "deleted_lines": 0, "branch": "agent-bridge/job-1039", "head": None, "commits": 0, "worktree_label": "job-1039"},
+                    "timeline": [{"ts": _dt(30), "category": "tool_failed", "status": "failure", "tool": "read", "duration_ms": 4100, "description": "Tool failed: worktree unavailable"}],
+                    "warnings": [{"severity": "warning", "kind": "potential_stall", "since": _dt(31), "evidence": "No observable activity for 31 minutes; three identical tool failures", "certainty": "suspected"}],
+                    "intervention": {"category": "worker_potentially_stalled", "severity": "warning", "reason": "Human review may be required; dashboard will not cancel or restart this worker."},
+                },
+            ],
+        },
+        "capability_matrix": [
+            {"metric": "Tool execution events", "source": "runtime event log", "availability": "mock fixture only", "method": "bounded cursor snapshot", "cost": "low", "frequency": "5s", "limitation": "live runtime does not expose tool records", "future": "versioned telemetry_snapshot"},
+            {"metric": "Source modifications", "source": "registered worker worktree", "availability": "unavailable live", "method": "bounded git inspection", "cost": "medium", "frequency": "30s", "limitation": "dashboard cannot inspect remote worktrees", "future": "worker-published worktree summary"},
+            {"metric": "Inference tokens", "source": "job result/cost counters", "availability": "aggregate live", "method": "read-only runtime metrics", "cost": "low", "frequency": "30s", "limitation": "not attributable per worker", "future": "session/request correlation"},
+            {"metric": "Host resources", "source": "host collector", "availability": "mock fixture only", "method": "none in current deployment", "cost": "unknown", "frequency": "5s", "limitation": "no collector operation", "future": "authenticated host telemetry"},
+        ],
+        "warnings": [{"id": "op-17", "kind": "worker_potentially_stalled", "severity": "warning", "worker_id": "worker-orin", "first_observed": _dt(31), "last_observed": _dt(), "evidence": "No observable activity for 31 minutes; three identical tool failures", "certainty": "suspected", "formal_escalation": False}],
+        "notifications": [{"id": "notification-op-17", "kind": "potential_worker_stall", "severity": "warning", "ts": _dt(), "worker_id": "worker-orin", "title": "Potential worker stall", "detail": "No observable activity and repeated tool failures; human review only."}],
     }
 
 
@@ -137,6 +182,8 @@ class DashboardState:
         self.lock = threading.Lock()
         self.last_success: str | None = None
         self.last_error: str | None = None
+        self.event_cursor = 0
+        self.events: list[dict[str, Any]] = []
 
     def snapshot(self) -> dict[str, Any]:
         if self.mode == "mock":
@@ -154,26 +201,88 @@ class DashboardState:
     def _live_snapshot(self) -> dict[str, Any]:
         if self.runtime is None:
             raise RuntimeErrorState("live runtime is not configured")
-        result: dict[str, Any] = {"health": {}, "workers": [], "projects": [], "tasks": [], "events": [], "metrics": {}, "approvals": [], "escalations": [], "integrations": [], "nodes": [], "jobs": [], "capabilities": {"job_history": False, "hardware_telemetry": False}}
-        calls = [("health", self.runtime.get_health, None), ("workers", lambda: self.runtime.rpc("worker_list"), "workers"), ("projects", lambda: self.runtime.rpc("project_list"), "projects"), ("tasks", lambda: self.runtime.rpc("task_list", {"limit": 200}), "tasks"), ("events", lambda: self.runtime.rpc("worker_events", {"since_cursor": 0, "limit": 100}), "events"), ("metrics", lambda: self.runtime.rpc("bridge_metrics"), "counters"), ("cost", lambda: self.runtime.rpc("cost_status"), None), ("approvals", lambda: self.runtime.rpc("principal_pending"), None), ("escalations", lambda: self.runtime.rpc("escalation_list"), None), ("integrations", lambda: self.runtime.rpc("integration_list", {"limit": 100}), None)]
-        for name, call, key in calls:
+        result: dict[str, Any] = {
+            "health": {}, "workers": [], "projects": [], "tasks": [],
+            "events": [], "metrics": {}, "cost": {}, "approvals": [],
+            "escalations": [], "integrations": [], "nodes": [], "jobs": [],
+            "telemetry": {"schema_version": None, "collected_at": now(),
+                          "workers": [], "retention": {"events": 0, "seconds": 0}},
+            "warnings": [], "notifications": [],
+            "capabilities": {"job_history": False, "hardware_telemetry": False,
+                             "execution_telemetry": False, "worktree_inspection": False,
+                             "inference_attribution": False},
+            "capability_matrix": [
+                {"metric": "Tool execution events", "availability": "unavailable live",
+                 "limitation": "runtime protocol has no telemetry_snapshot operation"},
+                {"metric": "Job history", "availability": "unavailable live",
+                 "limitation": "runtime protocol has no bounded job_list operation"},
+                {"metric": "Host resources", "availability": "unavailable live",
+                 "limitation": "runtime protocol has no host collector operation"},
+                {"metric": "Inference attribution", "availability": "aggregate only",
+                 "limitation": "metrics are not correlated to worker sessions"},
+            ],
+            "source_status": {}, "unavailable": [], "stale": False,
+        }
+        calls = [
+            ("health", self.runtime.get_health, lambda value: value),
+            ("workers", lambda: self.runtime.rpc("worker_list"), self._workers_value),
+            ("projects", lambda: self.runtime.rpc("project_list"), lambda value: value.get("projects", [])),
+            ("tasks", lambda: self.runtime.rpc("task_list", {"limit": 200}), lambda value: value.get("tasks", [])),
+            ("events", lambda: self.runtime.rpc("worker_events", {"since_cursor": self.event_cursor, "limit": 100}), self._events_value),
+            ("metrics", lambda: self.runtime.rpc("bridge_metrics"), lambda value: value.get("counters", {})),
+            ("cost", lambda: self.runtime.rpc("cost_status"), lambda value: value.get("status", {})),
+            ("approvals", lambda: self.runtime.rpc("principal_pending"), lambda value: value.get("packets", [])),
+            ("escalations", lambda: self.runtime.rpc("escalation_list"), lambda value: value.get("escalations", [])),
+            ("integrations", lambda: self.runtime.rpc("integration_list", {"limit": 100}), lambda value: value.get("integrations", [])),
+        ]
+        failures: list[str] = []
+        for name, call, extract in calls:
             try:
                 payload = call()
                 value = payload.get("result", payload) if isinstance(payload, dict) else payload
-                if key and isinstance(value, dict):
-                    value = value.get(key, value)
-                result[name] = value
+                result[name] = extract(value) if isinstance(value, dict) else value
+                result["source_status"][name] = {"status": "ok", "observed_at": now()}
             except RuntimeErrorState as exc:
-                result["runtime_error"] = str(exc)
+                failures.append(f"{name}: {exc}")
+                result["source_status"][name] = {"status": "unavailable", "error": str(exc), "observed_at": now()}
+                result["unavailable"].append(name)
                 if name == "health":
                     raise
-        result["jobs"] = []
-        result["nodes"] = []
-        result["approvals"] = result.get("approvals", {}).get("packets", []) if isinstance(result.get("approvals"), dict) else []
-        result["escalations"] = result.get("escalations", {}).get("escalations", []) if isinstance(result.get("escalations"), dict) else []
-        result["integrations"] = result.get("integrations", {}).get("integrations", []) if isinstance(result.get("integrations"), dict) else []
-        self.last_success, self.last_error = now(), None
+        result["stale"] = bool(failures)
+        self.last_success = now()
+        self.last_error = "; ".join(failures)[:1000] if failures else None
         return result
+
+    def _events_value(self, value: dict[str, Any]) -> list[dict[str, Any]]:
+        events = value.get("events", [])
+        cursor = value.get("cursor")
+        if isinstance(cursor, int) and cursor >= self.event_cursor:
+            self.event_cursor = cursor
+        if isinstance(events, list):
+            self.events.extend(item for item in events if isinstance(item, dict))
+            self.events = self.events[-100:]
+        return list(self.events)
+
+    @staticmethod
+    def _workers_value(value: dict[str, Any]) -> list[dict[str, Any]]:
+        workers = value.get("workers", [])
+        if not isinstance(workers, list):
+            return []
+        normalized = []
+        for worker in workers:
+            if not isinstance(worker, dict):
+                continue
+            item = dict(worker)
+            active_jobs = item.get("active_jobs")
+            item.setdefault("display_name", item.get("worker_id", "Worker"))
+            if item.get("available") is False:
+                item.setdefault("status", "unavailable")
+            elif isinstance(active_jobs, int) and active_jobs > 0:
+                item.setdefault("status", "running")
+            else:
+                item.setdefault("status", "idle")
+            normalized.append(item)
+        return normalized
 
 
 def _secret_cookie(value: str, secret: str) -> str:

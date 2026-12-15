@@ -4,16 +4,22 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/DistributedAgentBridge-dashboard
+WorkingDirectory=%h/code/DistributedAgentBridge-dashboard
 EnvironmentFile=%h/.config/agent-bridge/dashboard.env
-ExecStart=%h/DistributedAgentBridge-dashboard/.venv/bin/agent-bridge-dashboard
+ExecStart=%h/code/DistributedAgentBridge-dashboard/.venv/bin/agent-bridge-dashboard
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=15
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.cache/agent-bridge-dashboard
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=1024
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
