@@ -66,6 +66,8 @@ EXPECTED_OPERATIONS = {
     "escalation_list",
     "integration_list",
     "task_integrate",
+    "job_list",
+    "telemetry_snapshot",
 }
 
 

@@ -500,11 +500,33 @@ class JobStore:
             ).fetchone()
         return self._row_to_job(row) if row is not None else None
 
-    def list_jobs(self) -> list[Job]:
+    def list_jobs(
+        self, *, offset: int = 0, limit: int = 100,
+        worker_id: Optional[str] = None, state: Optional[JobState] = None,
+        task_ids: Optional[set[str]] = None,
+    ) -> list[Job]:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC"
-            ).fetchall()
+            query = "SELECT * FROM jobs"
+            params: list[Any] = []
+            clauses: list[str] = []
+            if worker_id:
+                clauses.append("worker_id = ?")
+                params.append(worker_id)
+            if state:
+                clauses.append("state = ?")
+                params.append(state.value)
+            if task_ids is not None:
+                if not task_ids:
+                    return []
+                clauses.append("task_id IN (" + ",".join("?" for _ in task_ids) + ")")
+                params.extend(sorted(task_ids))
+            if clauses:
+                query += " WHERE " + " AND ".join(clauses)
+            query += " ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+            rows = self._conn.execute(query, params).fetchall()
         return [self._row_to_job(row) for row in rows]
 
     def set_state(
@@ -756,6 +778,18 @@ class JobStore:
         with self._lock:
             row = self._conn.execute("SELECT MAX(id) FROM events").fetchone()
         return int(row[0] or 0)
+
+    def latest_event(self, *, entity_type: str, entity_id: str, kind: Optional[str] = None) -> Optional[EventRecord]:
+        """Return one compact latest event for correlation reads."""
+        with self._lock:
+            query = "SELECT * FROM events WHERE entity_type = ? AND entity_id = ?"
+            params: list[Any] = [entity_type, entity_id]
+            if kind:
+                query += " AND kind = ?"
+                params.append(kind)
+            query += " ORDER BY id DESC LIMIT 1"
+            row = self._conn.execute(query, params).fetchone()
+        return self._row_to_event(row) if row is not None else None
 
     def get_consumer_cursor(self, consumer: str) -> int:
         """Last acknowledged event id for ``consumer`` (0 if unseen)."""

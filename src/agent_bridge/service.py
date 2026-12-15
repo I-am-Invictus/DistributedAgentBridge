@@ -69,11 +69,23 @@ from .manager.store import ManagerStore
 from .scheduler import Scheduler
 from .storage import InvalidTransitionError, JobStore
 from .taskstore import TaskConflictError, TaskNotFoundError, TaskStore
+from .telemetry import collect_worktree
 from .tasks import TaskManager
 from .worker import MockWorker
 from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
+
+
+def _elapsed_seconds(start: Optional[str], end: Optional[str] = None) -> Optional[float]:
+    if not start:
+        return None
+    try:
+        started = datetime.fromisoformat(start)
+        finished = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
+        return max(0.0, round((finished - started).total_seconds(), 3))
+    except (TypeError, ValueError):
+        return None
 
 #: Lease heartbeat/TTL defaults (decision D3): the owner refreshes
 #: ``heartbeat_at`` every ``lease_heartbeat_seconds``; a lease whose
@@ -1033,6 +1045,54 @@ class BridgeService:
         job = self._manager.get_job(job_id)
         return self._status_response(job)
 
+    async def list_jobs(
+        self, *, offset: int = 0, limit: int = 100,
+        project_id: Optional[str] = None, worker_id: Optional[str] = None,
+        state: Optional[str] = None, task_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return compact, bounded records from the authoritative job store."""
+        if limit < 1 or limit > 500 or offset < 0:
+            raise ValueError("limit must be 1..500 and offset must be non-negative")
+        requested_state = JobState(state) if state else None
+        task_ids = None
+        if project_id:
+            task_ids = {task.task_id for task in self._task_store.list_tasks(project_id=project_id)}
+        if task_id:
+            task_ids = {task_id}
+        jobs = self._store.list_jobs(
+            offset=offset, limit=limit + 1, worker_id=worker_id, state=requested_state,
+            task_ids=task_ids,
+        )
+        has_more = len(jobs) > limit
+        jobs = jobs[:limit]
+        records = []
+        for job in jobs:
+            logs = self._manager.get_logs(job.job_id, limit=1)
+            result = job.result or {}
+            worktree = self._store.get_worktree(job.job_id)
+            progress = (collect_worktree(worktree.path, base=worktree.base)
+                        if worktree and job.state not in TERMINAL_STATES
+                        else {"status": "not_collected", "reason": "terminal job or no registered worktree"})
+            telemetry_event = self._store.latest_event(entity_type="job", entity_id=job.job_id, kind="telemetry.activity")
+            telemetry = telemetry_event.payload if telemetry_event else {}
+            records.append({
+                "job_id": job.job_id, "task_id": job.task_id, "worker_id": job.worker_id,
+                "description": job.task, "state": job.state.value,
+                "created_at": job.created_at, "started_at": job.started_at,
+                "completed_at": job.completed_at, "status_message": job.status_message,
+                "failure_reason": job.error,
+                "result_status": "failed" if job.error else ("completed" if job.result else None),
+                "last_activity": logs[-1].ts if logs else job.started_at or job.created_at,
+                "worktree": worktree, "progress": progress,
+                "model": result.get("model_used"),
+                "session_id": job.metadata.get("session_id") or telemetry.get("session_id"),
+                "inference": telemetry.get("inference"),
+                "verification_status": job.metadata.get("verification_status"),
+                "integration_status": job.metadata.get("integration_status"),
+                "error_class": job.error_class,
+            })
+        return {"jobs": records, "cursor": offset + len(jobs), "has_more": has_more, "count": len(records)}
+
     def _status_response(self, job) -> JobStatusResponse:
         return JobStatusResponse(
             job_id=job.job_id,
@@ -1606,6 +1666,7 @@ class BridgeService:
             password_env=opts.get("password_env", DEFAULT_PASSWORD_ENV),
             worktrees=worktrees,
             on_event=self._on_event,
+            on_telemetry=self._on_telemetry,
             on_finish=self._on_finish,
             on_availability_changed=self._on_worker_availability,
             **tuning,
@@ -1639,6 +1700,21 @@ class BridgeService:
             self._manager.append_log(job_id, level, message)
         except Exception:
             logger.exception("failed to persist worker event for job %s", job_id)
+
+    def _on_telemetry(self, record: dict[str, Any]) -> None:
+        """Persist only bounded, structured execution metadata."""
+        try:
+            job_id = str(record.get("job_id") or "")
+            if not job_id:
+                return
+            safe = dict(record)
+            safe.pop("timeline", None)
+            self._store.append_event(
+                kind="telemetry.activity", entity_type="job", entity_id=job_id,
+                payload=safe, severity="info",
+            )
+        except Exception:
+            logger.exception("failed to persist telemetry for job %s", record.get("job_id"))
 
     def _on_finish(
         self,

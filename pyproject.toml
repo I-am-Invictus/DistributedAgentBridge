@@ -25,6 +25,7 @@ dev = [
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 agent-bridge-runtime = "agent_bridge.runtime.__main__:main"
+agent-bridge-host-telemetry = "agent_bridge.host_collector:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_bridge"]

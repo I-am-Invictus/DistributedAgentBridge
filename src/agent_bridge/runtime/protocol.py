@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import socket
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Union
 
@@ -52,6 +53,7 @@ from ..service import OwnershipLostError
 from ..storage import InvalidTransitionError
 from ..taskstore import InvalidTaskTransitionError, TaskConflictError, TaskNotFoundError
 from ..tasks import DependencyCycleError
+from ..telemetry import classify_stall, collect_host, collect_inference_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +178,43 @@ class WorkerEventsParams(_StrictParams):
     since_cursor: int = 0
     kinds: Optional[list[str]] = None
     limit: int = 100
+
+
+class JobListParams(_StrictParams):
+    project_id: Optional[str] = None
+    task_id: Optional[str] = None
+    worker_id: Optional[str] = None
+    state: Optional[str] = None
+    cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class JobListResponse(BaseModel):
+    jobs: list[dict[str, Any]] = Field(default_factory=list)
+    cursor: int = 0
+    has_more: bool = False
+    count: int = 0
+
+
+class TelemetrySnapshotParams(_StrictParams):
+    worker_id: Optional[str] = None
+    job_id: Optional[str] = None
+    since_cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=200)
+
+
+class TelemetrySnapshotResponse(BaseModel):
+    schema_version: int = 1
+    collected_at: str
+    workers: list[dict[str, Any]] = Field(default_factory=list)
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    cursor: int = 0
+    has_more: bool = False
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    inference: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
+    synchronization: list[dict[str, Any]] = Field(default_factory=list)
+    project_progress: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ProjectCreateParams(_StrictParams):
@@ -455,6 +494,79 @@ async def _op_worker_events(
     )
 
 
+async def _op_job_list(service: Any, params: JobListParams) -> JobListResponse:
+    result = await service.list_jobs(
+        offset=params.cursor, limit=params.limit, worker_id=params.worker_id,
+        project_id=params.project_id, state=params.state, task_id=params.task_id,
+    )
+    return JobListResponse.model_validate(result)
+
+
+async def _op_telemetry_snapshot(service: Any, params: TelemetrySnapshotParams) -> TelemetrySnapshotResponse:
+    batch = await service.worker_events(since_cursor=params.since_cursor, limit=params.limit)
+    jobs = await service.list_jobs(limit=200, worker_id=params.worker_id)
+    active = [j for j in jobs["jobs"] if not params.job_id or j["job_id"] == params.job_id]
+    workers: dict[str, dict[str, Any]] = {}
+    for job in active:
+        if not job.get("worker_id"):
+            continue
+        workers.setdefault(job["worker_id"], {"worker_id": job["worker_id"], "job_id": job["job_id"], "session_id": job.get("session_id"), "last_activity": job.get("last_activity"), "activity": job.get("status_message") or job.get("description"), "phase": "execution" if job["state"] == "RUNNING" else job["state"].lower(), "tools": {"current": None, "last_success": None, "last_failure": None, "successful": None, "failed": None}, "inference": {"state": "unknown", "attribution": "unavailable"}, "progress": dict(job.get("progress") or {}, last_activity=job.get("last_activity")), "timeline": []})
+    for event in batch.events:
+        if event.kind != "telemetry.activity" or not isinstance(event.payload, dict):
+            continue
+        record = event.payload
+        wid = record.get("worker_id")
+        if wid and (not params.worker_id or wid == params.worker_id):
+            workers[str(wid)] = record
+    endpoints = {}
+    config = getattr(service, "config", None)
+    for worker in getattr(config, "workers", []):
+        endpoint = getattr(worker, "inference_endpoint", None)
+        if endpoint and endpoint not in endpoints:
+            endpoints[endpoint] = collect_inference_endpoint(endpoint)
+    host = collect_host(socket.gethostname())
+    nodes = [{"hostname": host["hostname"], "status": host["status"],
+              "last_update": host["observed_at"], "cpu": host.get("cpu_percent"),
+              "memory": host.get("memory_percent"),
+              "available_memory_bytes": host.get("memory_available_bytes"),
+              "disk": host.get("disk_percent"),
+              "temperature": (max(host.get("thermal", {}).values(), default=None) or
+                              host.get("gpu", {}).get("temperature_celsius")),
+              "gpu": host.get("gpu", {}).get("raw_fields", {}).get("GR3D_FREQ"),
+              "power": (host.get("gpu", {}).get("power_mw", 0) / 1000
+                        if host.get("gpu", {}).get("power_mw") is not None else None),
+              "source": host.get("source")}]
+    warnings = []
+    for job in jobs["jobs"]:
+        activity = workers.get(job.get("worker_id"))
+        warning = classify_stall(job, activity)
+        if warning:
+            warnings.append(dict(warning, worker_id=job.get("worker_id"), job_id=job.get("job_id")))
+    tasks = service.list_tasks(limit=500).tasks
+    task_by_id = {task.task_id: task for task in tasks}
+    synchronization = []
+    for job in jobs["jobs"]:
+        task = task_by_id.get(job.get("task_id"))
+        if job["state"] in {"RUNNING", "ASSIGNED"} and not job.get("worker_id"):
+            synchronization.append({"kind": "job_without_worker", "job_id": job["job_id"], "severity": "warning"})
+        if task and job["state"] == "COMPLETED" and task.state.value in {"RUNNING", "QUEUED"}:
+            synchronization.append({"kind": "completed_job_task_not_advanced", "job_id": job["job_id"], "task_id": task.task_id, "severity": "info"})
+        if task and task.state.value == "COMPLETED" and job["state"] != "COMPLETED":
+            synchronization.append({"kind": "completed_task_nonterminal_job", "job_id": job["job_id"], "task_id": task.task_id, "severity": "warning"})
+    progress: dict[str, dict[str, int]] = {}
+    for task in tasks:
+        if not task.project_id: continue
+        row = progress.setdefault(task.project_id, {"total": 0, "completed": 0, "verified": 0, "integrated": 0})
+        row["total"] += 1
+        if task.state.value == "COMPLETED": row["completed"] += 1
+        if task.state.value in {"AWAITING_INTEGRATION", "COMPLETED"}: row["verified"] += 1
+        if task.state.value == "COMPLETED": row["integrated"] += 1
+    project_progress = [dict(values, project_id=project_id,
+                             calculation="task-state counts; not remaining-effort estimate")
+                        for project_id, values in progress.items()]
+    return TelemetrySnapshotResponse(schema_version=1, collected_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), workers=list(workers.values()), events=[e.model_dump(mode="json") for e in batch.events], cursor=batch.cursor, has_more=batch.has_more, nodes=nodes, inference=[dict(v, endpoint=k) for k, v in endpoints.items()], warnings=warnings, synchronization=synchronization, project_progress=project_progress)
+
+
 async def _op_project_create(service: Any, params: ProjectCreateParams) -> Project:
     result = service.create_project(name=params.name, repo_path=params.repo_path)
     if inspect.isawaitable(result):
@@ -674,6 +786,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     OperationSpec(
         "worker_events", WorkerEventsParams, EventBatchResponse, _op_worker_events
     ),
+    OperationSpec("job_list", JobListParams, JobListResponse, _op_job_list),
+    OperationSpec("telemetry_snapshot", TelemetrySnapshotParams, TelemetrySnapshotResponse, _op_telemetry_snapshot),
     OperationSpec(
         "project_create", ProjectCreateParams, Project, _op_project_create
     ),
