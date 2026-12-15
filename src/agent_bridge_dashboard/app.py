@@ -189,10 +189,15 @@ class OpenCodeSessionClient:
         model = item.get("model") if isinstance(item.get("model"), dict) else {}
         location = item.get("location") if isinstance(item.get("location"), dict) else {}
         timing = item.get("time") if isinstance(item.get("time"), dict) else {}
+        tokens = item.get("tokens") if isinstance(item.get("tokens"), dict) else {}
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
         return {"id": str(item.get("id")), "title": str(item.get("title") or "Untitled session")[:200],
                 "directory": str(location.get("directory") or "")[:500], "project_id": item.get("projectID"),
                 "model": "/".join(str(model.get(key)) for key in ("providerID", "id") if model.get(key)) or None,
-                "created_at": _millis_iso(timing.get("created")), "updated_at": _millis_iso(timing.get("updated"))}
+                "provider": str(model.get("providerID") or "") or None,
+                "created_at": _millis_iso(timing.get("created")), "updated_at": _millis_iso(timing.get("updated")),
+                "tokens": {"input": tokens.get("input"), "output": tokens.get("output"),
+                           "reasoning": tokens.get("reasoning"), "cached": cache.get("read")}}
 
     @staticmethod
     def _message(item: dict[str, Any]) -> dict[str, Any]:
@@ -567,6 +572,37 @@ class DashboardState:
             "error": "; ".join(failures)[:500] if failures else None,
         }
 
+    def usage(self) -> dict[str, Any]:
+        """Persist provider-reported session totals without reading transcripts."""
+        project_by_session = self.operator_store.project_for_sessions()
+        samples: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for role, client in self.session_clients.items():
+            try:
+                for session in client.list_sessions():
+                    tokens = session.get("tokens") if isinstance(session.get("tokens"), dict) else {}
+                    model = str(session.get("model") or "")
+                    sample_key = ":".join((role, str(session.get("id") or ""), str(session.get("updated_at") or "")))
+                    samples.append({
+                        "sample_key": sample_key, "role": role,
+                        "project_id": project_by_session.get(str(session.get("id"))) or session.get("project_id"),
+                        "session_id": session.get("id"), "provider": session.get("provider"),
+                        "model": model or None, "observed_at": now(),
+                        "session_updated_at": session.get("updated_at"),
+                        "input_tokens": tokens.get("input"), "output_tokens": tokens.get("output"),
+                        "reasoning_tokens": tokens.get("reasoning"), "cached_tokens": tokens.get("cached"),
+                        "source": "authenticated OpenCode session metadata",
+                    })
+            except RuntimeErrorState as exc:
+                failures.append(f"{role}: {exc}")
+        if samples:
+            self.operator_store.save_usage_samples(samples)
+        stored = self.operator_store.usage_samples()
+        def total(key: str) -> int | None:
+            values = [item[key] for item in stored if isinstance(item.get(key), int)]
+            return sum(values) if values else None
+        return {"samples": stored, "totals": {"input_tokens": total("input_tokens"), "output_tokens": total("output_tokens"), "reasoning_tokens": total("reasoning_tokens"), "cached_tokens": total("cached_tokens")}, "collected_at": now(), "source": "authenticated OpenCode session metadata", "unavailable": failures, "allowance": {"available": False, "reason": "OpenCode provider does not expose authoritative account-wide subscription allowance"}}
+
     def session_monitor(self, role: str, session_id: str, before: int = 0, known: bool = False, project_id: str | None = None) -> dict[str, Any]:
         config = self.session_config.get(role)
         client = self.session_clients.get(role)
@@ -823,6 +859,15 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 project_id = query.get("project_id", [""])[0][:200] or None
                 self._send(200, self._app().state.jobs_events(project_id=project_id))
+            except RuntimeErrorState as exc:
+                self._send(503, {"error": safe_error(str(exc)), "stale": True})
+            return
+        if path == "/api/usage":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            try:
+                self._send(200, self._app().state.usage())
             except RuntimeErrorState as exc:
                 self._send(503, {"error": safe_error(str(exc)), "stale": True})
             return

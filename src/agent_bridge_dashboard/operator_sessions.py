@@ -46,6 +46,21 @@ class OperatorSessionStore:
                 detail TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS usage_samples (
+                sample_key TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                project_id TEXT,
+                session_id TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                observed_at TEXT NOT NULL,
+                session_updated_at TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                cached_tokens INTEGER,
+                source TEXT NOT NULL
+            );
         """)
         self.connection.commit()
 
@@ -84,3 +99,30 @@ class OperatorSessionStore:
         with self.lock:
             rows = self.connection.execute("SELECT session_id FROM operator_sessions WHERE project_id=?", (project_id,)).fetchall()
         return {str(row["session_id"]) for row in rows}
+
+    def project_for_sessions(self) -> dict[str, str]:
+        with self.lock:
+            rows = self.connection.execute("SELECT session_id, project_id FROM operator_sessions").fetchall()
+        return {str(row["session_id"]): str(row["project_id"]) for row in rows}
+
+    def save_usage_samples(self, samples: list[dict[str, Any]]) -> None:
+        with self.lock:
+            self.connection.executemany(
+                """INSERT INTO usage_samples
+                (sample_key, role, project_id, session_id, provider, model, observed_at,
+                 session_updated_at, input_tokens, output_tokens, reasoning_tokens,
+                 cached_tokens, source)
+                VALUES (:sample_key, :role, :project_id, :session_id, :provider, :model,
+                        :observed_at, :session_updated_at, :input_tokens, :output_tokens,
+                        :reasoning_tokens, :cached_tokens, :source)
+                ON CONFLICT(sample_key) DO UPDATE SET observed_at=excluded.observed_at,
+                input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                reasoning_tokens=excluded.reasoning_tokens, cached_tokens=excluded.cached_tokens""",
+                samples,
+            )
+            self.connection.commit()
+
+    def usage_samples(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.connection.execute("SELECT * FROM usage_samples ORDER BY observed_at DESC").fetchall()
+        return [dict(row) for row in rows]

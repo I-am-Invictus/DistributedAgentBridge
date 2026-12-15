@@ -1,170 +1,115 @@
-/* Project-centric workspace layered on the accepted monitoring viewer. */
+/* Project workspace: deterministic project status and project-scoped conversations. */
 (function () {
   let snapshot = null;
-  let scopedOverview = null;
-  let operationalHistory = null;
-  let projectRoute = null;
-  let baseRender = window.render;
+  let overview = null;
+  let workspace = null;
   let customPage = false;
+  let history = null;
+  let usageData = null;
+  let historyLoading = false;
+  let historyError = "";
+  let conversationSignature = "";
   const escText = value => String(value ?? "Unavailable").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
   const fmtText = value => value ? new Date(value).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "Unavailable";
   const stateKey = project => `ecc:project-state:${project}`;
   const projectState = project => { try { return JSON.parse(localStorage.getItem(stateKey(project)) || "{}") || {}; } catch (_) { return {}; } };
   const saveProjectState = (project, patch) => { try { localStorage.setItem(stateKey(project), JSON.stringify({...projectState(project), ...patch})); } catch (_) {} };
-  const route = () => {
-    const parts = location.hash.slice(1).split("/");
-    return parts[0] === "project" && parts[1] ? {id: decodeURIComponent(parts[1]), view: parts[2] || "overview"} : null;
-  };
-  const currentProject = () => (snapshot?.projects || []).find(project => project.project_id === projectRoute?.id);
-  const jobsEvents = () => [...(snapshot?.jobs || []).map(job => ({kind: "job", ts: job.created_at, id: job.job_id, project_id: job.project_id, label: job.task || job.description || job.job_id, status: job.state})), ...(snapshot?.events || []).map(event => ({kind: "event", ts: event.ts, id: event.id, project_id: event.project_id, label: event.description || event.kind, status: event.severity}))].sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+  const id = () => { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return [...bytes].map(value => value.toString(16).padStart(2, "0")).join(""); };
+  const route = () => { const parts = location.hash.slice(1).split("/"); return parts[0] === "project" && parts[1] ? {id: decodeURIComponent(parts[1]), view: parts[2] || "overview"} : null; };
+  const currentProject = () => (snapshot?.projects || []).find(project => project.project_id === route()?.id);
+  const tasksFor = project => (snapshot?.tasks || []).filter(task => task.project_id === project.project_id);
+  const jobsFor = project => (snapshot?.jobs || []).filter(job => job.project_id === project.project_id);
+  const eventsFor = project => (snapshot?.events || []).filter(event => event.project_id === project.project_id);
+  const currentRole = () => workspace?.role || "chief_engineer";
+  const agentFor = role => (overview?.agents || []).find(agent => agent.role === role) || {role, display_name: role.replaceAll("_", " "), status: "not observed", sessions: []};
+  const roleLabel = role => ({chief_engineer: "Chief Engineer", engineering_manager: "Engineering Manager", worker_a: "Worker A", worker_b: "Worker B"}[role] || role);
+  const roleSession = role => { const agent = agentFor(role); return agent.sessions?.find(item => item.id === workspace?.sessionId) || agent.sessions?.[0] || null; };
 
-  const projectFetchBase = window.fetch.bind(window);
-  window.fetch = async function (input, init) {
-    let request = input;
-    const activeProject = localStorage.getItem("ecc:active-project");
-    if (activeProject && typeof input === "string" && (input.includes("/api/session-overview") || input.includes("/api/session-monitor")) && !input.includes("project_id=")) request = `${input}${input.includes("?") ? "&" : "?"}project_id=${encodeURIComponent(activeProject)}`;
-    const response = await projectFetchBase(request, init);
-    const url = String(request);
+  window.fetch = ((nativeFetch) => async function (input, init) {
+    const response = await nativeFetch(input, init);
+    const url = String(input);
     if (response.ok && url.includes("/api/snapshot")) snapshot = await response.clone().json().catch(() => snapshot);
-    if (response.ok && url.includes("/api/session-overview")) scopedOverview = await response.clone().json().catch(() => scopedOverview);
+    if (response.ok && url.includes("/api/session-overview")) overview = await response.clone().json().catch(() => overview);
     return response;
-  };
+  })(window.fetch.bind(window));
 
-  function projectsView() {
+  function projectLanding() {
     const projects = snapshot?.projects || [];
-    return `<div class="section-head"><div><h2>Projects</h2><p>Registered engineering projects and authoritative runtime evidence.</p></div><span class="pill">${projects.length} registered</span></div><div class="grid two-col">${projects.map(project => {
-      const tasks = (snapshot.tasks || []).filter(task => task.project_id === project.project_id);
-      const jobs = (snapshot.jobs || []).filter(job => job.project_id === project.project_id);
-      const approvals = (snapshot.approvals || []).filter(item => item.project_id === project.project_id);
-      return `<article class="card project-card"><div class="panel-title"><div><h3>${escText(project.name || project.project_id)}</h3><div class="meta mono">${escText(project.project_id)}</div></div><span class="pill">${tasks.length} tasks</span></div><p class="muted">${escText(project.repo_path || "Repository unavailable")}</p><div class="metric-line"><span>Current milestone</span><b>${escText(project.milestone || "Unavailable")}</b></div><div class="metric-line"><span>Active jobs</span><b>${jobs.filter(job => job.state === "RUNNING").length}</b></div><div class="metric-line"><span>Pending approvals</span><b>${approvals.length}</b></div><button class="primary" data-project-open="${escText(project.project_id)}">Open project workspace</button></article>`;
-    }).join("") || '<div class="card empty">No registered projects were returned by the runtime.</div>'}</div>`;
+    return `<div class="workspace-heading"><div><p class="eyebrow">ENGINEERING PORTFOLIO</p><h2>Projects</h2><p class="muted">Productive engineering work, organized by authoritative runtime project.</p></div><button class="primary" data-register-project>Register Project</button></div><div class="project-grid">${projects.map(project => {
+      const tasks = tasksFor(project), jobs = jobsFor(project), blocked = tasks.filter(task => task.state === "BLOCKED").length;
+      const done = tasks.filter(task => task.state === "COMPLETED").length;
+      return `<button class="project-card project-card-link" data-project-open="${escText(project.project_id)}"><div class="project-card-top"><div><p class="eyebrow">${escText(project.metadata?.orchestration_mode || "ACTIVE PROJECT")}</p><h3>${escText(project.name || project.project_id)}</h3></div><span class="status good">${escText(project.status || "active")}</span></div><p>${escText(project.objective || "Current engineering objective unavailable")}</p><div class="project-card-meta"><span>${escText(project.milestone || "Milestone not registered")}</span><span>${done}/${tasks.length || 0} tasks complete</span></div><div class="progress-line"><i style="width:${tasks.length ? Math.round(done * 100 / tasks.length) : 0}%"></i></div><div class="project-card-foot"><span>${jobs.filter(job => job.state === "RUNNING").length} running</span><span class="${blocked ? "attention-text" : ""}">${blocked} blocked</span><span>${fmtText(project.last_activity)}</span></div></button>`;
+    }).join("") || `<div class="empty-state"><strong>No registered projects</strong><span>Projects are supplied by the authoritative runtime.</span></div>`}</div><div class="workspace-note"><strong>Project registration</strong><span>The dashboard does not expose a generic runtime mutation proxy. Registration will become available when the authenticated runtime provides its narrow project-registration contract.</span></div>`;
   }
 
-  function sessionComposer(project, models) {
-    const saved = projectState(project.project_id);
-    const luna = models.find(model => model.id === "openai/gpt-5.6-luna");
-    const defaultModel = saved.model || luna?.id || models[0]?.id || "";
-    return `<section class="card chief-composer" data-project-composer><div><strong>New Chief Engineer Session</strong><small>${escText(project.name)} is bound to ${escText(project.repo_path || "the registered repository")}</small></div><div class="chief-compose-row"><label>Model<select id="project-model">${models.map(model => `<option value="${escText(model.id)}" ${model.id === defaultModel ? "selected" : ""}>${escText(model.name)} · ${escText(model.id)}</option>`).join("") || '<option value="">No authorized models available</option>'}</select></label><label>Session name <input id="project-title" maxlength="200" value="${escText(saved.title || "")}" placeholder="Optional session name"></label></div><p class="session-muted">Execution mode: configured Chief Engineer OpenCode session</p><textarea id="project-prompt" rows="8" maxlength="20000" placeholder="Describe the engineering work...">${escText(saved.text || "")}</textarea><button class="primary" id="project-start">Start Session</button><p class="session-muted" id="project-status"></p></section>`;
+  function projectHeader(project, view) {
+    const tabs = [["overview", "Overview"], ["sessions", "Sessions"], ["tasks", "Milestones & Tasks"], ["activity", "Activity"]];
+    return `<div class="project-header"><div class="project-header-main"><button class="back-link" data-page="projects">Projects</button><div><p class="eyebrow">PROJECT WORKSPACE</p><h2>${escText(project.name)}</h2><p class="project-repo" title="${escText(project.repo_path || "")}">${escText(project.repo_path || "Repository unavailable")}</p></div></div><div class="project-header-actions"><span class="pill">${escText(project.metadata?.orchestration_mode || "status unavailable")}</span><button class="primary" data-project-new-session>New Session</button></div></div><nav class="project-tabs" aria-label="Project navigation">${tabs.map(([key, label]) => `<button class="secondary ${view === key ? "active" : ""}" data-project-tab="${key}">${label}</button>`).join("")}</nav>`;
   }
 
-  function projectView() {
-    const project = currentProject();
-    if (!project) return '<div class="card empty">This project is not registered or is no longer available.</div>';
-    const view = projectRoute.view;
-    const roles = scopedOverview?.agents || [];
-    const chief = roles.find(agent => agent.role === "chief_engineer") || {};
-    const sessions = chief.sessions || [];
-    const tasks = (snapshot?.tasks || []).filter(task => task.project_id === project.project_id);
-    const jobs = (snapshot?.jobs || []).filter(job => job.project_id === project.project_id);
-    const events = (snapshot?.events || []).filter(event => event.project_id === project.project_id);
-    const tabs = ["overview", "sessions", "tasks", "activity"].map(tab => `<button class="secondary ${view === tab ? "active" : ""}" data-project-tab="${tab}">${tab === "tasks" ? "Milestones and Tasks" : tab[0].toUpperCase() + tab.slice(1)}</button>`).join("");
-    let body = `<div class="grid kpis"><div class="card kpi"><div class="kpi-label">Repository</div><div class="kpi-value mono">${escText(project.repo_path || "Unavailable")}</div></div><div class="card kpi"><div class="kpi-label">Current milestone</div><div class="kpi-value">${escText(project.milestone || "Unavailable")}</div></div><div class="card kpi"><div class="kpi-label">Active jobs</div><div class="kpi-value">${jobs.filter(job => job.state === "RUNNING").length}</div></div><div class="card kpi"><div class="kpi-label">Known blockers</div><div class="kpi-value">${tasks.filter(task => task.state === "BLOCKED").length}</div></div></div>`;
-    if (view === "sessions") body += `${sessionComposer(project, chief.models || [])}<div class="section-head"><div><h3>Chief Engineer sessions</h3><p>Only sessions with an explicit project association are shown.</p></div></div><div class="card">${sessions.map(session => `<button class="worker-row" data-session-open="${escText(session.id)}"><div class="grow"><strong>${escText(session.title)}</strong><small>${escText(session.id)} · ${fmtText(session.updated_at)}</small></div><span class="pill">${escText(session.model || "Model unavailable")}</span></button>`).join("") || '<div class="empty">No Chief Engineer sessions are associated with this project.</div>'}</div>`;
-    else if (view === "tasks") body += `<div class="grid two-col">${tasks.map(task => `<article class="card"><div class="panel-title"><h3>${escText(task.title)}</h3><span class="pill">${escText(task.state)}</span></div><p>${escText(task.spec)}</p><small>${escText(task.worker_id || "No assigned worker")}</small></article>`).join("") || '<div class="card empty">No tasks are registered for this project.</div>'}</div>`;
-    else if (view === "activity") body += `<div class="card">${events.map(event => `<div class="activity-row"><span class="pill">${escText(event.severity || event.kind)}</span><div class="grow"><strong>${escText(event.description || event.kind)}</strong><small>${fmtText(event.ts)} · ${escText(event.entity_id)}</small></div></div>`).join("") || '<div class="empty">No project-specific activity is available.</div>'}</div>`;
-    else body += `<div class="grid two-col"><div class="card"><h3>Engineering status</h3><p class="muted">Status is limited to authoritative task, job, approval, and event records.</p><div class="metric-line"><span>Registered tasks</span><b>${tasks.length}</b></div><div class="metric-line"><span>Assigned resources</span><b>${new Set(tasks.map(task => task.worker_id).filter(Boolean)).size || "Unavailable"}</b></div></div><div class="card"><h3>Recent project activity</h3>${events.slice(0, 8).map(event => `<div class="activity-row"><span class="pill">${escText(event.severity || event.kind)}</span><div class="grow"><strong>${escText(event.description || event.kind)}</strong><small>${fmtText(event.ts)}</small></div></div>`).join("") || '<div class="empty">No project-specific activity is available.</div>'}</div></div>`;
-    return `<button class="back-link" data-page="projects">← Projects</button><div class="section-head"><div><p class="eyebrow">PROJECT WORKSPACE</p><h2>${escText(project.name)}</h2><p>${escText(project.project_id)} · ${escText(project.repo_path || "Repository unavailable")}</p></div><span class="pill">${escText(project.metadata?.orchestration_mode || "status unavailable")}</span></div><div class="toolbar project-tabs">${tabs}</div>${body}`;
+  function objective(project, tasks) {
+    const counts = {completed: tasks.filter(task => task.state === "COMPLETED").length, running: tasks.filter(task => ["RUNNING", "QUEUED"].includes(task.state)).length, review: tasks.filter(task => ["AWAITING_REVIEW", "AWAITING_INTEGRATION"].includes(task.state)).length, blocked: tasks.filter(task => task.state === "BLOCKED").length, pending: tasks.filter(task => ["READY", "PENDING_DEPS"].includes(task.state)).length};
+    const total = tasks.length;
+    return `<section class="objective-panel"><div class="objective-copy"><p class="eyebrow">CURRENT ENGINEERING OBJECTIVE</p><h3>${escText(project.milestone || "Milestone not registered")}</h3><p>${escText(project.objective || "No authoritative milestone objective is registered for this project.")}</p><span class="stage-label">${total ? "Task execution in progress" : "No active milestone registered"}</span></div><div class="objective-progress"><strong>${counts.completed}/${total || 0}</strong><span>tasks complete</span><div class="progress-line"><i style="width:${total ? Math.round(counts.completed * 100 / total) : 0}%"></i></div><div class="objective-counts"><span>${counts.running} running</span><span>${counts.review} review</span><span>${counts.blocked} blocked</span><span>${counts.pending} pending</span></div></div></section>`;
   }
 
-  function jobsEventsView() {
-    const source = operationalHistory || snapshot || {};
-    const rows = [...(source.jobs || []).map(job => ({kind: "job", ts: job.created_at, id: job.job_id, project_id: job.project_id, label: job.task || job.description || job.job_id, status: job.state})), ...(source.events || []).map(event => ({kind: "event", ts: event.ts, id: event.id, project_id: event.project_id, label: event.description || event.kind, status: event.severity}))].sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
-    const unavailable = source.unavailable || [];
-    return `<div class="section-head"><div><h2>Jobs & Events</h2><p>Authoritative runtime history, fetched independently from slower telemetry sources.</p></div><span class="pill ${unavailable.length ? "warn" : "good"}">${unavailable.length ? `Unavailable: ${unavailable.join(", ")}` : `${rows.length} records`}</span></div><div class="toolbar"><select id="activity-project"><option value="">All projects</option>${(snapshot?.projects || []).map(project => `<option value="${escText(project.project_id)}">${escText(project.name)}</option>`).join("")}</select><select id="activity-kind"><option value="">Jobs and events</option><option value="job">Jobs</option><option value="event">Events</option></select></div><div class="card" id="activity-table">${rows.map(row => `<div class="activity-row" data-project="${escText(row.project_id || "")}" data-kind="${row.kind}"><span class="pill">${row.kind === "job" ? escText(row.status) : "EVENT"}</span><div class="grow"><strong>${escText(row.label)}</strong><small>${escText(row.id)} · ${fmtText(row.ts)} · ${escText(row.project_id || "Unassigned")}</small></div></div>`).join("") || `<div class="empty">${unavailable.length ? "History is currently unavailable; no replacement records were created." : "No jobs or events have been recorded."}</div>`}</div>`;
+  function teamActivity(project, tasks) {
+    const roles = ["chief_engineer", "engineering_manager", "worker_a", "worker_b"];
+    return `<section class="workspace-section"><div class="section-title"><div><p class="eyebrow">ENGINEERING TEAM</p><h3>Role activity</h3></div><span class="muted">Observed evidence only</span></div><div class="role-list">${roles.map(role => {
+      const agent = agentFor(role), session = agent.sessions?.[0], assignment = role === "chief_engineer" ? (session?.title || "No active Chief Engineer session") : (tasks.find(task => task.worker_id && (task.worker_id.includes(role.replace("worker_", "")) || task.state === "RUNNING"))?.title || "No project-specific assignment observed");
+      const latest = session?.updated_at || agent.last_activity;
+      const clickable = session ? `data-role-open="${role}"` : "";
+      return `<button class="role-row ${session ? "role-row-link" : ""}" ${clickable}><span class="role-avatar">${escText(roleLabel(role).split(" ").map(word => word[0]).join("").slice(0, 2))}</span><span class="role-main"><strong>${roleLabel(role)}</strong><small>${escText(agent.configured_model || session?.model || "Model unavailable")} · ${escText(assignment)}</small><em>${session ? "Session available" : "No project session observed"}</em></span><span class="role-state"><b>${escText(agent.status || "unknown")}</b><small>${fmtText(latest)}</small></span></button>`;
+    }).join("")}</div></section>`;
   }
 
-  function renderCustom() {
-    const hash = location.hash.slice(1);
-    projectRoute = route();
-    if (hash === "projects") { customPage = true; document.querySelector("#page-title").textContent = "Projects"; document.querySelector("#content").innerHTML = projectsView(); return; }
-    if (projectRoute) {
-      customPage = true;
-      document.querySelector("#page-title").textContent = `${currentProject()?.name || "Project"} Workspace`;
-      document.querySelector("#content").innerHTML = projectView();
-      if (!scopedOverview) fetch(`/api/session-overview?project_id=${encodeURIComponent(projectRoute.id)}`, {credentials: "same-origin"}).then(response => response.ok ? response.json() : null).then(value => { if (value && projectRoute?.id === route()?.id) { scopedOverview = value; renderCustom(); } });
-      return;
-    }
-    if (hash === "jobs-events") { customPage = true; document.querySelector("#page-title").textContent = "Jobs & Events"; document.querySelector("#content").innerHTML = jobsEventsView(); if (!operationalHistory) fetch("/api/jobs-events", {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : null).then(value => { if (value && location.hash === "#jobs-events") { operationalHistory = value; renderCustom(); } }); return; }
-    customPage = false;
+  function milestoneTimeline(tasks) {
+    return `<section class="workspace-section"><div class="section-title"><div><p class="eyebrow">MILESTONE EXECUTION</p><h3>Task progression</h3></div><a class="text-link" data-project-tab="tasks">View all tasks</a></div><div class="task-timeline">${tasks.map(task => `<div class="task-line"><span class="task-dot ${String(task.state || "").toLowerCase().includes("complete") ? "complete" : String(task.state || "").toLowerCase().includes("block") ? "blocked" : String(task.state || "").toLowerCase().includes("running") ? "running" : "pending"}"></span><div class="task-copy"><strong>${escText(task.title)}</strong><small>${escText(task.worker_id || "Unassigned")} · ${escText(task.state)}${task.dependencies?.length ? ` · depends on ${task.dependencies.length}` : ""}</small></div><span class="pill">${escText(task.state)}</span></div>`).join("") || `<div class="empty-state compact"><strong>No milestone tasks registered</strong><span>This is different from an empty task result: no active milestone has been registered.</span></div>`}</div></section>`;
   }
 
-  if (typeof baseRender === "function") {
-    window.render = function () {
-      const hash = location.hash.slice(1);
-      if (hash === "projects" || hash.startsWith("project/") || hash === "jobs-events") { if (snapshot && !customPage) renderCustom(); return; }
-      baseRender();
-      if (hash === "projects") renderCustom();
-    };
+  function attention(project, tasks, jobs) {
+    const items = [...tasks.filter(task => task.state === "BLOCKED").map(task => ({label: task.title, detail: "Blocked engineering task", state: "BLOCKED"})), ...jobs.filter(job => ["FAILED", "AWAITING_INTEGRATION"].includes(job.state)).map(job => ({label: job.description || job.task || job.job_id, detail: job.failure_reason || "Job requires review", state: job.state}))];
+    return `<section class="workspace-section attention-section"><div class="section-title"><div><p class="eyebrow">OPERATOR ATTENTION</p><h3>Decisions and blockers</h3></div><span class="pill ${items.length ? "warn" : "good"}">${items.length ? `${items.length} requires review` : "No known blockers"}</span></div>${items.map(item => `<div class="attention-row"><span class="attention-icon">!</span><div><strong>${escText(item.label)}</strong><small>${escText(item.detail)}</small></div><span class="pill warn">${escText(item.state)}</span></div>`).join("") || `<div class="attention-clear">No authoritative blocked tasks, failed jobs, or pending integration records were observed.</div>`}</section>`;
   }
-  window.addEventListener("hashchange", () => { projectRoute = route(); if (projectRoute || location.hash === "#projects" || location.hash === "#jobs-events") { scopedOverview = null; renderCustom(); } });
-  document.addEventListener("click", event => {
-    const jobsButton = event.target.closest?.('[data-page="jobs"]');
-    if (jobsButton) { event.preventDefault(); event.stopPropagation(); location.hash = "jobs-events"; renderCustom(); }
-  }, true);
-  document.addEventListener("click", event => {
-    const projectButton = event.target.closest?.("[data-project-open]");
-    if (projectButton) { location.hash = `project/${encodeURIComponent(projectButton.dataset.projectOpen)}/overview`; return; }
-    const sessionButton = event.target.closest?.("[data-session-open]");
-    if (sessionButton && projectRoute) { localStorage.setItem("ecc:active-project", projectRoute.id); localStorage.setItem("ecc:active-session", sessionButton.dataset.sessionOpen); location.hash = "session-monitor"; return; }
-    const tab = event.target.closest?.("[data-project-tab]");
-    if (tab && projectRoute) { location.hash = `project/${encodeURIComponent(projectRoute.id)}/${tab.dataset.projectTab}`; return; }
-    if (event.target.closest?.('[data-page="projects"]')) { location.hash = "projects"; return; }
-    if (event.target.closest?.('[data-page="jobs"]')) { location.hash = "jobs-events"; return; }
-    const start = event.target.closest?.("#project-start");
-    if (start) startProjectSession();
-  });
-  document.addEventListener("change", event => {
-    if (event.target.id === "activity-project" || event.target.id === "activity-kind") {
-      const project = document.querySelector("#activity-project").value, kind = document.querySelector("#activity-kind").value;
-      document.querySelectorAll("#activity-table [data-project]").forEach(row => { row.hidden = Boolean((project && row.dataset.project !== project) || (kind && row.dataset.kind !== kind)); });
-    }
-    if (event.target.id === "project-model" && projectRoute) saveProjectState(projectRoute.id, {model: event.target.value});
-  });
-  document.addEventListener("input", event => {
-    if (projectRoute && event.target.id === "project-prompt") saveProjectState(projectRoute.id, {text: event.target.value});
-    if (projectRoute && event.target.id === "project-title") saveProjectState(projectRoute.id, {title: event.target.value});
-    if (projectRoute && event.target.id === "project-prompt") window.__projectComposerFocus = {start: event.target.selectionStart, end: event.target.selectionEnd};
-  });
-  async function startProjectSession() {
-    const project = currentProject(), prompt = document.querySelector("#project-prompt"), model = document.querySelector("#project-model"), title = document.querySelector("#project-title"), status = document.querySelector("#project-status");
-    if (!project || !prompt || !model || !status) return;
-    if (!prompt.value.trim()) { status.textContent = "Enter a prompt first. Draft preserved."; prompt.focus(); return; }
-    status.textContent = "Validating project and model...";
-    try {
-      const check = await fetch(`/api/chief-engineer/preflight?project_id=${encodeURIComponent(project.project_id)}&model=${encodeURIComponent(model.value)}`, {credentials: "same-origin"});
-      if (!check.ok) throw new Error((await check.json().catch(() => ({}))).error?.message || "Authorization preflight failed");
-      const token = await fetch("/api/session-mutation-token", {credentials: "same-origin"}).then(response => response.json());
-      const headers = {"Content-Type": "application/json", "X-CSRF-Token": token.csrf_token, "Idempotency-Key": crypto.randomUUID ? crypto.randomUUID() : makeFallbackId()};
-      const createdResponse = await fetch("/api/chief-engineer/session", {method: "POST", credentials: "same-origin", headers, body: JSON.stringify({project_id: project.project_id, model: model.value, title: title.value})});
-      if (!createdResponse.ok) throw new Error((await createdResponse.json().catch(() => ({}))).error?.message || "Session creation failed");
-      const created = await createdResponse.json();
-      headers["Idempotency-Key"] = crypto.randomUUID ? crypto.randomUUID() : makeFallbackId();
-      const promptResponse = await fetch("/api/chief-engineer/prompt", {method: "POST", credentials: "same-origin", headers, body: JSON.stringify({session_id: created.session.id, project_id: project.project_id, model: model.value, text: prompt.value})});
-      if (!promptResponse.ok) throw new Error((await promptResponse.json().catch(() => ({}))).error?.message || "Initial prompt was not accepted");
-      saveProjectState(project.project_id, {text: "", title: title.value, model: model.value, session_id: created.session.id});
-      status.textContent = "Session and initial prompt accepted.";
-      if (window.loadSessionOverview) window.loadSessionOverview();
-       localStorage.setItem("ecc:active-project", project.project_id);
-       localStorage.setItem("ecc:active-session", created.session.id);
-       scopedOverview = null;
-       location.hash = "session-monitor";
-    } catch (error) { status.textContent = `${error.message || "Submission failed"}. Draft preserved.`; }
+
+  function overviewView(project) { const tasks = tasksFor(project), jobs = jobsFor(project); return `${projectHeader(project, "overview")}${objective(project, tasks)}${teamActivity(project, tasks)}${milestoneTimeline(tasks)}${attention(project, tasks, jobs)}`; }
+
+  function sessionMessage(message) { return `<article class="session-message" data-message-id="${escText(message.id)}"><header><strong>${message.role === "assistant" ? "Chief Engineer" : message.role === "user" ? "Operator" : escText(message.role)}</strong><time>${fmtText(message.created_at)}</time></header>${(message.parts || []).map(part => part.type === "text" ? `<div class="session-message-text">${escText(part.text).replace(/\n/g, "<br>")}</div>` : part.type === "tool" ? `<details class="session-tool"><summary>${escText(part.tool || "Tool activity")} <span>${escText(part.status || "observed")}</span></summary><pre>${escText(part.output || "Output unavailable or redacted")}</pre></details>` : part.type === "patch" ? `<details class="session-tool"><summary>Patch evidence · ${(part.files || []).length} files</summary><ul>${(part.files || []).map(file => `<li class="mono">${escText(file.path)}</li>`).join("")}</ul></details>` : "").join("")}</article>`; }
+
+  function sessionWorkspace(project) {
+    const roles = ["chief_engineer", "engineering_manager", "worker_a", "worker_b"], role = currentRole(), agent = agentFor(role), sessions = agent.sessions || [], selected = roleSession(role), current = history?.session;
+    return `${projectHeader(project, "sessions")}<section class="project-session-workspace"><div class="session-role-tabs">${roles.map(item => `<button class="session-role-tab ${role === item ? "active" : ""}" data-session-role="${item}"><strong>${roleLabel(item)}</strong><small>${escText(agentFor(item).status || "not observed")}</small></button>`).join("")}</div><div class="session-compact-header"><div><p class="eyebrow">${roleLabel(role)}</p><h3>${escText(selected?.title || "Select a project session")}</h3><span>${escText(current?.model || selected?.model || agent.configured_model || "Model unavailable")} · ${escText(current?.directory || project.repo_path || "Repository unavailable")}</span></div><select data-session-select aria-label="Project session"><option value="">Select session</option>${sessions.map(item => `<option value="${escText(item.id)}" ${item.id === workspace?.sessionId ? "selected" : ""}>${escText(item.title)} · ${fmtText(item.updated_at)}</option>`).join("")}</select></div>${current ? `<div class="session-body"><div class="project-conversation" id="project-conversation">${(history.messages || []).map(sessionMessage).join("") || `<div class="empty-state compact">No observable messages in this authorized session.</div>`}</div><aside class="evidence-panel"><details><summary>Evidence & Git diff</summary><p class="muted">${escText(history.git?.reason || "Authorized session evidence")}</p>${history.git?.files?.length ? `<ul>${history.git.files.map(file => `<li class="mono">${escText(file.status)} ${escText(file.path)}</li>`).join("")}</ul>` : "<p class=\"muted\">No current worktree evidence available.</p>"}</details></aside></div>${history.history?.has_older ? `<button class="secondary session-older" data-project-older>${historyLoading ? "Loading..." : "Load Older Messages"}</button>` : ""}${role === "chief_engineer" ? composer(project, current || selected) : `<div class="read-only-note">Manager and worker conversations are read-only monitoring surfaces.</div>`}` : `<div class="session-empty project-session-empty">${agent.sessions?.length ? "Select a session to open its conversation." : "No authorized project session is available for this role."}</div>`}</section>`;
   }
-  function makeFallbackId() { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return [...bytes].map(value => value.toString(16).padStart(2, "0")).join(""); }
-  const projectObserver = new MutationObserver(() => {
-    const hash = location.hash.slice(1);
-    const activeProject = localStorage.getItem("ecc:active-project");
-     if (hash === "projects" || hash.startsWith("project/") || hash === "jobs-events") { if (!customPage && snapshot) renderCustom(); }
-    const jobs = document.querySelector('[data-page="jobs"]'); if (jobs && jobs.textContent !== "▤Jobs & Events") { jobs.textContent = "▤Jobs & Events"; }
-    const events = document.querySelector('[data-page="events"]'); if (events) events.hidden = true;
-    if (location.hash === "#session-monitor" && activeProject) {
-      const projectSelect = document.querySelector("#chief-project");
-      if (projectSelect) { projectSelect.value = activeProject; projectSelect.disabled = true; }
-    }
-    if (projectRoute && window.__projectComposerFocus) {
-      const prompt = document.querySelector("#project-prompt");
-      if (prompt && document.activeElement !== prompt) { prompt.focus(); prompt.setSelectionRange(window.__projectComposerFocus.start, window.__projectComposerFocus.end); }
-    }
-  });
-  projectObserver.observe(document.body, {childList: true, subtree: true});
+
+  function composer(project, session) { const saved = projectState(project.project_id), models = agentFor("chief_engineer").models || [], model = saved.model || session?.model || agentFor("chief_engineer").default_model || ""; return `<div class="project-composer" data-project-composer><div><strong>Chief Engineer</strong><small>Destination: ${escText(project.name)} · ${escText(session?.title || "new session")}</small></div><div class="composer-controls"><select id="project-model" data-compose-model>${models.map(item => `<option value="${escText(item.id)}" ${item.id === model ? "selected" : ""}>${escText(item.name)}</option>`).join("") || `<option value="${escText(model)}">${escText(model || "Model unavailable")}</option>`}</select><button class="primary" id="project-start" data-send-project>${session ? "Send instruction" : "Start session"}</button></div><textarea id="project-prompt" data-project-prompt rows="4" maxlength="20000" placeholder="Course-correct the Chief Engineer...">${escText(saved.text || "")}</textarea><p class="session-muted" id="project-status" data-compose-status>Operator instruction delivery is acknowledged by the dashboard, not by model completion.</p></div>`; }
+
+  function tasksView(project) { return `${projectHeader(project, "tasks")}<section class="workspace-section"><div class="section-title"><div><p class="eyebrow">MILESTONES & TASKS</p><h3>Authoritative task progression</h3></div></div><div class="task-board">${tasksFor(project).map(task => `<article class="task-card"><div class="task-card-top"><h4>${escText(task.title)}</h4><span class="pill">${escText(task.state)}</span></div><p>${escText(task.spec)}</p><small>${escText(task.worker_id || "Unassigned")} · ${task.acceptance_criteria?.length || 0} acceptance criteria</small></article>`).join("") || `<div class="empty-state"><strong>No milestone tasks registered</strong><span>Runtime returned no tasks for this project.</span></div>`}</div></section>`; }
+  function activityView(project) { return `${projectHeader(project, "activity")}<section class="workspace-section"><div class="section-title"><div><p class="eyebrow">PROJECT ACTIVITY</p><h3>Observed history</h3></div></div><div class="activity-list">${eventsFor(project).map(event => `<div class="activity-row"><span class="pill">${escText(event.severity || event.kind)}</span><div class="grow"><strong>${escText(event.description || event.kind)}</strong><small>${fmtText(event.ts)} · ${escText(event.entity_id)}</small></div></div>`).join("") || `<div class="empty-state"><strong>No project-specific activity available</strong><span>The runtime returned no events for this project.</span></div>`}</div></section>`; }
+  function jobsEventsPage(data = {}) { const rows = [...(data.jobs || []).map(item => ({kind: "job", ts: item.created_at, id: item.job_id, project: item.project_id, label: item.description || item.task || item.job_id, state: item.state})), ...(data.events || []).map(item => ({kind: "event", ts: item.ts, id: item.id, project: item.project_id, label: item.description || item.kind, state: item.severity}))].sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || ""))); return `<div class="workspace-heading"><div><p class="eyebrow">OPERATIONS</p><h2>Jobs & Events</h2><p class="muted">Actual runtime history, independent from slower telemetry sources.</p></div><span class="pill ${data.unavailable?.length ? "warn" : "good"}">${data.unavailable?.length ? `Unavailable: ${data.unavailable.join(", ")}` : `${rows.length} records`}</span></div><div class="toolbar"><select data-activity-kind><option value="">Jobs and events</option><option value="job">Jobs</option><option value="event">Events</option></select><select data-activity-project><option value="">All projects</option>${(snapshot?.projects || []).map(project => `<option value="${escText(project.project_id)}">${escText(project.name)}</option>`).join("")}</select></div><div class="activity-list" id="activity-table" data-activity-list>${rows.map(item => `<div class="activity-row" data-kind="${item.kind}" data-project="${escText(item.project || "")}"><span class="pill">${escText(item.state)}</span><div class="grow"><strong>${escText(item.label)}</strong><small>${escText(item.id)} · ${fmtText(item.ts)} · ${escText(item.project || "Unassigned")}</small></div></div>`).join("") || `<div class="empty-state"><strong>${data.unavailable?.length ? "History unavailable" : "No operational history"}</strong><span>${data.unavailable?.length ? "The runtime source failed; no replacement records were created." : "No jobs or events have been recorded."}</span></div>`}</div>`; }
+  function usagePage(data = {}) { const totals = data.totals || {}, samples = data.samples || [], grouped = key => Object.entries(samples.reduce((out, item) => { const name = item[key] || "Unknown"; out[name] = (out[name] || 0) + (item.input_tokens || 0) + (item.output_tokens || 0); return out; }, {})).sort((a, b) => b[1] - a[1]); const rows = (items, label) => `<div class="usage-breakdown"><h4>${label}</h4>${items.slice(0, 8).map(([name, value]) => `<div class="usage-row"><span>${escText(name)}</span><b>${value.toLocaleString()}</b></div>`).join("") || `<p class="muted">No measured usage available.</p>`}</div>`; return `<div class="workspace-heading"><div><p class="eyebrow">COST & PERFORMANCE</p><h2>Usage analytics</h2><p class="muted">Observed OpenCode provider metadata only. This is not account-wide ChatGPT allowance.</p></div><span class="pill">${samples.length} samples</span></div><div class="grid kpis"><div class="card kpi"><div class="kpi-label">Input tokens</div><div class="kpi-value">${totals.input_tokens?.toLocaleString() || "Unavailable"}</div><div class="kpi-sub">Observed session totals</div></div><div class="card kpi"><div class="kpi-label">Output tokens</div><div class="kpi-value">${totals.output_tokens?.toLocaleString() || "Unavailable"}</div><div class="kpi-sub">Observed session totals</div></div><div class="card kpi"><div class="kpi-label">Cached tokens</div><div class="kpi-value">${totals.cached_tokens?.toLocaleString() || "Unavailable"}</div><div class="kpi-sub">Provider-reported cache reads</div></div><div class="card kpi"><div class="kpi-label">Allowance</div><div class="kpi-value">Unavailable</div><div class="kpi-sub">No authoritative account source</div></div></div><div class="grid three-col">${rows(grouped("model"), "By model")}${rows(grouped("project_id"), "By project")}${rows(grouped("role"), "By role")}</div><div class="workspace-note"><strong>Coverage</strong><span>Collected ${fmtText(data.collected_at)} from authenticated OpenCode session metadata. Missing token fields remain unavailable, not zero. Luna and Sol can be compared by model when provider metadata supplies totals.</span></div>`; }
+
+  function renderProject() {
+    const project = currentProject(); if (!project) { document.querySelector("#content").innerHTML = `<div class="empty-state"><strong>Project unavailable</strong><span>This project is not currently registered by the runtime.</span></div>`; return; }
+    const view = route().view; document.querySelector("#page-title").textContent = `${project.name} Workspace`;
+    document.querySelector("#content").innerHTML = view === "sessions" ? sessionWorkspace(project) : view === "tasks" ? tasksView(project) : view === "activity" ? activityView(project) : overviewView(project);
+    if (view === "sessions" && currentRole() === "chief_engineer" && !document.querySelector("[data-project-composer]")) document.querySelector(".project-session-workspace")?.insertAdjacentHTML("beforeend", composer(project, roleSession("chief_engineer")));
+    if (!overview) fetch(`/api/session-overview?project_id=${encodeURIComponent(project.project_id)}`, {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : null).then(value => { if (value && route()?.id === project.project_id) { overview = value; renderProject(); } });
+    if (view === "sessions" && workspace?.sessionId && !history?.session) openSession(project, workspace.role, workspace.sessionId);
+  }
+
+  function renderCustom() { const hash = location.hash.slice(1); customPage = hash === "projects" || hash.startsWith("project/") || hash === "jobs-events" || hash === "metrics"; if (hash === "projects") { document.querySelector("#page-title").textContent = "Projects"; document.querySelector("#content").innerHTML = projectLanding(); return; } if (route()) { renderProject(); return; } if (hash === "jobs-events") { document.querySelector("#page-title").textContent = "Jobs & Events"; document.querySelector("#content").innerHTML = jobsEventsPage(history || {}); if (!history) fetch("/api/jobs-events", {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : {}).then(value => { history = value; if (location.hash === "#jobs-events") renderCustom(); }); return; } if (hash === "metrics") { document.querySelector("#page-title").textContent = "Cost & Performance"; document.querySelector("#content").innerHTML = usagePage(usageData || {}); if (!usageData) fetch("/api/usage", {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : {}).then(value => { usageData = value; if (location.hash === "#metrics") renderCustom(); }); } }
+  const baseRender = window.render;
+  window.render = function () { const hash = location.hash.slice(1); if (hash === "projects" || hash.startsWith("project/") || hash === "jobs-events" || hash === "metrics") { renderCustom(); return; } customPage = false; baseRender(); };
+  window.addEventListener("hashchange", () => { overview = null; history = null; workspace = null; conversationSignature = ""; if (location.hash !== "#metrics") usageData = null; renderCustom(); });
+
+  async function openSession(project, role, sessionId) { if (!sessionId) { history = null; renderProject(); return; } workspace = {role, sessionId}; historyLoading = true; renderProject(); try { const response = await fetch(`/api/session-monitor?role=${encodeURIComponent(role)}&session_id=${encodeURIComponent(sessionId)}&project_id=${encodeURIComponent(project.project_id)}`, {credentials: "same-origin", cache: "no-store"}); if (!response.ok) throw new Error("Session retrieval failed"); history = await response.json(); historyError = ""; conversationSignature = ""; } catch (error) { historyError = error.message; history = null; } finally { historyLoading = false; renderProject(); } }
+  async function sendProjectPrompt(project) { const input = document.querySelector("[data-project-prompt]"), status = document.querySelector("[data-compose-status]"), button = document.querySelector("[data-send-project]"), text = input?.value || "", model = document.querySelector("[data-compose-model]")?.value || history?.session?.model || ""; if (!text.trim()) { status.textContent = "Enter an instruction first. Draft preserved."; return; } button.disabled = true; saveProjectState(project.project_id, {text, model}); status.textContent = "Validating destination and delivering instruction..."; try { const token = await fetch("/api/session-mutation-token", {credentials: "same-origin"}).then(response => response.json()); let sessionId = workspace?.sessionId; if (!sessionId) { const created = await fetch("/api/chief-engineer/session", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json", "X-CSRF-Token": token.csrf_token, "Idempotency-Key": id()}, body: JSON.stringify({project_id: project.project_id, model})}); if (!created.ok) throw new Error("Session creation failed"); sessionId = (await created.json()).session.id; workspace = {role: "chief_engineer", sessionId}; } const response = await fetch("/api/chief-engineer/prompt", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json", "X-CSRF-Token": token.csrf_token, "Idempotency-Key": id()}, body: JSON.stringify({session_id: sessionId, project_id: project.project_id, model, text})}); if (!response.ok) throw new Error("Prompt was not accepted"); saveProjectState(project.project_id, {text: "", model, session_id: sessionId}); status.textContent = "Prompt accepted for delivery. Model processing is not implied."; input.value = ""; await openSession(project, "chief_engineer", sessionId); } catch (error) { status.textContent = `${error.message}. Draft preserved.`; } finally { button.disabled = false; } }
+  document.addEventListener("click", event => { const open = event.target.closest?.("[data-project-open]"); if (open) { localStorage.setItem("ecc:active-project", open.dataset.projectOpen); location.hash = `project/${encodeURIComponent(open.dataset.projectOpen)}/overview`; return; } const navJobs = event.target.closest?.('[data-page="jobs"]'); if (navJobs) { event.preventDefault(); event.stopPropagation(); location.hash = "jobs-events"; renderCustom(); return; } const tab = event.target.closest?.("[data-project-tab]"); if (tab && route()) { location.hash = `project/${encodeURIComponent(route().id)}/${tab.dataset.projectTab}`; setTimeout(renderProject, 0); return; } if (event.target.closest?.('[data-page="projects"]')) { location.hash = "projects"; return; } const role = event.target.closest?.("[data-role-open]"); if (role && route()) { location.hash = `project/${encodeURIComponent(route().id)}/sessions`; workspace = {role: role.dataset.role, sessionId: agentFor(role.dataset.role).sessions?.[0]?.id}; setTimeout(renderProject, 0); return; } const newSession = event.target.closest?.("[data-project-new-session]"); if (newSession && route()) { location.hash = `project/${encodeURIComponent(route().id)}/sessions`; workspace = {role: "chief_engineer", sessionId: ""}; history = null; setTimeout(renderProject, 0); return; } if (event.target.closest?.("[data-send-project]") && currentProject()) sendProjectPrompt(currentProject()); if (event.target.closest?.("[data-project-older]")) loadOlder(currentProject()); if (event.target.closest?.("[data-register-project]")) alert("Project registration requires the runtime's narrow authenticated registration contract; no dashboard-only registry was created."); });
+  document.addEventListener("change", event => { if (event.target.matches?.("[data-session-role]") && route()) { workspace = {role: event.target.dataset.sessionRole, sessionId: ""}; history = null; renderProject(); } if (event.target.matches?.("[data-session-select]") && route()) openSession(currentProject(), currentRole(), event.target.value); if (event.target.matches?.("[data-activity-kind], [data-activity-project]")) { const kind = document.querySelector("[data-activity-kind]")?.value || "", project = document.querySelector("[data-activity-project]")?.value || ""; document.querySelectorAll("[data-activity-list] [data-kind]").forEach(row => { row.hidden = Boolean((kind && row.dataset.kind !== kind) || (project && row.dataset.project !== project)); }); } });
+  document.addEventListener("input", event => { if (route() && event.target.matches?.("[data-project-prompt]")) saveProjectState(route().id, {text: event.target.value}); });
+  async function loadOlder(project) { if (!history?.session || historyLoading) return; historyLoading = true; renderProject(); try { const response = await fetch(`/api/session-monitor?role=${encodeURIComponent(currentRole())}&session_id=${encodeURIComponent(history.session.id)}&before=${history.history.before}&project_id=${encodeURIComponent(project.project_id)}`, {credentials: "same-origin", cache: "no-store"}); const older = await response.json(); const merged = new Map((history.messages || []).map(item => [item.id, item])); (older.messages || []).forEach(item => merged.set(item.id, item)); history.messages = [...merged.values()]; history.history = older.history; } finally { historyLoading = false; renderProject(); } }
+  setInterval(() => { if (route()?.view === "sessions" && workspace?.sessionId && history?.session) openSession(currentProject(), currentRole(), workspace.sessionId); }, 5000);
+  const workspaceObserver = new MutationObserver(() => { const current = route(); if (current && current.view === "sessions" && !document.querySelector(".project-session-workspace")) setTimeout(renderProject, 0); if (location.hash === "#metrics" && !document.querySelector(".usage-breakdown")) setTimeout(renderCustom, 0); });
+  workspaceObserver.observe(document.body, {childList: true, subtree: true});
+  window.__projectWorkspace = {renderCustom};
 })();

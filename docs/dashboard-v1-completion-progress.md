@@ -347,6 +347,14 @@ the milestones that own those capabilities.
 | 14. No speed-based escalation | Implemented by scope: no escalation behavior was added. |
 | 15. Quality and verification | Implemented and verified: 633 full tests, 8 browser tests, syntax/diff checks, production source checks, and service continuity checks passed. |
 
+## M20D and M24A continuation
+
+- Protected ForgeCAD reconciliation on 2026-12-15: session `ses_d84ea7054ffejVMM1JrKjinzbg` remains present, bound to `/home/nmc220/code/solidcraft`, with its original prompt and messages preserved. Assignments `job-2008bc39ee34` and `job-260ef0804d62` are now terminal `FAILED` with `infrastructure` errors; neither was retried, cancelled, replaced, or redirected by the dashboard work.
+- M20D project workspace now renders the required order: compact project header, authoritative objective, task-derived progress, compact role activity, milestone task timeline, and operator attention. Sessions are rendered within `Projects / selected project / Sessions`, with role tabs, project-filtered session selection, conversation, evidence panel, and Chief Engineer composer. Manager and worker views remain read-only and unavailable states are explicit.
+- Project registration has a visible action and an explicit capability limitation. The dashboard does not create a conflicting registry or expose a generic runtime mutation proxy. The current deployed runtime read allowlist has no narrow authenticated project-registration operation; implementing it requires a separately approved runtime protocol extension and deployment, not a dashboard-only workaround.
+- M24A now persists provider-reported OpenCode session token metadata in `usage_samples`, deduplicated by role/session/session-update identity. The usage page groups observed totals by model, project, and role, distinguishes missing values from zero, and explicitly reports account-wide subscription allowance as unavailable. No transcript rereads or inference requests are used.
+- This increment remains dashboard-only and does not alter ForgeCAD, retry assignments, model allocation, runtime state, autonomous integration, or inference services.
+
 - Runtime: not modified or restarted
 - Dashboard: deployed from the current checkout; no commit was created because repository policy requires explicit approval
 - Production verification: dashboard health and authenticated snapshot verified
