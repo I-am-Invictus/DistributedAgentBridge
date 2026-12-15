@@ -505,7 +505,9 @@ async def _op_job_list(service: Any, params: JobListParams) -> JobListResponse:
 async def _op_telemetry_snapshot(service: Any, params: TelemetrySnapshotParams) -> TelemetrySnapshotResponse:
     batch = await service.worker_events(since_cursor=params.since_cursor, limit=params.limit)
     jobs = await service.list_jobs(limit=200, worker_id=params.worker_id)
-    active = [j for j in jobs["jobs"] if not params.job_id or j["job_id"] == params.job_id]
+    active = [j for j in jobs["jobs"]
+              if j["state"] in {"ASSIGNED", "RUNNING", "CANCEL_REQUESTED"}
+              and (not params.job_id or j["job_id"] == params.job_id)]
     workers: dict[str, dict[str, Any]] = {}
     for job in active:
         if not job.get("worker_id"):
