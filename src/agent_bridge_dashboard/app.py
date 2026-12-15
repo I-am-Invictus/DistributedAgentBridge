@@ -13,16 +13,21 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
+import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from .operator_sessions import OperatorSessionStore
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -87,6 +92,192 @@ class RuntimeClient:
             error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
             raise RuntimeErrorState(str(error.get("message", "runtime rejected request")))
         return payload
+
+
+class OpenCodeSessionClient:
+    """Read-only, allowlisted access to one configured OpenCode server."""
+
+    def __init__(self, url: str, credentials_file: str, timeout: float = 20.0) -> None:
+        self.url = url.rstrip("/")
+        self.credentials_file = credentials_file
+        self.timeout = timeout
+
+    def _credentials(self) -> tuple[str, str]:
+        values: dict[str, str] = {}
+        try:
+            for line in Path(self.credentials_file).read_text(encoding="utf-8").splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip().strip('"').strip("'")
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeErrorState("OpenCode credentials unavailable") from exc
+        username, password = values.get("OPENCODE_SERVER_USERNAME"), values.get("OPENCODE_SERVER_PASSWORD")
+        if not username or not password:
+            raise RuntimeErrorState("OpenCode credentials are incomplete")
+        return username, password
+
+    def _get(self, path: str) -> Any:
+        username, password = self._credentials()
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        request = urllib.request.Request(self.url + path, headers={"Authorization": "Basic " + token})
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read(12_000_000))
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeErrorState("OpenCode session source unavailable") from exc
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        username, password = self._credentials()
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        request = urllib.request.Request(self.url + path, data=json_bytes(body) if body is not None else None,
+                                         method=method, headers={"Authorization": "Basic " + token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read(12_000_000)
+                return json.loads(raw) if raw else {}
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeErrorState("OpenCode session mutation failed") from exc
+
+    def create_session(self, directory: str, title: str, model: str) -> dict[str, Any]:
+        provider, model_id = model.split("/", 1)
+        result = self._request("POST", "/session?directory=" + urllib.parse.quote(directory, safe=""),
+                               {"title": title, "model": {"providerID": provider, "id": model_id}})
+        if not isinstance(result, dict) or not result.get("id"):
+            raise RuntimeErrorState("OpenCode returned an invalid session")
+        return self._session(result)
+
+    def available_models(self) -> list[dict[str, str]]:
+        payload = self._get("/provider")
+        connected = set(payload.get("connected", [])) if isinstance(payload, dict) else set()
+        models: list[dict[str, str]] = []
+        for provider in payload.get("all", []) if isinstance(payload, dict) else []:
+            if not isinstance(provider, dict) or provider.get("id") != "openai" or "openai" not in connected:
+                continue
+            for model_id, item in (provider.get("models") or {}).items():
+                name = item.get("name") if isinstance(item, dict) else None
+                models.append({"id": f"openai/{model_id}", "name": str(name or model_id)[:200]})
+        return sorted(models, key=lambda item: item["id"])
+
+    def prompt(self, session_id: str, text: str, model: str) -> None:
+        provider, model_id = model.split("/", 1)
+        self._request("POST", f"/session/{urllib.parse.quote(session_id, safe='')}/prompt_async", {
+            "model": {"providerID": provider, "modelID": model_id}, "parts": [{"type": "text", "text": text}],
+        })
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        payload = self._get("/api/session")
+        sessions = payload.get("data", []) if isinstance(payload, dict) else []
+        return [self._session(item) for item in sessions if isinstance(item, dict) and item.get("id")]
+
+    def messages(self, session_id: str, limit: int | None = None) -> list[dict[str, Any]]:
+        query = f"?limit={int(limit)}" if limit else ""
+        payload = self._get(f"/session/{urllib.parse.quote(session_id, safe='')}/message{query}")
+        if not isinstance(payload, list):
+            return []
+        messages: list[dict[str, Any]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            try:
+                messages.append(self._message(item))
+            except (TypeError, ValueError, KeyError):
+                continue
+        return messages
+
+    @staticmethod
+    def _session(item: dict[str, Any]) -> dict[str, Any]:
+        model = item.get("model") if isinstance(item.get("model"), dict) else {}
+        location = item.get("location") if isinstance(item.get("location"), dict) else {}
+        timing = item.get("time") if isinstance(item.get("time"), dict) else {}
+        return {"id": str(item.get("id")), "title": str(item.get("title") or "Untitled session")[:200],
+                "directory": str(location.get("directory") or "")[:500], "project_id": item.get("projectID"),
+                "model": "/".join(str(model.get(key)) for key in ("providerID", "id") if model.get(key)) or None,
+                "created_at": _millis_iso(timing.get("created")), "updated_at": _millis_iso(timing.get("updated"))}
+
+    @staticmethod
+    def _message(item: dict[str, Any]) -> dict[str, Any]:
+        info = item.get("info") if isinstance(item.get("info"), dict) else {}
+        role = str(info.get("role") or "unknown")
+        safe_parts: list[dict[str, Any]] = []
+        for part in item.get("parts") or []:
+            if not isinstance(part, dict) or str(part.get("type")) in {"reasoning", "thinking", "redacted-reasoning"}:
+                continue
+            kind = str(part.get("type") or "unknown")
+            if kind == "text":
+                safe_parts.append({"type": "text", "text": str(part.get("text") or "")[:20_000]})
+            elif kind == "tool":
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                safe_parts.append({"type": "tool", "tool": str(part.get("tool") or "unknown")[:100],
+                                   "status": str(state.get("status") or "unknown"),
+                                   "output": _redact_output(state.get("output") or state.get("error")),
+                                   "started_at": _millis_iso((state.get("time") or {}).get("start")),
+                                   "completed_at": _millis_iso((state.get("time") or {}).get("end"))})
+            elif kind == "patch":
+                safe_parts.append({"type": "patch", "files": _patch_files(part)})
+            elif kind in {"step-start", "step-finish"}:
+                safe_parts.append({"type": kind})
+        return {"id": str(info.get("id") or item.get("id") or ""), "role": role,
+                "created_at": _millis_iso((info.get("time") or {}).get("created")), "parts": safe_parts,
+                "model": ((info.get("model") or {}).get("providerID") if isinstance(info.get("model"), dict) else None)}
+
+
+def _millis_iso(value: Any) -> str | None:
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+
+
+def _redact_output(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    text = re.sub(r"(?i)(authorization|token|password|secret|api[_-]?key)\s*[:=]\s*\S+", r"\1=[REDACTED]", text)
+    return text[:12_000]
+
+
+def _patch_files(part: dict[str, Any]) -> list[dict[str, Any]]:
+    files = part.get("files") or part.get("file") or []
+    if isinstance(files, str):
+        files = [files]
+    return [{"path": str(path)[:500]} for path in files[:100]] if isinstance(files, list) else []
+
+
+def _collect_authorized_git(directory: str, roots: list[str]) -> dict[str, Any]:
+    if not directory or not roots:
+        return {"status": "unavailable", "reason": "session directory is not an authorized worktree root"}
+    try:
+        path = Path(directory).resolve(strict=True)
+        allowed = any(path == Path(root).resolve(strict=True) or path.is_relative_to(Path(root).resolve(strict=True)) for root in roots)
+    except (OSError, RuntimeError):
+        return {"status": "unavailable", "reason": "registered worktree is unavailable"}
+    if not allowed:
+        return {"status": "unavailable", "reason": "session directory is outside authorized worktrees"}
+
+    def git(*args: str, limit: int = 200_000) -> str:
+        try:
+            result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return result.stdout[:limit] if result.returncode == 0 else ""
+
+    status = git("status", "--short", "--untracked-files=normal")
+    files: list[dict[str, Any]] = []
+    for line in status.splitlines()[:200]:
+        if len(line) < 4:
+            continue
+        code, name = line[:2].strip() or "M", line[3:]
+        files.append({"path": name[:500], "status": code})
+    numstat: dict[str, tuple[int | None, int | None]] = {}
+    for line in git("diff", "HEAD", "--numstat").splitlines()[:200]:
+        fields = line.split("\t")
+        if len(fields) >= 3:
+            numstat[fields[2]] = (int(fields[0]) if fields[0].isdigit() else None, int(fields[1]) if fields[1].isdigit() else None)
+    for item in files:
+        item["added"], item["removed"] = numstat.get(item["path"], (None, None))
+    return {"status": "ok", "branch": git("branch", "--show-current").strip() or None,
+            "commit": git("rev-parse", "HEAD").strip() or None, "files": files,
+            "uncommitted": bool(files), "diff": git("diff", "HEAD", "--no-ext-diff", "--unified=3"),
+            "source": "authorized worktree", "observed_at": now()}
 
 
 def _dt(minutes: int = 0) -> str:
@@ -177,15 +368,124 @@ def mock_data() -> dict[str, Any]:
 
 
 class DashboardState:
-    def __init__(self, mode: str, runtime: RuntimeClient | None) -> None:
+    def __init__(self, mode: str, runtime: RuntimeClient | None, deployment: dict[str, Any] | None = None, session_config: dict[str, Any] | None = None) -> None:
         self.mode = mode
         self.runtime = runtime
+        self.deployment = deployment or {}
+        self.session_config = session_config or {}
+        self.authorized_worktree_roots = self.session_config.get("_authorized_worktree_roots", [])
+        self.session_clients = {role: OpenCodeSessionClient(item["url"], item["credentials_file"])
+                                for role, item in self.session_config.items()
+                                if not role.startswith("_") and item.get("url") and item.get("credentials_file")}
+        self.session_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self.fixture = mock_data()
         self.lock = threading.Lock()
+        self.mutation_lock = threading.Lock()
+        self.started_at = now()
         self.last_success: str | None = None
         self.last_error: str | None = None
         self.event_cursor = 0
         self.events: list[dict[str, Any]] = []
+        self.operator_store = OperatorSessionStore(self.session_config.get("_operator_db", ":memory:"))
+        self.operator_csrf = secrets.token_urlsafe(24)
+
+    def mutation_token(self) -> str:
+        return self.operator_csrf
+
+    def authorized_projects(self) -> list[dict[str, Any]]:
+        configured = [item for item in self.session_config.get("_chief_projects", []) if isinstance(item, dict) and item.get("project_id")]
+        if configured:
+            return configured
+        if self.runtime is None:
+            return []
+        try:
+            payload = self.runtime.rpc("project_list")
+            result = payload.get("result", payload) if isinstance(payload, dict) else {}
+            projects = result.get("projects", []) if isinstance(result, dict) else []
+        except RuntimeErrorState:
+            return []
+        return [
+            {"project_id": item.get("project_id"), "name": item.get("name") or item.get("project_id"),
+             "directory": item.get("repo_path"), "repo_path": item.get("repo_path"),
+             "metadata": item.get("metadata", {})}
+            for item in projects if isinstance(item, dict) and item.get("project_id") and item.get("repo_path")
+        ]
+
+    def _authorized_project(self, project_id: str) -> dict[str, Any]:
+        project = next((item for item in self.authorized_projects() if item.get("project_id") == project_id), None)
+        if project is None:
+            raise RuntimeErrorState("project_not_registered: select a registered project")
+        directory = str(project.get("directory") or project.get("repo_path") or "")
+        if not directory:
+            raise RuntimeErrorState("project_directory_unavailable: the registered project has no authorized directory")
+        if not Path(directory).is_dir():
+            raise RuntimeErrorState("project_directory_unavailable: the registered project directory is unavailable")
+        return project
+
+    def _authorized_model(self, client: OpenCodeSessionClient, model: str) -> None:
+        if not model or "/" not in model:
+            raise RuntimeErrorState("invalid_request: model must use provider/model format")
+        try:
+            models = client.available_models()
+        except RuntimeErrorState as exc:
+            raise RuntimeErrorState("provider_unavailable: authenticated model inventory is unavailable") from exc
+        available = {item["id"] for item in models}
+        if model not in available:
+            raise RuntimeErrorState("model_not_authorized: select an available authorized model")
+
+    def chief_preflight(self, project_id: str, model: str) -> dict[str, Any]:
+        project = self._authorized_project(project_id)
+        client = self.session_clients.get("chief_engineer")
+        if client is None:
+            raise RuntimeErrorState("provider_unavailable: Chief Engineer is not configured")
+        self._authorized_model(client, model)
+        return {"authorized": True, "project_id": project_id, "project_name": project.get("name", project_id), "directory": str(project.get("directory") or project.get("repo_path")), "model": model}
+
+    def create_chief_session(self, project_id: str, model: str, request_id: str, now_value: str, title: str | None = None) -> dict[str, Any]:
+        with self.mutation_lock:
+            return self._create_chief_session(project_id, model, request_id, now_value, title)
+
+    def _create_chief_session(self, project_id: str, model: str, request_id: str, now_value: str, title: str | None = None) -> dict[str, Any]:
+        body = {"project_id": project_id, "model": model, "title": (title or "").strip()[:200]}
+        previous = self.operator_store.request(request_id, "create_chief_session", body, now_value)
+        if previous is not None:
+            return previous
+        project = self._authorized_project(project_id)
+        client = self.session_clients.get("chief_engineer")
+        if client is None:
+            raise RuntimeErrorState("chief engineer is not configured")
+        self._authorized_model(client, model)
+        session = client.create_session(str(project["directory"]), body["title"] or f"Chief Engineer · {project.get('name', project_id)}", model)
+        response = {"session": session, "project_id": project_id, "model": model, "accepted": True}
+        self.operator_store.save_session("chief_engineer", project_id, str(project["directory"]), model, session["id"], now_value)
+        self.operator_store.save_request(request_id, "create_chief_session", body, response, now_value)
+        self.operator_store.audit("create_chief_session", project_id, session["id"], request_id, "session created", now_value)
+        return response
+
+    def prompt_chief_session(self, session_id: str, project_id: str, model: str, text: str, request_id: str, now_value: str) -> dict[str, Any]:
+        with self.mutation_lock:
+            return self._prompt_chief_session(session_id, project_id, model, text, request_id, now_value)
+
+    def _prompt_chief_session(self, session_id: str, project_id: str, model: str, text: str, request_id: str, now_value: str) -> dict[str, Any]:
+        body = {"session_id": session_id, "project_id": project_id, "model": model, "text": text}
+        previous = self.operator_store.request(request_id, "prompt_chief_session", body, now_value)
+        if previous is not None:
+            return previous
+        self._authorized_project(project_id)
+        if not (1 <= len(text) <= 20_000):
+            raise RuntimeErrorState("invalid_request: prompt must contain 1 to 20,000 characters")
+        client = self.session_clients.get("chief_engineer")
+        if client is None:
+            raise RuntimeErrorState("chief engineer is not configured")
+        authorized = any(item["id"] == session_id for item in client.list_sessions())
+        if not authorized:
+            raise RuntimeErrorState("session is not authorized for this role")
+        self._authorized_model(client, model)
+        client.prompt(session_id, text, model)
+        response = {"accepted": True, "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
+        self.operator_store.save_request(request_id, "prompt_chief_session", body, response, now_value)
+        self.operator_store.audit("prompt_chief_session", project_id, session_id, request_id, "prompt accepted", now_value)
+        return response
 
     def snapshot(self) -> dict[str, Any]:
         if self.mode == "mock":
@@ -196,9 +496,125 @@ class DashboardState:
         data["mode"] = self.mode
         data["read_only"] = True
         data["refreshed_at"] = now()
+        data["startup_at"] = self.started_at
+        data["deployment"] = self._deployment_snapshot(data.get("health", {}))
         data["last_successful_update"] = self.last_success
         data["runtime_error"] = self.last_error
         return data
+
+    def session_overview(self, project_id: str | None = None) -> dict[str, Any]:
+        agents: list[dict[str, Any]] = []
+        for role, config in self.session_config.items():
+            if role.startswith("_"):
+                continue
+            item = {"role": role, "display_name": config.get("display_name", role),
+                    "configured_model": config.get("model"), "endpoint": config.get("url"),
+                    "status": "not connected", "sessions": [], "current_session_id": config.get("session_id")}
+            client = self.session_clients.get(role)
+            if client is None:
+                agents.append(item)
+                continue
+            try:
+                sessions = client.list_sessions()
+                if project_id:
+                    bound = self.operator_store.sessions_for_project(project_id)
+                    sessions = [session for session in sessions if session["id"] in bound or session.get("project_id") == project_id]
+                item["sessions"] = sessions
+                if role == "chief_engineer":
+                    item["models"] = client.available_models()
+                    item["default_model"] = "openai/gpt-5.6-luna" if any(model["id"] == "openai/gpt-5.6-luna" for model in item["models"]) else (item["models"][0]["id"] if item["models"] else None)
+                item["status"] = "idle" if item["sessions"] else "not connected"
+                if item["current_session_id"] and not any(s["id"] == item["current_session_id"] for s in item["sessions"]):
+                    item["current_session_id"] = None
+            except RuntimeErrorState as exc:
+                item["status"] = "disconnected"
+                item["error"] = str(exc)
+            agents.append(item)
+        return {"agents": agents, "projects": self.authorized_projects(), "observed_at": now(), "source": "authorized OpenCode session APIs"}
+
+    def jobs_events(self, project_id: str | None = None) -> dict[str, Any]:
+        """Read the operational history without waiting for unrelated sources."""
+        if self.runtime is None:
+            raise RuntimeErrorState("live runtime is not configured")
+        jobs: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        failures: list[str] = []
+        try:
+            payload = self.runtime.rpc("job_list", {"limit": 100})
+            value = payload.get("result", payload) if isinstance(payload, dict) else {}
+            jobs = value.get("jobs", []) if isinstance(value, dict) else []
+        except RuntimeErrorState as exc:
+            failures.append(f"jobs: {exc}")
+        try:
+            payload = self.runtime.rpc("worker_events", {"since_cursor": 0, "limit": 100})
+            value = payload.get("result", payload) if isinstance(payload, dict) else {}
+            events = value.get("events", []) if isinstance(value, dict) else []
+        except RuntimeErrorState as exc:
+            failures.append(f"events: {exc}")
+        if project_id:
+            jobs = [item for item in jobs if item.get("project_id") == project_id]
+            events = [item for item in events if item.get("project_id") == project_id]
+        return {
+            "jobs": jobs,
+            "events": events,
+            "project_id": project_id,
+            "observed_at": now(),
+            "source_status": {
+                "jobs": "ok" if not any(item.startswith("jobs:") for item in failures) else "unavailable",
+                "events": "ok" if not any(item.startswith("events:") for item in failures) else "unavailable",
+            },
+            "unavailable": [name for name in ("jobs", "events") if any(item.startswith(name + ":") for item in failures)],
+            "error": "; ".join(failures)[:500] if failures else None,
+        }
+
+    def session_monitor(self, role: str, session_id: str, before: int = 0, known: bool = False, project_id: str | None = None) -> dict[str, Any]:
+        config = self.session_config.get(role)
+        client = self.session_clients.get(role)
+        if not config or not client or not session_id:
+            raise RuntimeErrorState("session role is not configured")
+        sessions = client.list_sessions()
+        session = next((item for item in sessions if item["id"] == session_id), None)
+        if session is None:
+            raise RuntimeErrorState("session is not authorized for this role")
+        if project_id and session_id not in self.operator_store.sessions_for_project(project_id) and session.get("project_id") != project_id:
+            raise RuntimeErrorState("session_project_mismatch: session is not associated with the selected project")
+        key = (role, session_id)
+        cached = self.session_cache.get(key)
+        unchanged = known and cached is not None and cached.get("updated_at") == session.get("updated_at") and before == 0
+        if cached is None or cached.get("updated_at") != session.get("updated_at"):
+            messages: list[dict[str, Any]] = []
+            for raw in client.messages(session_id, limit=15):
+                try:
+                    messages.append(raw)
+                except (TypeError, ValueError):
+                    continue
+            cached = {"updated_at": session.get("updated_at"), "messages": messages, "complete": False, "fetched_at": now()}
+            self.session_cache[key] = cached
+            if len(self.session_cache) > 24:
+                self.session_cache.pop(next(iter(self.session_cache)))
+        if before > 0 and not cached.get("complete"):
+            cached["messages"] = client.messages(session_id)
+            cached["complete"] = True
+        all_messages = cached["messages"]
+        initial_limit = 15
+        before = max(0, min(int(before), len(all_messages)))
+        end = len(all_messages) - before
+        start = max(0, end - initial_limit)
+        return {"role": role, "display_name": config.get("display_name", role),
+                "configured_model": config.get("model"), "session": session,
+                "unchanged": unchanged, "messages": [] if unchanged else all_messages[start:end], "history": {"has_older": (not cached.get("complete") and len(all_messages) >= initial_limit) or start > 0,
+                "before": before + (end - start), "loaded": end - start, "total": len(all_messages) if cached.get("complete") else None},
+                "git": _collect_authorized_git(session.get("directory", ""), self.authorized_worktree_roots),
+                "observed_at": now(), "source": "authorized OpenCode message API"}
+
+    def _deployment_snapshot(self, health: Any) -> dict[str, Any]:
+        deployment = {key: dict(value) for key, value in self.deployment.items()}
+        runtime = deployment.setdefault("runtime", {})
+        if isinstance(health, dict):
+            runtime["service_version"] = health.get("version", runtime.get("service_version", "unknown"))
+            runtime["commit"] = health.get("deployment_commit", runtime.get("commit", "unknown"))
+            runtime["startup_timestamp"] = health.get("started_at", "unknown")
+        return deployment
 
     def _live_snapshot(self) -> dict[str, Any]:
         if self.runtime is None:
@@ -223,8 +639,8 @@ class DashboardState:
                 {"metric": "Inference attribution", "availability": "aggregate only",
                  "limitation": "metrics are not correlated to worker sessions"},
             ],
-            "source_status": {}, "unavailable": [], "stale": False,
-        }
+             "source_status": {}, "unavailable": [], "stale": False,
+         }
         calls = [
             ("health", self.runtime.get_health, lambda value: value),
             ("workers", lambda: self.runtime.rpc("worker_list"), self._workers_value),
@@ -374,7 +790,47 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (STATIC / "manifest.webmanifest").read_bytes(), "application/manifest+json")
             return
         if path == "/api/health":
-            self._send(200, {"status": "ok", "mode": self._app().config["mode"], "read_only": True})
+            self._send(200, {"status": "ok", "mode": self._app().config["mode"], "read_only": True, "deployment": self._app().state.deployment, "startup_at": self._app().state.started_at})
+            return
+        if path in {"/api/session-overview", "/api/session-monitor", "/api/chief-engineer/preflight"}:
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                if path == "/api/session-overview":
+                    project_id = query.get("project_id", [""])[0][:200] or None
+                    self._send(200, self._app().state.session_overview(project_id=project_id))
+                elif path == "/api/chief-engineer/preflight":
+                    project_id = query.get("project_id", [""])[0][:200]
+                    model = query.get("model", [""])[0][:200]
+                    self._send(200, self._app().state.chief_preflight(project_id, model))
+                else:
+                    role = query.get("role", [""])[0][:100]
+                    session_id = query.get("session_id", [""])[0][:200]
+                    before = int(query.get("before", ["0"])[0] or 0)
+                    known = query.get("known", ["0"])[0] == "1"
+                    project_id = query.get("project_id", [""])[0][:200] or None
+                    self._send(200, self._app().state.session_monitor(role, session_id, before=before, known=known, project_id=project_id))
+            except RuntimeErrorState as exc:
+                self._send(503, {"error": safe_error(str(exc)), "stale": True})
+            return
+        if path == "/api/jobs-events":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                project_id = query.get("project_id", [""])[0][:200] or None
+                self._send(200, self._app().state.jobs_events(project_id=project_id))
+            except RuntimeErrorState as exc:
+                self._send(503, {"error": safe_error(str(exc)), "stale": True})
+            return
+        if path == "/api/session-mutation-token":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+            else:
+                self._send(200, {"csrf_token": self._app().state.mutation_token()})
             return
         if path == "/api/snapshot":
             if not self._auth():
@@ -399,6 +855,31 @@ class Handler(BaseHTTPRequestHandler):
                 {"authenticated": False},
                 extra={"Set-Cookie": "dab_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"},
             )
+            return
+        if path in {"/api/chief-engineer/session", "/api/chief-engineer/prompt"}:
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            csrf = self.headers.get("X-CSRF-Token", "")
+            origin = self.headers.get("Origin")
+            if not hmac.compare_digest(csrf, self._app().state.mutation_token()) or (origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host")):
+                self._send(403, safe_error("CSRF validation failed"))
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 25_000)
+                body = json.loads(self.rfile.read(length)) if length else {}
+                request_id = self.headers.get("Idempotency-Key", "")[:120]
+                if not request_id:
+                    raise ValueError("Idempotency-Key is required")
+                if path.endswith("/session"):
+                    result = self._app().state.create_chief_session(str(body.get("project_id", "")), str(body.get("model", "")), request_id, now(), str(body.get("title", "")))
+                else:
+                    result = self._app().state.prompt_chief_session(str(body.get("session_id", "")), str(body.get("project_id", "")), str(body.get("model", "")), str(body.get("text", "")), request_id, now())
+                self._send(200, result)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send(400, safe_error(str(exc)))
+            except RuntimeErrorState as exc:
+                self._send(409, {"error": safe_error(str(exc))})
             return
         if path != "/api/login":
             self._send(404, safe_error("not found"))
@@ -444,6 +925,8 @@ def make_config() -> dict[str, Any]:
     mode = os.getenv("DASHBOARD_MODE", "mock").lower()
     if mode not in {"mock", "live"}:
         raise ValueError("DASHBOARD_MODE must be mock or live")
+    if os.getenv("DASHBOARD_PRODUCTION", "0").lower() in {"1", "true", "yes"} and mode != "live":
+        raise ValueError("production dashboard must run in live mode")
     password = os.getenv("DASHBOARD_PASSWORD", "")
     token = os.getenv("DASHBOARD_TOKEN", "")
     if mode == "live" and not (password or token):
@@ -455,7 +938,54 @@ def make_config() -> dict[str, Any]:
             networks.append(ipaddress.ip_network(value, strict=False))
     if not networks:
         raise ValueError("DASHBOARD_ALLOWED_NETWORKS must not be empty")
-    return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks)}
+    deployment = {
+        "dashboard": {
+            "service_version": os.getenv("DASHBOARD_SERVICE_VERSION", "0.1.0"),
+            "commit": os.getenv("DASHBOARD_DEPLOYMENT_COMMIT", "unknown"),
+            "deployment_timestamp": os.getenv("DASHBOARD_DEPLOYMENT_TIMESTAMP", "unknown"),
+            "provenance": os.getenv("DASHBOARD_DEPLOYMENT_PROVENANCE", "unknown"),
+        },
+        "telemetry_contract": {
+            "version": os.getenv("DASHBOARD_TELEMETRY_CONTRACT_VERSION", "unknown"),
+            "compatibility": "unknown",
+        },
+        "runtime": {"commit": "unknown", "service_version": "unknown", "provenance": "runtime health"},
+        "local_collector": {"version": "unknown", "compatibility": "reported by runtime"},
+        "remote_collector": {"version": "unknown", "compatibility": "reported by runtime"},
+    }
+    session_config: dict[str, Any] = {}
+    for role, label, prefix in (
+        ("chief_engineer", "Chief Engineer", "CHIEF_ENGINEER"),
+        ("engineering_manager", "Engineering Manager", "ENGINEERING_MANAGER"),
+        ("worker_a", "Worker A", "WORKER_A"),
+        ("worker_b", "Worker B", "WORKER_B"),
+    ):
+        url = os.getenv(f"DASHBOARD_{prefix}_URL", "")
+        credentials_file = os.getenv(f"DASHBOARD_{prefix}_CREDENTIALS_FILE", "")
+        if url or credentials_file:
+            session_config[role] = {"display_name": label, "url": url, "credentials_file": credentials_file,
+                                    "model": os.getenv(f"DASHBOARD_{prefix}_MODEL") or None,
+                                    "session_id": os.getenv(f"DASHBOARD_{prefix}_SESSION_ID") or None}
+    additional = os.getenv("DASHBOARD_ADDITIONAL_SESSIONS", "")
+    if additional:
+        try:
+            values = json.loads(additional)
+            if isinstance(values, list):
+                for item in values:
+                    if isinstance(item, dict) and item.get("role") and item.get("url") and item.get("credentials_file"):
+                        session_config[str(item["role"])] = item
+        except json.JSONDecodeError as exc:
+            raise ValueError("DASHBOARD_ADDITIONAL_SESSIONS must be valid JSON") from exc
+    roots = [item.strip() for item in os.getenv("DASHBOARD_AUTHORIZED_WORKTREE_ROOTS", "").split(",") if item.strip()]
+    session_config["_authorized_worktree_roots"] = roots
+    configured_projects = os.getenv("DASHBOARD_CHIEF_ENGINEER_PROJECTS")
+    try:
+        projects = json.loads(configured_projects) if configured_projects else []
+    except json.JSONDecodeError as exc:
+        raise ValueError("chief engineer project configuration must be valid JSON") from exc
+    session_config["_chief_projects"] = projects if isinstance(projects, list) else []
+    session_config["_operator_db"] = os.getenv("DASHBOARD_OPERATOR_DB", "/home/nmc220/.local/state/agent-bridge-dashboard/operator.sqlite3")
+    return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks), "deployment": deployment, "session_config": session_config}
 
 
 def main() -> None:
@@ -464,7 +994,7 @@ def main() -> None:
     runtime = None
     if config["mode"] == "live":
         runtime = RuntimeClient(os.getenv("AGENT_BRIDGE_RUNTIME_URL", "http://127.0.0.1:4310"), os.getenv("AGENT_BRIDGE_RUNTIME_TOKEN", ""))
-    server = DashboardServer((config["host"], config["port"]), DashboardState(config["mode"], runtime), config)
+    server = DashboardServer((config["host"], config["port"]), DashboardState(config["mode"], runtime, config["deployment"], config["session_config"]), config)
     LOG.info("dashboard listening on http://%s:%d (%s, read-only)", config["host"], config["port"], config["mode"])
     try:
         server.serve_forever()

@@ -1,11 +1,23 @@
 [Unit]
-Description=DistributedAgentBridge Engineering Control Center (read-only)
+Description=DistributedAgentBridge Engineering Control Center
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/code/DistributedAgentBridge-dashboard
 EnvironmentFile=%h/.config/agent-bridge/dashboard.env
+Environment=DASHBOARD_PRODUCTION=1
+StateDirectory=agent-bridge-dashboard
+Environment=DASHBOARD_OPERATOR_DB=%S/agent-bridge-dashboard/operator.sqlite3
+Environment=DASHBOARD_CHIEF_ENGINEER_URL=http://127.0.0.1:4097
+Environment=DASHBOARD_CHIEF_ENGINEER_CREDENTIALS_FILE=%h/.config/opencode/serve.env
+Environment=DASHBOARD_ENGINEERING_MANAGER_URL=http://127.0.0.1:4100
+Environment=DASHBOARD_ENGINEERING_MANAGER_CREDENTIALS_FILE=%h/.config/agent-bridge/manager-serve.env
+Environment=DASHBOARD_WORKER_A_URL=http://127.0.0.1:4098
+Environment=DASHBOARD_WORKER_A_CREDENTIALS_FILE=%h/.config/agent-bridge/worker-serve.env
+Environment=DASHBOARD_WORKER_B_URL=http://127.0.0.1:4099
+Environment=DASHBOARD_WORKER_B_CREDENTIALS_FILE=%h/.config/agent-bridge/worker2-serve.env
+Environment=DASHBOARD_AUTHORIZED_WORKTREE_ROOTS=%h/code/DistributedAgentBridge,%h/.local/share/agent-bridge/worktrees,%h/.local/share/agent-bridge/worktrees/worker-b
 ExecStart=%h/code/DistributedAgentBridge-dashboard/.venv/bin/agent-bridge-dashboard
 Restart=on-failure
 RestartSec=3

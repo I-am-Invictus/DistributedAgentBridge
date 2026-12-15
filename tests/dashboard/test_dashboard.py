@@ -1,9 +1,10 @@
 import threading
+import tempfile
 import urllib.error
 import urllib.request
 from http.client import HTTPConnection
 
-from agent_bridge_dashboard.app import DashboardServer, DashboardState, RuntimeErrorState, make_config, mock_data
+from agent_bridge_dashboard.app import DashboardServer, DashboardState, OpenCodeSessionClient, RuntimeErrorState, make_config, mock_data
 
 
 def server():
@@ -39,6 +40,151 @@ def test_live_snapshot_does_not_claim_unavailable_execution_telemetry():
     # The live schema advertises absence; it never substitutes aggregate values.
     with __import__("pytest").raises(RuntimeErrorState):
         state.snapshot()
+
+
+def test_production_configuration_rejects_mock_mode(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_MODE", "mock")
+    monkeypatch.setenv("DASHBOARD_PRODUCTION", "1")
+    with __import__("pytest").raises(ValueError, match="production dashboard must run in live mode"):
+        make_config()
+
+
+def test_live_snapshot_has_deployment_identity_and_no_fixture_records():
+    runtime = _ReadOnlyRuntime()
+    state = DashboardState("live", runtime, {"dashboard": {"commit": "release-1"}})
+    snapshot = state.snapshot()
+    assert snapshot["deployment"]["dashboard"]["commit"] == "release-1"
+    assert snapshot["deployment"]["runtime"]["commit"] == "unknown"
+    assert snapshot["projects"] == []
+    assert snapshot["workers"][0]["worker_id"] == "w1"
+
+
+def test_opencode_message_filter_excludes_thinking_and_redacts_output():
+    message = OpenCodeSessionClient._message({
+        "info": {"id": "m1", "role": "assistant", "time": {"created": 1000}},
+        "parts": [
+            {"type": "reasoning", "text": "private reasoning"},
+            {"type": "text", "text": "Visible report"},
+            {"type": "tool", "tool": "shell", "state": {"status": "completed", "output": "token=secret"}},
+        ],
+    })
+    assert [part["type"] for part in message["parts"]] == ["text", "tool"]
+    assert "private reasoning" not in str(message)
+    assert "secret" not in str(message)
+    assert "[REDACTED]" in message["parts"][1]["output"]
+
+
+def test_session_monitor_requires_an_authorized_session():
+    class Client:
+        def available_models(self):
+            return [{"id": "openai/gpt-5.6-luna", "name": "Luna"}]
+
+        def list_sessions(self):
+            return [{"id": "authorized", "title": "Engineering", "updated_at": None}]
+
+        def messages(self, session_id, limit=None):
+            return [{"id": "m1", "role": "assistant", "parts": [], "created_at": None}]
+
+    state = DashboardState("live", None, session_config={"chief_engineer": {"display_name": "Chief Engineer", "url": "http://session", "credentials_file": "secret"}})
+    state.session_clients["chief_engineer"] = Client()
+    assert state.session_monitor("chief_engineer", "authorized")["session"]["id"] == "authorized"
+    with __import__("pytest").raises(RuntimeErrorState, match="not authorized"):
+        state.session_monitor("chief_engineer", "unrelated")
+
+
+def test_session_history_is_bounded_and_cached_for_pagination():
+    class Client:
+        calls = 0
+
+        def list_sessions(self):
+            return [{"id": "long", "title": "Long", "updated_at": "same"}]
+
+        def messages(self, session_id, limit=None):
+            self.calls += 1
+            values = [{"id": f"m-{index}", "role": "assistant", "parts": []} for index in range(130)]
+            return values[-limit:] if limit else values
+
+    state = DashboardState("live", None, session_config={"chief_engineer": {"display_name": "Chief Engineer", "url": "http://session", "credentials_file": "secret"}})
+    client = Client()
+    state.session_clients["chief_engineer"] = client
+    latest = state.session_monitor("chief_engineer", "long")
+    older = state.session_monitor("chief_engineer", "long", before=15)
+    refreshed = state.session_monitor("chief_engineer", "long", known=True)
+    assert len(latest["messages"]) == 15
+    assert latest["history"]["has_older"] is True
+    assert older["messages"][0]["id"] == "m-100"
+    assert older["history"]["has_older"] is True
+    assert refreshed["messages"] == []
+    assert refreshed["unchanged"] is True
+    assert client.calls == 2
+
+
+def test_chief_mutations_are_allowlisted_and_idempotent():
+    expected_directory = tempfile.mkdtemp()
+
+    class Client:
+        def available_models(self):
+            return [{"id": "openai/gpt-5.6-luna", "name": "Luna"}]
+
+        def list_sessions(self):
+            return [{"id": "ses-chief", "title": "Chief", "updated_at": "same"}]
+
+        def create_session(self, directory, title, model):
+            assert directory == expected_directory
+            assert model == "openai/gpt-5.6-luna"
+            return {"id": "ses-chief", "title": title, "directory": directory}
+
+        def prompt(self, session_id, text, model):
+            assert (session_id, text, model) == ("ses-chief", "Inspect solver", "openai/gpt-5.6-luna")
+
+    with tempfile.NamedTemporaryFile() as database:
+        config = {"chief_engineer": {"display_name": "Chief Engineer", "url": "http://session", "credentials_file": "secret"},
+                  "_chief_projects": [{"project_id": "forgecad", "name": "ForgeCAD", "directory": expected_directory}],
+                  "_operator_db": database.name}
+        state = DashboardState("live", None, session_config=config)
+        state.session_clients["chief_engineer"] = Client()
+        created = state.create_chief_session("forgecad", "openai/gpt-5.6-luna", "request-1", "now")
+        assert created["session"]["id"] == "ses-chief"
+        assert state.create_chief_session("forgecad", "openai/gpt-5.6-luna", "request-1", "later") == created
+        sent = state.prompt_chief_session("ses-chief", "forgecad", "openai/gpt-5.6-luna", "Inspect solver", "request-2", "now")
+        assert sent["accepted"] is True
+        with __import__("pytest").raises(RuntimeErrorState, match="project_not_registered"):
+            state.create_chief_session("other", "openai/gpt-5.6-luna", "request-3", "now")
+
+
+def test_runtime_project_identity_and_model_preflight_are_canonical():
+    class Runtime:
+        def rpc(self, operation, params=None):
+            assert operation == "project_list"
+            return {"result": {"projects": [{"project_id": "proj-forgecad", "name": "ForgeCAD", "repo_path": "/tmp"}]}}
+
+    class Client:
+        def available_models(self):
+            return [{"id": "openai/gpt-5.6-luna", "name": "Luna"}]
+
+    state = DashboardState("live", Runtime(), session_config={"chief_engineer": {"url": "http://session", "credentials_file": "secret"}})
+    state.session_clients["chief_engineer"] = Client()
+    result = state.chief_preflight("proj-forgecad", "openai/gpt-5.6-luna")
+    assert result["authorized"] is True
+    with __import__("pytest").raises(RuntimeErrorState, match="project_not_registered"):
+        state.chief_preflight("forgecad", "openai/gpt-5.6-luna")
+        with __import__("pytest").raises(RuntimeErrorState, match="model_not_authorized"):
+            state.chief_preflight("proj-forgecad", "openai/not-authorized")
+
+
+def test_jobs_events_uses_independent_authoritative_sources_and_filters_projects():
+    class Runtime:
+        def rpc(self, operation, params=None):
+            if operation == "job_list":
+                return {"result": {"jobs": [{"job_id": "j1", "project_id": "p1"}, {"job_id": "j2", "project_id": "p2"}]}}
+            if operation == "worker_events":
+                return {"result": {"events": [{"id": 1, "project_id": "p1"}, {"id": 2, "project_id": "p2"}]}}
+            raise AssertionError(operation)
+
+    result = DashboardState("live", Runtime()).jobs_events("p1")
+    assert [item["job_id"] for item in result["jobs"]] == ["j1"]
+    assert [item["id"] for item in result["events"]] == [1]
+    assert result["unavailable"] == []
 
 
 class _ReadOnlyRuntime:

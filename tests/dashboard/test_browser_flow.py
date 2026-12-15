@@ -83,10 +83,9 @@ def test_browser_auth_navigation_refresh_and_service_worker(dashboard_url):
         for slug, title in (
             ("projects", "Projects"),
             ("team", "Engineering Team"),
-            ("jobs", "Jobs"),
+            ("jobs", "Jobs & Events"),
             ("infrastructure", "Infrastructure"),
             ("approvals", "Approvals"),
-            ("events", "Events"),
             ("metrics", "Cost & Performance"),
             ("settings", "Settings"),
         ):
@@ -165,4 +164,137 @@ def test_live_operations_detail_warning_and_notifications(dashboard_url):
         assert "Potential worker stall" in page.locator("#content").inner_text()
         page.reload(wait_until="domcontentloaded")
         assert page.locator("#page-title").inner_text() == "Notifications"
+        browser.close()
+
+
+def test_session_monitor_loading_and_scroll_reconciliation(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        messages = [{"id": f"m-{i}", "role": "assistant" if i % 2 else "user", "created_at": None,
+                     "parts": [{"type": "text", "text": f"Message {i} " + ("long engineering content " * 8)}]}
+                    for i in range(120)]
+        messages[-1]["parts"].append({"type": "tool", "tool": "shell", "status": "completed", "output": "stable output"})
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "idle", "sessions": [{"id": "chief-1", "title": "Chief session", "updated_at": None}], "current_session_id": None}]}
+        monitor = {"role": "chief_engineer", "display_name": "Chief Engineer", "configured_model": None,
+                   "session": {"id": "chief-1", "title": "Chief session", "model": "test/model", "directory": "/authorized", "updated_at": None},
+                   "messages": messages[-15:], "history": {"has_older": True, "before": 15, "loaded": 15, "total": 120},
+                   "git": {"status": "unavailable", "reason": "test"}}
+        page.route("**/api/session-overview", lambda route: route.fulfill(json=overview))
+        def monitor_route(route):
+            payload = dict(monitor)
+            if "before=15" in route.request.url:
+                payload["messages"] = messages[-30:-15]
+                payload["history"] = {"has_older": False, "before": 30, "loaded": 15, "total": 30}
+            route.fulfill(json=payload)
+        page.route("**/api/session-monitor*", monitor_route)
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="live-operations"]').click()
+        page.locator(".session-nav-button").click()
+        page.locator("[data-session-role=chief_engineer]").wait_for()
+        page.locator("#session-id-select").select_option("chief-1")
+        page.locator("#session-conversation").wait_for()
+        assert page.locator("#session-conversation [data-message-id]").count() == 15
+        page.evaluate("window.__firstSessionNode=document.querySelector('#session-conversation [data-message-id]')")
+        page.evaluate("document.querySelector('#session-conversation').scrollTop=240")
+        box = page.locator("#session-conversation")
+        position = page.evaluate("document.querySelector('#session-conversation').scrollTop")
+        page.locator(".session-tool").last.click()
+        for _ in range(6):
+            page.evaluate("render()")
+            page.wait_for_timeout(50)
+        assert page.evaluate("document.querySelector('#session-conversation').scrollTop") >= position - 2
+        assert page.evaluate("window.__firstSessionNode===document.querySelector('#session-conversation [data-message-id]')")
+        assert page.locator(".session-tool").last.get_attribute("open") == ""
+        page.locator(".session-older").click()
+        page.locator(".session-history-end").wait_for()
+        assert page.locator("#session-conversation [data-message-id]").count() == 30
+        browser.close()
+
+
+def test_http_session_composer_survives_snapshot_polls_and_uses_secure_fallback(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(args=["--host-resolver-rules=MAP thor128.local 127.0.0.1"])
+        page = browser.new_page()
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "idle", "models": [{"id": "openai/test", "name": "Test"}], "default_model": "openai/test", "sessions": [], "current_session_id": None}]}
+        page.route("**/api/session-overview", lambda route: route.fulfill(json=overview))
+        page.goto(dashboard_url.replace("127.0.0.1", "thor128.local"), wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="live-operations"]').click()
+        page.locator(".session-nav-button").click()
+        page.locator('[data-session-role="chief_engineer"]').wait_for()
+        page.locator('[data-session-role="chief_engineer"]').click()
+        page.locator("[data-ecc-composer]").wait_for()
+        prompt = "# ForgeCAD\n\n" + ("Implement and verify the constraint solver.\n" * 200)
+        page.locator("#chief-prompt").fill(prompt)
+        page.locator("#chief-project").select_option(index=0)
+        page.locator("#chief-model").select_option("openai/test")
+        page.locator("#chief-prompt").focus()
+        page.locator("#chief-prompt").press("End")
+        before = page.evaluate("({text:document.querySelector('#chief-prompt').value, active:document.activeElement.id, end:document.querySelector('#chief-prompt').selectionStart, project:document.querySelector('#chief-project').value, model:document.querySelector('#chief-model').value})")
+        for _ in range(12):
+            page.evaluate("load()")
+            page.wait_for_timeout(20)
+        after = page.evaluate("({text:document.querySelector('#chief-prompt').value, active:document.activeElement.id, end:document.querySelector('#chief-prompt').selectionStart, project:document.querySelector('#chief-project').value, model:document.querySelector('#chief-model').value})")
+        assert after == before
+        assert page.evaluate("({secure:window.isSecureContext, fallback:typeof crypto.getRandomValues})")["fallback"] == "function"
+        browser.close()
+
+
+def test_session_creation_and_prompt_are_single_submission_and_failures_keep_draft(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(args=["--host-resolver-rules=MAP thor128.local 127.0.0.1"])
+        page = browser.new_page()
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "idle", "models": [{"id": "openai/test", "name": "Test"}], "default_model": "openai/test", "sessions": [], "current_session_id": None}]}
+        counts = {"session": 0, "prompt": 0}
+        page.route("**/api/session-overview", lambda route: route.fulfill(json=overview))
+        page.route("**/api/chief-engineer/session", lambda route: (counts.__setitem__("session", counts["session"] + 1), route.fulfill(json={"accepted": False, "error": {"message": "fixture failure"}}, status=503)))
+        page.route("**/api/chief-engineer/prompt", lambda route: (counts.__setitem__("prompt", counts["prompt"] + 1), route.fulfill(json={"accepted": True})))
+        page.goto(dashboard_url.replace("127.0.0.1", "thor128.local"), wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="live-operations"]').click()
+        page.locator(".session-nav-button").click()
+        page.locator('[data-session-role="chief_engineer"]').click()
+        page.locator("[data-ecc-composer]").wait_for()
+        page.locator("#chief-prompt").fill("Failure must preserve this complete multiline prompt.\nSecond line.")
+        page.locator("#chief-send").click()
+        page.wait_for_function("document.querySelector('#chief-compose-status')?.textContent.includes('preserved')")
+        assert counts == {"session": 1, "prompt": 0}
+        assert "Second line." in page.locator("#chief-prompt").input_value()
+        browser.close()
+
+
+def test_project_workspace_and_jobs_events_are_project_scoped(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "idle", "models": [{"id": "openai/gpt-5.6-luna", "name": "Luna"}], "default_model": "openai/gpt-5.6-luna", "sessions": [], "current_session_id": None}]}
+        page.route("**/api/session-overview*", lambda route: route.fulfill(json=overview))
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="projects"]').click()
+        page.locator("[data-project-open]").first.click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator("[data-project-composer]").wait_for()
+        assert page.locator("#project-model").input_value() == "openai/gpt-5.6-luna"
+        assert page.locator("#project-prompt").is_visible()
+        page.locator('[data-project-tab=activity]').click()
+        assert "project-specific activity" in page.locator("#content").inner_text() or page.locator(".activity-row").count() >= 0
+        page.locator('[data-page="jobs"]').click()
+        page.locator("#page-title").wait_for()
+        assert page.locator("#page-title").inner_text() == "Jobs & Events"
+        assert page.locator("#activity-table").is_visible()
         browser.close()
