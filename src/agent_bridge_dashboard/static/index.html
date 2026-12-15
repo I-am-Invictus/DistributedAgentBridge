@@ -11,5 +11,5 @@
 <div id="app" hidden>
   <aside class="sidebar"><div class="brand"><span class="brand-mark">DAB</span><span><strong>Control Center</strong><small>Engineering operations</small></span></div><nav id="nav"></nav><div class="sidebar-foot"><span class="dot good"></span><span id="nav-mode">MOCK MODE</span><button id="theme-toggle" class="icon-button" aria-label="Toggle theme">◐</button></div></aside>
   <main class="main"><header class="topbar"><button id="menu-toggle" class="icon-button menu-button" aria-label="Open navigation">☰</button><div><p class="eyebrow" id="page-kicker">OPERATIONS / LIVE VIEW</p><h1 id="page-title">Overview</h1></div><div class="top-actions"><span id="freshness" class="freshness">Connecting...</span><span class="readonly-badge">READ ONLY</span></div></header><div id="banner" class="status-banner" hidden></div><section id="content" aria-live="polite"></section></main>
-</div><script src="/static/app.js"></script>
+</div><script>if('serviceWorker' in navigator) navigator.serviceWorker.register('/static/sw.js').catch(()=>{});</script><script src="/static/app.js"></script>
 </body></html>

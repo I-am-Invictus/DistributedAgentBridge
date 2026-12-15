@@ -67,3 +67,6 @@ The runtime should eventually add bounded `job_list` and deterministic
 tested, and deployed independently. Until then the dashboard shows explicit
 capability-unavailable states rather than reading SQLite or fabricating live
 measurements.
+
+The PWA service worker caches only the application shell. It bypasses every
+`/api/` request, so authenticated records and credentials are never cached.
