@@ -355,6 +355,16 @@ the milestones that own those capabilities.
 - M24A now persists provider-reported OpenCode session token metadata in `usage_samples`, deduplicated by role/session/session-update identity. The usage page groups observed totals by model, project, and role, distinguishes missing values from zero, and explicitly reports account-wide subscription allowance as unavailable. No transcript rereads or inference requests are used.
 - This increment remains dashboard-only and does not alter ForgeCAD, retry assignments, model allocation, runtime state, autonomous integration, or inference services.
 
+## M20D/M24A deployment evidence
+
+- Dashboard code commit deployed: `f438b4f`; dashboard service restarted at 2026-12-15 15:06 EST with PID `732045`.
+- Persistent database backup created before the usage schema addition: `/home/nmc220/.local/state/agent-bridge-dashboard/operator.sqlite3.pre-m20d-20261215`.
+- Full dashboard suite: 633 passed. Focused browser project/navigation suite passed after the project workspace corrections. JavaScript syntax and diff checks passed.
+- Production `/api/usage` collected 140 persisted session samples from authenticated OpenCode metadata. Observed totals: input `19,659,896`, output `6,444,969`, reasoning `104,752`, cached `687,526,935`. Account-wide subscription allowance was explicitly unavailable.
+- Production browser inspection captured desktop 1440x900 and mobile 375x812 project workspace views. Project overview markers, project session workspace, and usage analytics rendered from actual production sources.
+- Protected ForgeCAD session monitor API still returns `ses_d84ea7054ffejVMM1JrKjinzbg` with 15 bounded messages. Worker/OpenCode service continuity was preserved; no runtime, OpenCode, worker, or inference restart occurred.
+- Remaining acceptance gap: direct visual/manual confirmation of the in-project conversation after selecting the preserved session, plus the runtime-dependent project registration capability. The session API itself remains authorized and verified.
+
 - Runtime: not modified or restarted
 - Dashboard: deployed from the current checkout; no commit was created because repository policy requires explicit approval
 - Production verification: dashboard health and authenticated snapshot verified
