@@ -59,6 +59,7 @@ See docs/opencode-adapter.md for the full empirical findings this encodes.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -69,7 +70,13 @@ import httpx2
 
 from ..models import Job, JobResult, JobState
 from ..telemetry import parse_opencode_messages
-from .base import RecoveryReport, WorkerAdapter, WorkerUnavailableError
+from .base import (
+    RecoveryReport,
+    WorkerAdapter,
+    WorkerExecutionBudgetExceededError,
+    WorkerProgressStalledError,
+    WorkerUnavailableError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +118,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         poll_seconds: float = _DEFAULT_POLL_SECONDS,
         quiet_seconds: float = _DEFAULT_QUIET_SECONDS,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT_SECONDS,
+        execution_budget_seconds: Optional[float] = None,
         health_interval: float = _DEFAULT_HEALTH_INTERVAL_SECONDS,
         on_event: Optional[EventHandler] = None,
         on_telemetry: Optional[TelemetryHandler] = None,
@@ -128,6 +136,13 @@ class OpenCodeSessionDriver(WorkerAdapter):
         self._poll_seconds = float(poll_seconds)
         self._quiet_seconds = float(quiet_seconds)
         self._stall_timeout = float(stall_timeout)
+        if execution_budget_seconds is not None and float(execution_budget_seconds) <= 0:
+            raise ValueError("execution_budget_seconds must be positive")
+        self._default_execution_budget = (
+            float(execution_budget_seconds)
+            if execution_budget_seconds is not None
+            else None
+        )
         self._health_interval = float(health_interval)
         self._on_event = on_event
         self._on_telemetry = on_telemetry
@@ -141,6 +156,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         self._available = True
         self._last_error: Optional[str] = None
         self._last_telemetry_signature: dict[str, str] = {}
+        self._execution_budgets: dict[str, float] = {}
 
     # ------------------------------------------------------------ lifecycle
 
@@ -188,6 +204,20 @@ class OpenCodeSessionDriver(WorkerAdapter):
         The caller must have already checked for a duplicate submission and
         started the client (see :meth:`submit`).
         """
+        budget = (job.metadata or {}).get(
+            "execution_budget_seconds", self._default_execution_budget
+        )
+        if budget is not None:
+            try:
+                budget = float(budget)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "job metadata execution_budget_seconds must be a number"
+                ) from exc
+            if budget <= 0:
+                raise ValueError(
+                    "job metadata execution_budget_seconds must be positive"
+                )
         try:
             session_id = await self._create_session(job, directory)
         except WorkerUnavailableError:
@@ -197,6 +227,8 @@ class OpenCodeSessionDriver(WorkerAdapter):
                 self.worker_id, f"session creation failed: {exc}"
             ) from exc
         self._sessions[job.job_id] = session_id
+        if budget is not None:
+            self._execution_budgets[job.job_id] = float(budget)
         self._emit(job.job_id, "INFO", f"opencode session {session_id} created")
 
         try:
@@ -500,9 +532,13 @@ class OpenCodeSessionDriver(WorkerAdapter):
         except WorkerUnavailableError as exc:
             self._emit(job_id, "ERROR", f"watcher stopped: {exc}")
             self._finish(job_id, None, f"opencode connection error: {exc}", False)
+        except (WorkerProgressStalledError, WorkerExecutionBudgetExceededError) as exc:
+            await self._reconcile_stalled_session(job_id, session_id, exc)
         except Exception as exc:
             logger.exception("opencode watcher failed for job %s", job_id)
             self._finish(job_id, None, f"opencode watcher error: {exc}", False)
+        finally:
+            self._execution_budgets.pop(job_id, None)
 
     async def _await_completion(self, session_id: str, *, job_id: Optional[str] = None) -> None:
         """Poll the session message log until the agent loop has settled.
@@ -511,7 +547,10 @@ class OpenCodeSessionDriver(WorkerAdapter):
         progress for ``stall_timeout`` seconds (the task failed or stalled)
         or does not settle within ``wait_timeout``.
         """
-        deadline = time.monotonic() + self._wait_timeout
+        budget = self._execution_budgets.get(job_id or "")
+        deadline = time.monotonic() + min(
+            self._wait_timeout, budget if budget is not None else self._wait_timeout
+        )
         quiet_since: Optional[float] = None
         last_snapshot: Optional[str] = None
         while True:
@@ -526,17 +565,64 @@ class OpenCodeSessionDriver(WorkerAdapter):
                 if stable_for >= self._quiet_seconds:
                     return
             elif stable_for >= self._stall_timeout:
-                raise WorkerUnavailableError(
-                    self.worker_id,
-                    f"session {session_id} made no progress for "
-                    f"{self._stall_timeout:.0f}s; the worker task failed or stalled",
+                raise WorkerProgressStalledError(
+                    self.worker_id, session_id, self._stall_timeout
                 )
             if now >= deadline:
+                if budget is not None and budget <= self._wait_timeout:
+                    raise WorkerExecutionBudgetExceededError(
+                        self.worker_id, session_id, budget
+                    )
                 raise WorkerUnavailableError(
                     self.worker_id,
                     f"session {session_id} did not settle within {self._wait_timeout}s",
                 )
             await asyncio.sleep(self._poll_seconds)
+
+    async def _reconcile_stalled_session(
+        self,
+        job_id: str,
+        session_id: str,
+        error: WorkerProgressStalledError | WorkerExecutionBudgetExceededError,
+    ) -> None:
+        """Reconcile worker state before publishing a watchdog failure."""
+        try:
+            entries = await self._message_entries(session_id, publish_job_id=job_id)
+            if self._loop_settled(entries):
+                await self._collect(job_id, session_id, started=None)
+                return
+            aborted = await self.cancel(job_id)
+            self._emit(
+                job_id,
+                "WARN",
+                f"progress watchdog reconciled session {session_id}: "
+                f"abort acknowledged={aborted}",
+            )
+            entries = await self._message_entries(session_id, publish_job_id=job_id)
+            if self._loop_settled(entries):
+                await self._collect(job_id, session_id, started=None)
+                return
+            if not aborted:
+                # Do not publish a terminal failure: the remote session may
+                # still be changing the worktree, so a READY task could be
+                # dispatched concurrently. Leave the durable job RUNNING for
+                # restart reconciliation/operator inspection.
+                self._emit(
+                    job_id,
+                    "ERROR",
+                    f"worker session {session_id} remained active after "
+                    "watchdog reconciliation; retry blocked",
+                )
+                return
+            self._finish(job_id, None, str(error), False)
+        except Exception as exc:
+            logger.exception("stalled session reconciliation failed for %s", job_id)
+            self._finish(
+                job_id,
+                None,
+                f"worker session reconciliation failed: {exc}",
+                False,
+            )
 
     async def _publish_telemetry(self, session_id: str, job_id: Optional[str], messages: list[dict[str, Any]]) -> None:
         if self._on_telemetry is None:
@@ -573,6 +659,13 @@ class OpenCodeSessionDriver(WorkerAdapter):
                     "parts": len(parts),
                     "has_text": any(p.get("type") == "text" for p in parts),
                     "has_error": info.get("error") is not None,
+                    # Tool execution can make progress without changing the
+                    # message shape used by the settlement check. Keep only
+                    # a comparable fingerprint so the watchdog does not
+                    # mistake an active tool for a stalled session.
+                    "progress": hashlib.sha256(
+                        json.dumps(msg, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest(),
                 }
             )
         return entries

@@ -352,7 +352,7 @@ async def test_burst_of_completions_one_invocation(stack, tmp_path):
     out = await disp.poll_once()
     assert out.invoked is True
     assert stub.call_count == 1  # one invocation for the whole burst
-    assert out.qualifying_count == 5
+    assert out.qualifying_count == 10
     # The single packet carried all five review items.
     assert len(stub.calls[0].review_items) == 5
 

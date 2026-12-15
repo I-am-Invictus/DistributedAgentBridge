@@ -172,6 +172,45 @@ def test_runtime_project_identity_and_model_preflight_are_canonical():
             state.chief_preflight("proj-forgecad", "openai/not-authorized")
 
 
+def test_project_registration_uses_authenticated_narrow_runtime_mutations():
+    calls = []
+
+    class Runtime:
+        def mutate(self, operation, params=None):
+            calls.append((operation, params))
+            if operation == "project_create":
+                return {"result": {"project_id": "proj-new", "name": params["name"], "repo_path": params["repo_path"]}}
+            return {"result": {"project_id": "proj-new", "metadata": {"orchestration_mode": params["mode"]}}}
+
+    with tempfile.NamedTemporaryFile() as database:
+        state = DashboardState("live", Runtime(), {"_operator_db": database.name})
+        result = state.register_project("New", "/tmp/new", "hierarchical", "req-1", "now")
+        assert result["accepted"] is True
+        assert [call[0] for call in calls] == ["project_create", "project_set_mode"]
+        assert state.register_project("New", "/tmp/new", "hierarchical", "req-1", "later") == result
+
+
+def test_usage_totals_deduplicate_cumulative_session_snapshots():
+    class Client:
+        calls = 0
+
+        def list_sessions(self):
+            self.calls += 1
+            total = 100 if self.calls == 1 else 150
+            updated = "2026-01-01T00:00:01Z" if self.calls == 1 else "2026-01-01T00:00:02Z"
+            return [{"id": "ses-1", "updated_at": updated, "model": "m", "provider": "p", "tokens": {"input": total, "output": 20}}]
+
+    with tempfile.NamedTemporaryFile() as database:
+        state = DashboardState("live", None, {"_operator_db": database.name})
+        client = Client()
+        state.session_clients["chief_engineer"] = client
+        first = state.usage()
+        second = state.usage()
+        assert first["totals"]["input_tokens"] == 100
+        assert second["totals"]["input_tokens"] == 150
+        assert len(second["samples"]) == 2
+
+
 def test_jobs_events_uses_independent_authoritative_sources_and_filters_projects():
     class Runtime:
         def rpc(self, operation, params=None):

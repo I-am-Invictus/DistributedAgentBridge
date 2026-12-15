@@ -80,6 +80,8 @@ workers:
         url: http://127.0.0.1:4098
         username_env: OPENCODE_BRIDGE_WORKER_USERNAME
         password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
+        execution_budget_seconds: 3600
+        stall_timeout: 900
       worktree:
         root: /home/nmc220/.local/share/agent-bridge/worktrees
 
@@ -104,5 +106,7 @@ workers:
         url: http://127.0.0.1:4099
         username_env: OPENCODE_BRIDGE_WORKER2_USERNAME
         password_env: OPENCODE_BRIDGE_WORKER2_PASSWORD
+        execution_budget_seconds: 3600
+        stall_timeout: 900
       worktree:
         root: /home/nmc220/.local/share/agent-bridge/worktrees/worker-b

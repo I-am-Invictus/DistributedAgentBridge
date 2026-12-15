@@ -25,6 +25,7 @@ from typing import Any, Optional
 from .jobs import JobManager
 from .models import (
     ERROR_CLASS_INFRASTRUCTURE,
+    ERROR_CLASS_WORKER,
     Job,
     JobState,
     Task,
@@ -208,6 +209,20 @@ class TaskManager:
             task = self._store.set_task_state(
                 task.task_id, TaskState.READY, expected_state=TaskState.PENDING_DEPS
             )
+        project = self._store.get_project(project_id) if project_id else None
+        if (
+            project is not None
+            and (project.metadata or {}).get("orchestration_mode") == "hierarchical"
+            and task.metadata.get("created_by") != "engineering_manager"
+        ):
+            self._jobs.store.append_event(
+                kind="task.delegation_requested",
+                entity_type="task",
+                entity_id=task.task_id,
+                project_id=project_id,
+                payload={"title": task.title, "state": task.state.value},
+                severity="info",
+            )
         return task
 
     # --------------------------------------------------------- dependencies
@@ -388,6 +403,15 @@ class TaskManager:
 
         if job.state is JobState.FAILED:
             error_class = job.error_class or "unknown"
+            if error_class == ERROR_CLASS_WORKER and "no progress" in (job.error or ""):
+                self._jobs.store.append_event(
+                    kind="task.worker_stalled",
+                    entity_type="task",
+                    entity_id=task_id,
+                    project_id=task.project_id,
+                    payload={"job_id": job_id, "error": (job.error or "")[:400]},
+                    severity="warning",
+                )
             if attempt is not None and attempt.state == "submitted":
                 self._store.finish_attempt(
                     attempt.attempt_id, "failed",

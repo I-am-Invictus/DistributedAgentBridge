@@ -39,6 +39,7 @@ READ_ONLY_OPS = frozenset({
     "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
     "principal_pending", "principal_status", "escalation_list", "integration_list",
 })
+MUTATION_OPS = frozenset({"project_create", "project_set_mode"})
 
 
 def now() -> str:
@@ -71,6 +72,12 @@ class RuntimeClient:
     def rpc(self, operation: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if operation not in READ_ONLY_OPS:
             raise RuntimeErrorState("dashboard operation is not read-only")
+        body = json_bytes({"protocol_version": PROTOCOL_VERSION, "op": operation, "params": params or {}})
+        return self._request("POST", "/v1/rpc", body)
+
+    def mutate(self, operation: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if operation not in MUTATION_OPS:
+            raise RuntimeErrorState("dashboard mutation is not authorized")
         body = json_bytes({"protocol_version": PROTOCOL_VERSION, "op": operation, "params": params or {}})
         return self._request("POST", "/v1/rpc", body)
 
@@ -427,6 +434,37 @@ class DashboardState:
             raise RuntimeErrorState("project_directory_unavailable: the registered project directory is unavailable")
         return project
 
+    def register_project(
+        self, name: str, repo_path: str, mode: str, request_id: str, now_value: str
+    ) -> dict[str, Any]:
+        with self.mutation_lock:
+            body = {"name": name.strip(), "repo_path": repo_path.strip(), "mode": mode}
+            previous = self.operator_store.request(request_id, "register_project", body, now_value)
+            if previous is not None:
+                return previous
+            if not body["name"] or not body["repo_path"]:
+                raise RuntimeErrorState("invalid_request: name and repo_path are required")
+            if mode not in {"direct", "hierarchical", "graph-autonomous"}:
+                raise RuntimeErrorState("invalid_request: unsupported orchestration mode")
+            if self.runtime is None:
+                raise RuntimeErrorState("runtime_unavailable: project registration requires the runtime")
+            created = self.runtime.mutate(
+                "project_create", {"name": body["name"], "repo_path": body["repo_path"]}
+            )
+            project = created.get("result", created)
+            project_id = project.get("project_id") if isinstance(project, dict) else None
+            if not project_id:
+                raise RuntimeErrorState("runtime returned an invalid project")
+            if mode != "direct":
+                updated = self.runtime.mutate(
+                    "project_set_mode", {"project_id": project_id, "mode": mode}
+                )
+                project = updated.get("result", updated)
+            response = {"accepted": True, "project": project}
+            self.operator_store.save_request(request_id, "register_project", body, response, now_value)
+            self.operator_store.audit("register_project", project_id, None, request_id, "project registered", now_value)
+            return response
+
     def _authorized_model(self, client: OpenCodeSessionClient, model: str) -> None:
         if not model or "/" not in model:
             raise RuntimeErrorState("invalid_request: model must use provider/model format")
@@ -598,8 +636,19 @@ class DashboardState:
         if samples:
             self.operator_store.save_usage_samples(samples)
         stored = self.operator_store.usage_samples()
+        # OpenCode reports cumulative session totals. Historical snapshots are
+        # retained for audit, but totals must use only the newest observation
+        # for each session or every refresh double-counts prior work.
+        latest: dict[str, dict[str, Any]] = {}
+        for sample in stored:
+            session_id = str(sample.get("session_id") or "")
+            current = latest.get(session_id)
+            sample_order = str(sample.get("session_updated_at") or sample.get("observed_at") or "")
+            current_order = str((current or {}).get("session_updated_at") or (current or {}).get("observed_at") or "")
+            if current is None or sample_order >= current_order:
+                latest[session_id] = sample
         def total(key: str) -> int | None:
-            values = [item[key] for item in stored if isinstance(item.get(key), int)]
+            values = [item[key] for item in latest.values() if isinstance(item.get(key), int)]
             return sum(values) if values else None
         return {"samples": stored, "totals": {"input_tokens": total("input_tokens"), "output_tokens": total("output_tokens"), "reasoning_tokens": total("reasoning_tokens"), "cached_tokens": total("cached_tokens")}, "collected_at": now(), "source": "authenticated OpenCode session metadata", "unavailable": failures, "allowance": {"available": False, "reason": "OpenCode provider does not expose authoritative account-wide subscription allowance"}}
 
@@ -901,7 +950,7 @@ class Handler(BaseHTTPRequestHandler):
                 extra={"Set-Cookie": "dab_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"},
             )
             return
-        if path in {"/api/chief-engineer/session", "/api/chief-engineer/prompt"}:
+        if path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -916,7 +965,9 @@ class Handler(BaseHTTPRequestHandler):
                 request_id = self.headers.get("Idempotency-Key", "")[:120]
                 if not request_id:
                     raise ValueError("Idempotency-Key is required")
-                if path.endswith("/session"):
+                if path == "/api/projects/register":
+                    result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now())
+                elif path.endswith("/session"):
                     result = self._app().state.create_chief_session(str(body.get("project_id", "")), str(body.get("model", "")), request_id, now(), str(body.get("title", "")))
                 else:
                     result = self._app().state.prompt_chief_session(str(body.get("session_id", "")), str(body.get("project_id", "")), str(body.get("model", "")), str(body.get("text", "")), request_id, now())

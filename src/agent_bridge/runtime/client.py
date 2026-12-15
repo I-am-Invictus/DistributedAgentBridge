@@ -409,6 +409,7 @@ class DaemonClient:
         task_id: str,
         worker_id: Optional[str] = None,
         notes: Optional[str] = None,
+        actor: str = "mcp",
     ) -> TaskSubmitResponse:
         data = await self._rpc(
             "task_submit",

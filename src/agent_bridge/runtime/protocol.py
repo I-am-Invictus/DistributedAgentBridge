@@ -618,7 +618,10 @@ async def _op_task_get(service: Any, params: TaskGetParams) -> Task:
 
 async def _op_task_submit(service: Any, params: TaskSubmitParams) -> TaskSubmitResponse:
     return await service.submit_task(
-        task_id=params.task_id, worker_id=params.worker_id, notes=params.notes
+        task_id=params.task_id,
+        worker_id=params.worker_id,
+        notes=params.notes,
+        actor="mcp",
     )
 
 

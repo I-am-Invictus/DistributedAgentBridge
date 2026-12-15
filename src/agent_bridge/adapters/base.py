@@ -29,6 +29,32 @@ class WorkerUnavailableError(Exception):
         super().__init__(f"worker {worker_id!r} unavailable: {reason}")
 
 
+class WorkerProgressStalledError(Exception):
+    """Raised when a reachable worker stops showing meaningful progress."""
+
+    def __init__(self, worker_id: str, session_id: str, seconds: float) -> None:
+        self.worker_id = worker_id
+        self.session_id = session_id
+        self.seconds = float(seconds)
+        super().__init__(
+            f"worker {worker_id!r} session {session_id} made no progress "
+            f"(meaningful progress absent) for {seconds:.0f}s"
+        )
+
+
+class WorkerExecutionBudgetExceededError(Exception):
+    """Raised when an assignment exceeds its bounded wall-clock budget."""
+
+    def __init__(self, worker_id: str, session_id: str, seconds: float) -> None:
+        self.worker_id = worker_id
+        self.session_id = session_id
+        self.seconds = float(seconds)
+        super().__init__(
+            f"worker {worker_id!r} session {session_id} exceeded execution "
+            f"budget of {seconds:.0f}s"
+        )
+
+
 @dataclass
 class RecoveryReport:
     """Outcome of one :meth:`WorkerAdapter.recover_jobs` call.

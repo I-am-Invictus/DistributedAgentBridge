@@ -51,6 +51,9 @@ def _decision_template(batch_id: str) -> dict[str, Any]:
                 "key": "<optional ref key for intra-batch depends_on>",
             }
         ],
+        "task_dispatches": [
+            {"task_id": "<existing READY task id>", "worker_id": "<optional worker id>"}
+        ],
         "review_verdicts": [
             {
                 "task_id": "<task_id>",

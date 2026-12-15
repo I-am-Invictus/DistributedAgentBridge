@@ -13,7 +13,11 @@ import time
 
 import pytest
 
-from agent_bridge.adapters.base import WorkerUnavailableError
+from agent_bridge.adapters.base import (
+    WorkerExecutionBudgetExceededError,
+    WorkerProgressStalledError,
+    WorkerUnavailableError,
+)
 from agent_bridge.adapters.opencode import OpenCodeAdapter
 from agent_bridge.config import ConfigError, load_workers
 from agent_bridge.jobs import JobState
@@ -206,8 +210,96 @@ async def test_idle_session_without_reply_fails_on_stall(fake, finishes):
     )
     session_id = fake.create_session("/repo/x", "stale", {})
     await adapter._ensure_started()
-    with pytest.raises(WorkerUnavailableError, match="no progress"):
+    with pytest.raises(WorkerProgressStalledError, match="no progress"):
         await adapter._await_completion(session_id)
+    await adapter.shutdown()
+
+
+async def test_active_tool_progress_resets_stall_watchdog(fake, monkeypatch):
+    """Changing tool state counts as progress before the reply settles."""
+    adapter = OpenCodeAdapter(
+        "oc1",
+        url=fake.url,
+        timeout=1.0,
+        poll_seconds=0.01,
+        quiet_seconds=0.01,
+        stall_timeout=0.04,
+    )
+    progress = iter(
+        [
+            [{"role": "assistant", "created": 1, "completed": False,
+              "parts": 1, "has_text": False, "has_error": False,
+              "progress": "tool-started"}],
+            [{"role": "assistant", "created": 1, "completed": False,
+              "parts": 1, "has_text": False, "has_error": False,
+              "progress": "tool-finished"}],
+            [{"role": "assistant", "created": 1, "completed": True,
+              "parts": 1, "has_text": True, "has_error": False,
+              "progress": "reply-complete"}],
+        ]
+    )
+
+    async def entries(_session_id, **_kwargs):
+        try:
+            return next(progress)
+        except StopIteration:
+            return [{"role": "assistant", "created": 1, "completed": True,
+                     "parts": 1, "has_text": True, "has_error": False,
+                     "progress": "reply-complete"}]
+
+    monkeypatch.setattr(adapter, "_message_entries", entries)
+    await adapter._await_completion("ses_progress")
+    await adapter.shutdown()
+
+
+async def test_stall_reconciles_session_before_finishing_job(fake, adapter, finishes):
+    """A progress failure aborts and rechecks the worker session first."""
+    job = make_job()
+    session_id = fake.create_session("/repo/x", "stalled", {})
+    adapter._sessions[job.job_id] = session_id
+    error = WorkerProgressStalledError("oc1", session_id, 900)
+    await adapter._ensure_started()
+
+    await adapter._reconcile_stalled_session(job.job_id, session_id, error)
+
+    assert fake.aborted_sessions == [session_id]
+    assert finishes == [(job.job_id, None, str(error), False)]
+    await adapter.shutdown()
+
+
+async def test_unconfirmed_abort_keeps_job_nonterminal(fake, adapter, finishes, monkeypatch):
+    """An unconfirmed remote abort must block retry rather than race the worktree."""
+    job = make_job(job_id="job-unconfirmed")
+    session_id = fake.create_session("/repo/x", "stalled", {})
+    adapter._sessions[job.job_id] = session_id
+    await adapter._ensure_started()
+    monkeypatch.setattr(adapter, "cancel", lambda _job_id: _false_async())
+
+    async def entries(_session_id, **_kwargs):
+        return [{"role": "assistant", "created": 1, "completed": False,
+                 "parts": 1, "has_text": False, "has_error": False,
+                 "progress": "still-active"}]
+
+    async def _false_async():
+        return False
+
+    monkeypatch.setattr(adapter, "_message_entries", entries)
+    await adapter._reconcile_stalled_session(
+        job.job_id, session_id, WorkerProgressStalledError("oc1", session_id, 900)
+    )
+    assert finishes == []
+    await adapter.shutdown()
+
+
+async def test_assignment_execution_budget_is_distinct_from_stall_watchdog(
+    fake, adapter
+):
+    session_id = fake.create_session("/repo/x", "budget", {})
+    await adapter._ensure_started()
+    adapter._execution_budgets["job-budget"] = 0.04
+
+    with pytest.raises(WorkerExecutionBudgetExceededError, match="execution budget"):
+        await adapter._await_completion(session_id, job_id="job-budget")
     await adapter.shutdown()
 
 
@@ -229,7 +321,7 @@ async def test_placeholder_reply_is_not_collected_midflight(fake, adapter, finis
     await adapter._ensure_started()
     adapter._sessions[job.job_id] = session_id
     adapter._stall_timeout = 0.4
-    with pytest.raises(WorkerUnavailableError, match="no progress"):
+    with pytest.raises(WorkerProgressStalledError, match="no progress"):
         await adapter._await_completion(session_id)
     await adapter.shutdown()
 
