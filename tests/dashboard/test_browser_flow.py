@@ -298,3 +298,65 @@ def test_project_workspace_and_jobs_events_are_project_scoped(dashboard_url):
         assert page.locator("#page-title").inner_text() == "Jobs & Events"
         assert page.locator("#activity-table").is_visible()
         browser.close()
+
+
+def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seconds(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        messages = [{"id": f"project-{i}", "role": "assistant", "created_at": None,
+                     "parts": [{"type": "text", "text": f"Project message {i} " + ("stable content " * 12)}]}
+                    for i in range(30)]
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "running",
+                    "models": [{"id": "openai/gpt-5.6-luna", "name": "Luna"}], "default_model": "openai/gpt-5.6-luna",
+                    "sessions": [{"id": "project-session", "title": "ForgeCAD investigation", "updated_at": None, "project_id": "proj-forgecad"}],
+                    "current_session_id": "project-session"}]}
+        monitor = {"role": "chief_engineer", "display_name": "Chief Engineer", "configured_model": "openai/gpt-5.6-luna",
+                   "session": {"id": "project-session", "title": "ForgeCAD investigation", "model": "openai/gpt-5.6-luna", "directory": "/srv/forgecad", "updated_at": None},
+                   "messages": messages, "history": {"has_older": False, "before": 30, "loaded": 30, "total": 30},
+                   "git": {"status": "unavailable", "reason": "test"}}
+        page.route("**/api/session-overview*", lambda route: route.fulfill(json=overview))
+        page.route("**/api/session-monitor**", lambda route: route.fulfill(json=monitor))
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="projects"]').click()
+        page.locator("[data-project-open]").first.click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator("[data-session-select]").select_option("")
+        page.wait_for_timeout(100)
+        page.locator("[data-session-select]").evaluate("(el) => { el.value = 'project-session'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
+        page.locator("#project-conversation").wait_for()
+        page.locator("[data-project-prompt]").fill("typing draft that must survive every polling cycle")
+        page.locator("[data-project-prompt]").focus()
+        page.locator("[data-project-prompt]").press("End")
+        page.evaluate("window.__projectConversation=document.querySelector('#project-conversation'); window.__projectComposer=document.querySelector('[data-project-prompt]'); window.__projectSelection=[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]")
+        page.evaluate("document.querySelector('#project-conversation').scrollTop=document.querySelector('#project-conversation').scrollHeight")
+        page.evaluate("window.__projectBottom=document.querySelector('#project-conversation').scrollTop")
+        for _ in range(60):
+            page.keyboard.press("End")
+            page.wait_for_timeout(1000)
+        assert page.evaluate("document.activeElement === window.__projectComposer")
+        assert page.locator("[data-project-prompt]").input_value() == "typing draft that must survive every polling cycle"
+        assert page.evaluate("[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]") == page.evaluate("window.__projectSelection")
+        assert page.evaluate("window.__projectComposer === document.querySelector('[data-project-prompt]')")
+        assert page.evaluate("window.__projectConversation === document.querySelector('#project-conversation')")
+        assert page.locator("[data-session-select]").input_value() == "project-session"
+        assert page.evaluate("document.querySelector('#project-conversation').scrollTop >= window.__projectBottom - 2")
+
+        messages.append({"id": "project-new", "role": "assistant", "created_at": None, "parts": [{"type": "text", "text": "New activity"}]})
+        page.evaluate("document.querySelector('#project-conversation').scrollTop=0")
+        page.wait_for_timeout(6000)
+        assert page.locator("[data-project-new-activity]").is_visible()
+        page.locator("[data-project-new-activity]").click()
+        assert page.evaluate("document.querySelector('#project-conversation').scrollTop >= document.querySelector('#project-conversation').scrollHeight - document.querySelector('#project-conversation').clientHeight - 2")
+
+        page.evaluate("document.querySelector('#project-conversation').scrollTop=0")
+        historical_top = page.evaluate("document.querySelector('#project-conversation').scrollTop")
+        for _ in range(60):
+            page.wait_for_timeout(1000)
+        assert page.evaluate("top => Math.abs(document.querySelector('#project-conversation').scrollTop - top) < 2", historical_top)
+        assert page.locator("[data-session-select]").input_value() == "project-session"
+        browser.close()

@@ -39,7 +39,7 @@ READ_ONLY_OPS = frozenset({
     "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
     "principal_pending", "principal_status", "escalation_list", "integration_list",
 })
-MUTATION_OPS = frozenset({"project_create", "project_set_mode"})
+MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel"})
 
 
 def now() -> str:
@@ -171,6 +171,10 @@ class OpenCodeSessionClient:
             "model": {"providerID": provider, "modelID": model_id}, "parts": [{"type": "text", "text": text}],
         })
 
+    def abort(self, session_id: str) -> bool:
+        result = self._request("POST", f"/session/{urllib.parse.quote(session_id, safe='')}/abort", {})
+        return result is True or (isinstance(result, dict) and result.get("accepted") is True)
+
     def list_sessions(self) -> list[dict[str, Any]]:
         payload = self._get("/api/session")
         sessions = payload.get("data", []) if isinstance(payload, dict) else []
@@ -190,6 +194,14 @@ class OpenCodeSessionClient:
             except (TypeError, ValueError, KeyError):
                 continue
         return messages
+
+    def stopped(self, session_id: str) -> bool:
+        messages = self.messages(session_id, limit=3)
+        if not messages:
+            return False
+        latest = messages[-1]
+        pending = any(part.get("status") in {"pending", "running"} for part in latest.get("parts", []))
+        return bool(latest.get("completed_at")) and not pending
 
     @staticmethod
     def _session(item: dict[str, Any]) -> dict[str, Any]:
@@ -229,8 +241,10 @@ class OpenCodeSessionClient:
             elif kind in {"step-start", "step-finish"}:
                 safe_parts.append({"type": kind})
         return {"id": str(info.get("id") or item.get("id") or ""), "role": role,
-                "created_at": _millis_iso((info.get("time") or {}).get("created")), "parts": safe_parts,
-                "model": ((info.get("model") or {}).get("providerID") if isinstance(info.get("model"), dict) else None)}
+                 "created_at": _millis_iso((info.get("time") or {}).get("created")), "parts": safe_parts,
+                 "completed_at": _millis_iso((info.get("time") or {}).get("completed")),
+                 "finish": info.get("finish"),
+                 "model": ((info.get("model") or {}).get("providerID") if isinstance(info.get("model"), dict) else None)}
 
 
 def _millis_iso(value: Any) -> str | None:
@@ -530,6 +544,83 @@ class DashboardState:
         self.operator_store.audit("prompt_chief_session", project_id, session_id, request_id, "prompt accepted", now_value)
         return response
 
+    def _authorized_session(self, role: str, project_id: str, session_id: str) -> tuple[OpenCodeSessionClient, dict[str, Any]]:
+        self._authorized_project(project_id)
+        client = self.session_clients.get(role)
+        if client is None:
+            raise RuntimeErrorState("agent role is not configured")
+        session = next((item for item in client.list_sessions() if item["id"] == session_id), None)
+        if session is None:
+            raise RuntimeErrorState("session is not authorized for this role")
+        if session_id not in self.operator_store.sessions_for_project(project_id) and session.get("project_id") != project_id:
+            raise RuntimeErrorState("session_project_mismatch: session is not associated with the selected project")
+        return client, session
+
+    def stop_agent(self, role: str, project_id: str, session_id: str, request_id: str, now_value: str) -> dict[str, Any]:
+        with self.mutation_lock:
+            body = {"role": role, "project_id": project_id, "session_id": session_id}
+            previous = self.operator_store.request(request_id, "stop_agent", body, now_value)
+            if previous is not None:
+                return previous
+            client, _ = self._authorized_session(role, project_id, session_id)
+            if not client.abort(session_id):
+                raise RuntimeErrorState("stop_unconfirmed: OpenCode did not acknowledge cancellation")
+            confirmed = False
+            for _ in range(6):
+                time.sleep(0.25)
+                if client.stopped(session_id):
+                    confirmed = True
+                    break
+            outcome = "stopped" if confirmed else "stop_unconfirmed"
+            response = {"accepted": True, "outcome": outcome, **body}
+            self.operator_store.save_request(request_id, "stop_agent", body, response, now_value)
+            self.operator_store.audit("stop_agent", project_id, session_id, request_id, outcome, now_value)
+            return response
+
+    def stop_project(self, project_id: str, request_id: str, now_value: str) -> dict[str, Any]:
+        with self.mutation_lock:
+            body = {"project_id": project_id}
+            previous = self.operator_store.request(request_id, "stop_project", body, now_value)
+            if previous is not None:
+                return previous
+            self._authorized_project(project_id)
+            if self.runtime is None:
+                raise RuntimeErrorState("runtime_unavailable: project suspension requires the runtime")
+            self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": True, "reason": "operator stop all agents"})
+            stopped = []
+            for role, client in self.session_clients.items():
+                for session in client.list_sessions():
+                    if session.get("project_id") != project_id and session["id"] not in self.operator_store.sessions_for_project(project_id):
+                        continue
+                    client.abort(session["id"])
+                    stopped.append({"role": role, "session_id": session["id"], "outcome": "stop_requested"})
+            cancelled = []
+            task_payload = self.runtime.rpc("task_list", {"project_id": project_id, "limit": 200})
+            tasks = (task_payload.get("result", task_payload) or {}).get("tasks", [])
+            for task in tasks:
+                if task.get("state") in {"QUEUED", "RUNNING", "CANCEL_REQUESTED"}:
+                    self.runtime.mutate("task_cancel", {"task_id": task["task_id"], "reason": "operator stopped project"})
+                    cancelled.append(task["task_id"])
+            response = {"accepted": True, "outcome": "stop_requested", **body, "sessions": stopped, "tasks_cancelled": cancelled}
+            self.operator_store.save_request(request_id, "stop_project", body, response, now_value)
+            self.operator_store.audit("stop_project", project_id, None, request_id, "stop_requested", now_value)
+            return response
+
+    def resume_project(self, project_id: str, request_id: str, now_value: str) -> dict[str, Any]:
+        with self.mutation_lock:
+            body = {"project_id": project_id}
+            previous = self.operator_store.request(request_id, "resume_project", body, now_value)
+            if previous is not None:
+                return previous
+            self._authorized_project(project_id)
+            if self.runtime is None:
+                raise RuntimeErrorState("runtime_unavailable: project resume requires the runtime")
+            self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": False, "reason": "operator resumed project"})
+            response = {"accepted": True, "outcome": "resumed", **body}
+            self.operator_store.save_request(request_id, "resume_project", body, response, now_value)
+            self.operator_store.audit("resume_project", project_id, None, request_id, "resumed; stopped and historical tasks were not retried", now_value)
+            return response
+
     def snapshot(self) -> dict[str, Any]:
         if self.mode == "mock":
             data = self.fixture
@@ -566,7 +657,7 @@ class DashboardState:
                 if role == "chief_engineer":
                     item["models"] = client.available_models()
                     item["default_model"] = "openai/gpt-5.6-luna" if any(model["id"] == "openai/gpt-5.6-luna" for model in item["models"]) else (item["models"][0]["id"] if item["models"] else None)
-                item["status"] = "idle" if item["sessions"] else "not connected"
+                item["status"] = "idle" if item["sessions"] else "available"
                 if item["current_session_id"] and not any(s["id"] == item["current_session_id"] for s in item["sessions"]):
                     item["current_session_id"] = None
             except RuntimeErrorState as exc:
@@ -950,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
                 extra={"Set-Cookie": "dab_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"},
             )
             return
-        if path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt"}:
+        if path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -967,6 +1058,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Idempotency-Key is required")
                 if path == "/api/projects/register":
                     result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now())
+                elif path == "/api/agents/stop":
+                    result = self._app().state.stop_agent(str(body.get("role", "")), str(body.get("project_id", "")), str(body.get("session_id", "")), request_id, now())
+                elif path == "/api/projects/stop":
+                    result = self._app().state.stop_project(str(body.get("project_id", "")), request_id, now())
+                elif path == "/api/projects/resume":
+                    result = self._app().state.resume_project(str(body.get("project_id", "")), request_id, now())
                 elif path.endswith("/session"):
                     result = self._app().state.create_chief_session(str(body.get("project_id", "")), str(body.get("model", "")), request_id, now(), str(body.get("title", "")))
                 else:
