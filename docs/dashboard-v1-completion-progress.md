@@ -318,6 +318,15 @@ the milestones that own those capabilities.
 
 - Required next deployment evidence: focused tests, JavaScript syntax checks, dashboard-only restart, exact served asset hashes, and browser verification of direct session opening plus actual job/event records.
 
+## M20C deployment evidence
+
+- Focused dashboard tests: 15 passed. Full dashboard suite: 633 passed. Browser regression suite: 8 passed. JavaScript syntax checks and `git diff --check` passed.
+- Dashboard commit deployed: `58f095831350c863b6c5a18da177d8aadf57d0bc`; service restarted at 2026-12-15 14:25 EST with dashboard PID `671749`.
+- Production health: `mode=live`, `read_only=true`. Authenticated `/api/jobs-events` returned 17 jobs and 100 events with both sources `ok`; no records were fabricated.
+- Production session verification: ForgeCAD project-scoped inventory returned the preserved session `ses_d84ea7054ffejVMM1JrKjinzbg`; monitor returned the same ID, Luna model, `/home/nmc220/code/solidcraft`, and 15 bounded messages.
+- Continuity verification: OpenCode worker PID `2340` and its service start timestamp were unchanged. Runtime, OpenCode, worker, and inference services were not restarted.
+- Manual acceptance remains partial: the operator-facing exact-session and Jobs & Events corrections are deployed and production-verified. Project registration, full project-integrated conversation layout, structured progress reporting, historical usage collection, and visual screenshot acceptance remain outstanding.
+
 - Runtime: not modified or restarted
 - Dashboard: deployed from the current checkout; no commit was created because repository policy requires explicit approval
 - Production verification: dashboard health and authenticated snapshot verified
