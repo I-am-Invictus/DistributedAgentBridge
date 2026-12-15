@@ -62,6 +62,7 @@ manager:
   event_kinds:
     - task.review_requested
     - task.integration_pending
+    - task.delegation_requested
 """
 
 
@@ -105,9 +106,13 @@ def _manager_reply_fn():
     def reply_fn(session, body):
         text = _prompt_text(body)
         task_ids = re.findall(r"### review `([^`]+)`", text)
-        if not task_ids:
-            payload = {"batch_id": "x", "rationale": "no action"}
-        else:
+        ready_ids = re.findall(r"## Ready task pool.*?`([^`]+)`", text, re.S)
+        payload = {"batch_id": "x", "rationale": "no action"}
+        if ready_ids:
+            payload["task_dispatches"] = [
+                {"task_id": ready_ids[0], "worker_id": "w-opencode"}
+            ]
+        if task_ids:
             payload = {
                 "batch_id": "x",
                 "rationale": "approve and integrate autonomously",
@@ -126,6 +131,10 @@ def _manager_reply_fn():
                     }
                 ],
             }
+            if ready_ids:
+                payload["task_dispatches"] = [
+                    {"task_id": ready_ids[0], "worker_id": "w-opencode"}
+                ]
         return "Decision:\n```json\n" + json.dumps(payload) + "\n```"
 
     return reply_fn
@@ -208,7 +217,7 @@ def test_daemon_managed_hierarchical_autonomous_loop(tmp_path, repo):
         assert status == 200 and payload["ok"]
         assert payload["result"]["metadata"]["autonomous_integration"] is True
 
-        # 2. Task submitted to the OpenCode worker.
+        # 2. Chief Engineer creates a task; the manager must delegate it.
         status, payload = daemon.rpc(
             "task_create",
             {
@@ -223,9 +232,9 @@ def test_daemon_managed_hierarchical_autonomous_loop(tmp_path, repo):
         status, payload = daemon.rpc(
             "task_submit", {"task_id": task_id, "worker_id": "w-opencode"}
         )
-        assert status == 200 and payload["ok"]
-
-        # 3-5. The loop converges: worker commits -> manager approves and
+        assert status == 400 and not payload["ok"]
+        assert "Engineering Manager" in payload["error"]["message"]
+        # 3-5. The loop converges: manager dispatches, worker commits, manager approves and
         # directs autonomous integration -> the executor lands it.
         def task_completed():
             _, resp = daemon.rpc("task_get", {"task_id": task_id})

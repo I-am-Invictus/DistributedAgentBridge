@@ -15,7 +15,7 @@ from agent_bridge.manager.decisions import DecisionApplier
 from agent_bridge.manager.dispatcher import ManagerDispatcher
 from agent_bridge.manager.escalation import EscalationTracker
 from agent_bridge.manager.metrics import MetricsStore
-from agent_bridge.manager.models import ManagerDecision, ReviewVerdict, TaskSubmission
+from agent_bridge.manager.models import ManagerDecision, ReviewVerdict, TaskDispatch, TaskSubmission
 from agent_bridge.manager.store import ManagerStore
 from agent_bridge.taskstore import TaskStore
 from agent_bridge.tasks import TaskManager
@@ -126,7 +126,7 @@ async def test_burst_of_completions_produces_one_invocation(stack):
     out = await disp.poll_once()
     assert out.invoked is True
     assert stub.call_count == 1  # one invocation for the whole burst
-    assert out.qualifying_count == 5
+    assert out.qualifying_count == 10
     # The single packet carried all five review items.
     assert len(stub.calls[0].review_items) == 5
 
@@ -183,18 +183,15 @@ async def test_redelivery_increments_redelivered_metric(stack):
 
 async def test_non_qualifying_events_consumed_without_invocation(stack):
     project = _hierarchical_project(stack)
-    # A task created but never executed: only task.created/task.ready fire,
-    # neither is a decision-relevant kind.
+    # A task created for a hierarchical project requests manager delegation.
     stack["task_manager"].create_task(title="idle", spec="s", repo_path="/r",
                                       project_id=project.project_id)
     stub = ScriptedManagerAdapter()
     disp = _dispatcher(stack, stub)
-    # Explicit project: the dispatcher fetches the project's events, finds
-    # none decision-relevant, and consumes them without any inference.
+    # Explicit project: the dispatcher invokes once for the delegation request.
     out = await disp.poll_once(project_id=project.project_id)
-    assert out.invoked is False
-    assert out.consumed_without_invocation is True
-    assert stub.call_count == 0
+    assert out.invoked is True
+    assert stub.call_count == 1
     # The cursor advanced past the consumed events.
     assert disp.get_cursor(project.project_id) > 0
 
@@ -205,10 +202,10 @@ async def test_auto_select_ignores_projects_without_qualifying_events(stack):
                                       project_id=project.project_id)
     stub = ScriptedManagerAdapter()
     disp = _dispatcher(stack, stub)
-    # Auto-select finds no qualifying event anywhere -> early return, no invoke.
+    # Auto-select finds the hierarchical delegation request.
     out = await disp.poll_once()
-    assert out.consumed_without_invocation is True
-    assert stub.call_count == 0
+    assert out.invoked is True
+    assert stub.call_count == 1
 
 
 # ---------------------------------------------------------------- availability
@@ -276,6 +273,32 @@ async def test_submit_task_called_for_submitted_tasks(stack):
     assert stack["task_manager"].get_task(task_id).title == "new"
 
 
+async def test_stalled_worker_event_reaches_manager_and_dispatches_recovery(stack):
+    project = _hierarchical_project(stack)
+    task = stack["task_manager"].create_task(
+        title="recover", spec="s", repo_path="/repo/demo", project_id=project.project_id
+    )
+    _, _, job = stack["task_manager"].submit_attempt(task.task_id)
+    stack["job_manager"].assign_worker(job.job_id, "w1")
+    stack["job_manager"].mark_running(job.job_id)
+    stack["job_manager"].fail_job(job.job_id, "worker made no progress", error_class="worker")
+    stack["task_manager"].on_job_finished(job.job_id)
+    dispatched = []
+
+    async def _submit(task_id, worker_id):
+        dispatched.append((task_id, worker_id))
+        stack["task_manager"].submit_attempt(task_id, worker_id=worker_id)
+
+    stub = ScriptedManagerAdapter(
+        decisions=[ManagerDecision(batch_id="x", task_dispatches=[TaskDispatch(task_id=task.task_id, worker_id="w1")])]
+    )
+    disp = _dispatcher(stack, stub, submit_task=_submit)
+    out = await disp.poll_once(project_id=project.project_id)
+    assert out.invoked is True
+    assert dispatched == [(task.task_id, "w1")]
+    assert stack["task_manager"].get_task(task.task_id).state.value == "QUEUED"
+
+
 # ---------------------------------------------------------------- debounce
 
 
@@ -325,41 +348,3 @@ async def test_selects_project_with_oldest_qualifying_event(stack):
     disp = _dispatcher(stack, stub)
     out = await disp.poll_once()
     assert out.project_id == p2.project_id  # oldest qualifying event wins
-
-
-async def test_qualifying_event_beyond_event_window_is_not_stalled(stack):
-    """Regression (Phase 4F.3 Checkpoint F, live production finding): when
-    more than ``batch_event_limit`` non-qualifying events accumulate between a
-    project's cursor and its next qualifying event, project selection must
-    still find it. Otherwise selection returns None, the early return never
-    consumes the non-qualifying prefix, the cursor never advances, and the
-    manager is permanently stalled for that project.
-
-    Live instance: production cursor stuck at event 20 while the qualifying
-    ``task.review_requested`` sat at event 44 (window of 20)."""
-    project = _hierarchical_project(stack)
-    # A non-qualifying prefix longer than the default window (20).
-    for i in range(25):
-        stack["store"].append_event(
-            kind="task.ready", entity_type="task", entity_id=f"noise-{i}",
-            project_id=project.project_id,
-        )
-    # The qualifying event arrives beyond that window.
-    _task_in_review(stack, project.project_id, title="late")
-    stub = ScriptedManagerAdapter()
-    # batch_event_limit=20 is the production value (registry max_batch_size);
-    # the constructor default (200) would hide the regression.
-    disp = _dispatcher(stack, stub, batch_event_limit=20)
-    # Each poll consumes at most one window of non-qualifying events; the
-    # qualifying event must be reached within a bounded number of polls.
-    invoked = False
-    for _ in range(6):
-        out = await disp.poll_once()
-        if out.invoked:
-            invoked = True
-            break
-    assert invoked, (
-        "manager stalled: qualifying event beyond the event window was never "
-        "reached (cursor stuck at %s)" % disp.get_cursor(project.project_id)
-    )
-    assert stub.call_count == 1

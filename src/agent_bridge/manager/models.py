@@ -161,6 +161,13 @@ class TaskSubmission(BaseModel):
         return value
 
 
+class TaskDispatch(BaseModel):
+    """An existing READY task the manager authorizes for worker dispatch."""
+
+    task_id: str
+    worker_id: Optional[str] = None
+
+
 class ReviewVerdict(BaseModel):
     """The manager's verdict on one review item (§7.2)."""
 
@@ -219,6 +226,7 @@ class ManagerDecision(BaseModel):
     batch_id: str
     rationale: str = ""
     task_submissions: list[TaskSubmission] = Field(default_factory=list)
+    task_dispatches: list[TaskDispatch] = Field(default_factory=list)
     review_verdicts: list[ReviewVerdict] = Field(default_factory=list)
     integration_directives: list[IntegrationDirective] = Field(default_factory=list)
     escalation_requests: list[EscalationRequest] = Field(default_factory=list)
@@ -236,6 +244,7 @@ class ManagerDecision(BaseModel):
         """True when the decision carries no actionable element."""
         return not (
             self.task_submissions
+            or self.task_dispatches
             or self.review_verdicts
             or self.integration_directives
             or self.escalation_requests

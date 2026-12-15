@@ -325,7 +325,7 @@ def create_server(service: RuntimeBackend) -> MCPServer:
         """
         try:
             return await service.submit_task(
-                task_id=task_id, worker_id=worker_id, notes=notes
+                task_id=task_id, worker_id=worker_id, notes=notes, actor="mcp"
             )
         except (ValueError, KeyError) as exc:
             raise ToolError(str(exc)) from exc

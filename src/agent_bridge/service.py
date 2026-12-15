@@ -1522,7 +1522,14 @@ class BridgeService:
         """
         from .manager.dispatcher import ManagerDispatcher
 
-        submit = kwargs.pop("submit_task", None) or self.submit_task
+        submit = kwargs.pop("submit_task", None)
+        if submit is None:
+            async def submit(task_id: str, worker_id: Optional[str] = None) -> None:
+                await self.submit_task(
+                    task_id,
+                    worker_id=worker_id,
+                    actor="engineering_manager",
+                )
         return ManagerDispatcher(
             job_store=self._store,
             task_store=self._task_store,
@@ -1540,6 +1547,7 @@ class BridgeService:
         task_id: str,
         worker_id: Optional[str] = None,
         notes: Optional[str] = None,
+        actor: str = "internal",
     ) -> TaskSubmitResponse:
         """Claim a READY task, create its job, and dispatch it. The claim is
         atomic, so concurrent submitters yield exactly one attempt; a
@@ -1568,6 +1576,17 @@ class BridgeService:
                 "bridge ownership lost: another bridge instance holds the "
                 "lease for this database; retry against the active bridge"
             )
+        task_record = self._task_store.get_task(task_id)
+        if task_record is None:
+            raise ValueError(f"unknown task: {task_id}")
+        if task_record.project_id and actor not in {"internal", "engineering_manager"}:
+            project = self._task_store.get_project(task_record.project_id)
+            mode = (project.metadata or {}).get("orchestration_mode") if project else None
+            if mode == "hierarchical":
+                raise ValueError(
+                    "hierarchical project tasks must be dispatched by the "
+                    "Engineering Manager"
+                )
         try:
             task, attempt, job = self._tasks.submit_attempt(
                 task_id, worker_id=worker_id, notes=notes
@@ -1649,7 +1668,12 @@ class BridgeService:
             )
         worktrees = self._build_worktree_manager(worker)
         tuning: dict[str, Any] = {}
-        for key in ("poll_seconds", "quiet_seconds", "stall_timeout"):
+        for key in (
+            "poll_seconds",
+            "quiet_seconds",
+            "stall_timeout",
+            "execution_budget_seconds",
+        ):
             if key not in opts:
                 continue
             try:

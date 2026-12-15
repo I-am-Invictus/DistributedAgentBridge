@@ -84,6 +84,8 @@ workers:
         url: http://127.0.0.1:4098
         username_env: OPENCODE_BRIDGE_WORKER_USERNAME
         password_env: OPENCODE_BRIDGE_WORKER_PASSWORD
+        execution_budget_seconds: 3600  # bounded assignment wall-clock budget
+        stall_timeout: 900              # meaningful-progress watchdog
       worktree:
         root: /home/nmc220/.local/share/agent-bridge/worktrees
 
@@ -106,6 +108,8 @@ workers:
         url: http://127.0.0.1:4099
         username_env: OPENCODE_BRIDGE_WORKER2_USERNAME
         password_env: OPENCODE_BRIDGE_WORKER2_PASSWORD
+        execution_budget_seconds: 3600
+        stall_timeout: 900
       worktree:
         root: /home/nmc220/.local/share/agent-bridge/worktrees/worker-b
 
@@ -130,6 +134,8 @@ workers:
 #   event_kinds:                      # qualifying events that build a batch
 #     - task.review_requested
 #     - task.integration_pending
+#     - task.worker_stalled
+#     - task.delegation_requested
 #   debounce_seconds: 2.0             # batch consolidation window
 #   poll_interval_seconds: 5.0        # dispatcher loop idle poll
 #   consumer_prefix: manager          # cursor namespace (per-project cursors)

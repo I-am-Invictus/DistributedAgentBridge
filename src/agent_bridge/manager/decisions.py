@@ -95,11 +95,32 @@ class DecisionApplier:
     def apply(self, decision: ManagerDecision, project_id: str) -> AppliedDecision:
         result = AppliedDecision()
         self._apply_task_submissions(decision, project_id, result)
+        self._apply_task_dispatches(decision, project_id, result)
         self._apply_review_verdicts(decision, result)
         self._apply_integration_directives(decision, result)
         self._apply_escalation_requests(decision, project_id, result)
         result.principal_questions = list(decision.principal_questions)
         return result
+
+    def _apply_task_dispatches(
+        self, decision: ManagerDecision, project_id: str, result: AppliedDecision
+    ) -> None:
+        for dispatch in decision.task_dispatches:
+            task = self._task_store.get_task(dispatch.task_id)
+            if task is None or task.project_id != project_id:
+                result.skipped.append(
+                    {"element": f"dispatch:{dispatch.task_id}", "reason": "unknown task or project"}
+                )
+                continue
+            if task.state is not TaskState.READY:
+                result.skipped.append(
+                    {
+                        "element": f"dispatch:{dispatch.task_id}",
+                        "reason": f"task is {task.state.value}, not READY",
+                    }
+                )
+                continue
+            result.tasks_to_submit.append((dispatch.task_id, dispatch.worker_id))
 
     # ------------------------------------------------------ task submissions
 
@@ -198,6 +219,7 @@ class DecisionApplier:
                 acceptance_criteria=sub.acceptance_criteria,
                 max_attempts=sub.max_attempts,
                 authorized_files=sub.authorized_files,
+                metadata={"created_by": "engineering_manager"},
             )
         except Exception as exc:  # invalid budget, unknown project, cycle, ...
             result.skipped.append({"element": f"task:{sub.title}", "reason": str(exc)})

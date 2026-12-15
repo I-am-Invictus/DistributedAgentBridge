@@ -384,3 +384,64 @@ integration loop lifecycle), `src/agent_bridge/runtime/protocol.py` and
    `/home/nmc220/code/solidcraft` (B3 verified; 4F.1 §12 plan).
 4. Commit the accumulated work in the organization proposed by 4F.1 §3.4
    (not executed; no commits were made in this phase).
+
+## 10. Watchdog forensic follow-up
+
+This follow-up preserves both ForgeCAD worktrees and does not retry, merge, or
+discard either assignment. Worker A's worktree retains its uncommitted partial
+implementation; Worker B's worktree remains unchanged. The authoritative Chief
+Engineer session is `ses_d84ea7054ffejVMM1JrKjinzbg`, created at 19:02:20Z on
+the primary OpenCode server with no parent session. The alternate
+`ses_d84dce112ffejVMM1JrKjinzbg` has no matching local OpenCode log record and
+is treated as an incorrect handoff association. Worker session IDs remain
+separate and are recorded on their respective jobs.
+
+The failure mechanism was a progress-observation bug, not evidence that the
+worker endpoint was dead: the watcher compared compact message shape only,
+while tool execution continued and telemetry recorded successful reads, edits,
+and shell commands. The watcher now distinguishes endpoint liveness from
+meaningful progress, fingerprints raw message/tool state, reconciles a stalled
+session before finalizing it, emits `task.worker_stalled` for hierarchical
+manager action, and supports a separate configurable assignment wall-clock
+budget. Neither setting increases the existing 900-second watchdog.
+
+Cost-first compliance for this follow-up:
+
+1. Implemented and verified: deterministic monitoring, no inference in the
+   watchdog; `session_driver.py` and the full pytest suite.
+2. Partially implemented: local OpenCode workers remain the routine path;
+   production worker configuration is unchanged until approval.
+3. Implemented and verified: model invocation remains adapter/config driven;
+   no new invocation path was added.
+4. Implemented and verified: tests and runtime operation do not require an
+   external model or subscription.
+5. Implemented and verified: no automatic paid inference was introduced.
+6. Implemented and verified: `ManagerDispatcher` remains event-driven and now
+   accepts `task.worker_stalled`.
+7. Implemented and verified: existing debounce/batching remains in the
+   dispatcher; no polling-based inference was added.
+8. Implemented and verified: packets remain bounded; telemetry uses compact
+   hashes and no raw transcript is exposed.
+9. Implemented and verified: stalled sessions are reconciled before failure;
+   no retry, reassignment, merge, or discard is automatic.
+10. Implemented and verified: worker/session selection remains registry and
+    adapter based, with no provider-specific core change.
+11. Architecturally supported but not implemented here: future low-cost model
+    routing remains in the existing routing policy.
+12. Partially implemented: existing token/tool telemetry remains available;
+    assignment duration is now bounded, while local cost attribution remains
+    deferred.
+13. Implemented and verified: execution budgets are configurable per worker;
+    existing cost and escalation budgets remain enforced.
+14. Implemented and verified: slow inference alone does not trigger paid-model
+    escalation or a longer watchdog.
+15. Implemented and verified: focused adapter/task/manager tests and the full
+   suite pass (`pytest -q`).
+
+The hierarchical follow-up also adds manager-only `task_dispatches`, explicit
+`task.delegation_requested` events, authenticated dashboard registration via
+the narrow `project_create`/`project_set_mode` runtime operations, and
+cumulative usage-total deduplication. The process-level simulation verifies
+that an external MCP `task_submit` is rejected for hierarchical work while the
+manager can dispatch the same READY task and coordinate the full worker/result/
+integration lifecycle.

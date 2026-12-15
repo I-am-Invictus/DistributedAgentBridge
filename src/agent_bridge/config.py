@@ -90,6 +90,8 @@ _DEFAULT_MANAGER_EVENT_KINDS: tuple[str, ...] = (
     "task.review_requested",
     "task.integration_pending",
     "task.failed_attempts",
+    "task.worker_stalled",
+    "task.delegation_requested",
     "task.blocked",
     "task.escalated",
     "escalation.created",
