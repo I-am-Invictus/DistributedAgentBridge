@@ -152,7 +152,7 @@ class ManagerDispatcher:
         ids: list[str] = []
         for project in self._task_store.list_projects():
             mode = (project.metadata or {}).get("orchestration_mode")
-            if mode == HIERARCHICAL_MODE:
+            if mode == HIERARCHICAL_MODE and not (project.metadata or {}).get("execution_suspended"):
                 ids.append(project.project_id)
         return sorted(ids)
 
@@ -324,6 +324,13 @@ class ManagerDispatcher:
             project_id = self._select_project()
         if project_id is None:
             return BatchOutcome(consumed_without_invocation=True)
+        project = self._task_store.get_project(project_id)
+        if project is not None and (project.metadata or {}).get("execution_suspended"):
+            cursor = self.get_cursor(project_id)
+            fetched = self._job_store.list_events(since_cursor=cursor, limit=self._batch_event_limit)
+            if fetched:
+                self.set_cursor(project_id, fetched[-1].id)
+            return BatchOutcome(project_id=project_id, consumed_without_invocation=True, cursor_end=fetched[-1].id if fetched else cursor, event_count=len(fetched))
 
         cursor = self.get_cursor(project_id)
         fetched = self._job_store.list_events(

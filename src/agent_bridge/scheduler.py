@@ -9,7 +9,7 @@ this module never resolves anything network-related.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 from .adapters.base import WorkerAdapter, WorkerUnavailableError
 from .jobs import JobManager
@@ -36,6 +36,7 @@ class Scheduler:
         self,
         manager: JobManager,
         inference_groups: Optional[list[InferenceGroupConfig]] = None,
+        dispatch_allowed: Optional[Callable[[Job], bool]] = None,
     ) -> None:
         self._manager = manager
         self._adapters: dict[str, WorkerAdapter] = {}
@@ -45,6 +46,7 @@ class Scheduler:
         self._inference_caps: dict[str, int] = {
             g.group: int(g.max_concurrent_jobs) for g in (inference_groups or [])
         }
+        self._dispatch_allowed = dispatch_allowed
 
     # ----------------------------------------------------------- registry
 
@@ -103,6 +105,9 @@ class Scheduler:
         job = self._manager.get_job(job.job_id)
         if job.state is not JobState.QUEUED:
             return job
+        if self._dispatch_allowed is not None and not self._dispatch_allowed(job):
+            self._queue_and_log(job, "project execution is suspended; job stays queued")
+            return self._manager.get_job(job.job_id)
 
         worker_id = job.worker_id
         if worker_id is None:

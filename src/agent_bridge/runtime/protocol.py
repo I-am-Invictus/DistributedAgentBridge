@@ -412,6 +412,12 @@ class ProjectUpdateMetadataParams(_StrictParams):
     updates: dict[str, Any]
 
 
+class ProjectSetExecutionParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    suspended: bool
+    reason: str = ""
+
+
 class EscalationListParams(_StrictParams):
     project_id: Optional[str] = None
     status: Optional[str] = None
@@ -740,6 +746,19 @@ async def _op_project_update_metadata(
     return Project.model_validate(result)
 
 
+async def _op_project_set_execution(
+    service: Any, params: ProjectSetExecutionParams
+) -> Project:
+    result = service.set_project_execution(
+        project_id=params.project_id,
+        suspended=params.suspended,
+        reason=params.reason,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return Project.model_validate(result)
+
+
 async def _op_escalation_list(
     service: Any, params: EscalationListParams
 ) -> EscalationListResponse:
@@ -874,6 +893,12 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
         ProjectUpdateMetadataParams,
         Project,
         _op_project_update_metadata,
+    ),
+    OperationSpec(
+        "project_set_execution",
+        ProjectSetExecutionParams,
+        Project,
+        _op_project_set_execution,
     ),
     OperationSpec(
         "escalation_list",

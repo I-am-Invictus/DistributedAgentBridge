@@ -62,6 +62,16 @@ async def test_dispatch_non_queued_is_noop(manager, scheduler):
     assert dispatched.state is JobState.ASSIGNED
 
 
+async def test_dispatch_suspended_project_stays_queued(manager):
+    allowed = lambda job: False
+    sched = Scheduler(manager, dispatch_allowed=allowed)
+    sched.register(config(), StubAdapter("w1"))
+    job = manager.create_job("suspended", "/r", worker_id="w1")
+    dispatched = await sched.dispatch_job(job)
+    assert dispatched.state is JobState.QUEUED
+    assert any("project execution is suspended" in rec.message for rec in manager.get_logs(job.job_id))
+
+
 async def test_dispatch_unknown_explicit_worker_raises(manager, scheduler):
     job = manager.create_job("t", "/r", worker_id="ghost")
     with pytest.raises(WorkerUnavailableError):

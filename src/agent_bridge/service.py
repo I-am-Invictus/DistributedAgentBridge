@@ -202,7 +202,9 @@ class BridgeService:
         #: lease at all (standalone/embedded use) keeps full behavior.
         self._read_only_peer = False
         self._scheduler = Scheduler(
-            self._manager, inference_groups=self._config.inference_groups
+            self._manager,
+            inference_groups=self._config.inference_groups,
+            dispatch_allowed=self._project_dispatch_allowed,
         )
         #: Pending event-driven dispatch sweeps (decision D4); kept referenced
         #: so the event loop does not garbage-collect them mid-flight.
@@ -684,6 +686,22 @@ class BridgeService:
             if job.state
             in (JobState.RUNNING, JobState.ASSIGNED, JobState.CANCEL_REQUESTED)
         ]
+        recoverable_jobs = []
+        suspended_jobs = []
+        for job in stale_jobs:
+            task = self._task_store.get_task(job.task_id) if job.task_id else None
+            project = self._task_store.get_project(task.project_id) if task and task.project_id else None
+            if project is not None and (project.metadata or {}).get("execution_suspended"):
+                suspended_jobs.append(job)
+            else:
+                recoverable_jobs.append(job)
+        for job in suspended_jobs:
+            if job.task_id:
+                try:
+                    await self.cancel_task(job.task_id, reason="project execution was suspended during restart recovery")
+                except Exception:
+                    logger.exception("could not cancel suspended recovery job %s", job.job_id)
+        stale_jobs = recoverable_jobs
         unresolved = {job.job_id for job in stale_jobs}
         reconciled = 0
         collected = 0
@@ -1221,6 +1239,28 @@ class BridgeService:
         projects coexist in one runtime."""
         return self._tasks.set_project_mode(project_id, mode)
 
+    def set_project_execution(self, project_id: str, suspended: bool, reason: str = "") -> Project:
+        if not isinstance(suspended, bool):
+            raise ValueError("suspended must be a boolean")
+        project = self._task_store.update_project_metadata(project_id, {
+            "execution_suspended": suspended,
+            "execution_suspension_reason": str(reason).strip()[:500],
+        })
+        if project is None:
+            raise ValueError(f"unknown project: {project_id}")
+        self._store.append_event(
+            kind="project.execution_suspended" if suspended else "project.execution_resumed",
+            entity_type="project", entity_id=project_id,
+            payload={"reason": str(reason).strip()[:500]},
+        )
+        return project
+
+    def _project_dispatch_allowed(self, job: Any) -> bool:
+        task_id = getattr(job, "task_id", None)
+        task = self._task_store.get_task(task_id) if task_id else None
+        project = self._task_store.get_project(task.project_id) if task and task.project_id else None
+        return not bool((project.metadata if project else {}).get("execution_suspended"))
+
     def update_project_metadata(
         self, project_id: str, updates: dict[str, Any]
     ) -> Project:
@@ -1568,6 +1608,13 @@ class BridgeService:
                 "bridge ownership lost: another bridge instance holds the "
                 "lease for this database; retry against the active bridge"
             )
+        task_record = self._task_store.get_task(task_id)
+        if task_record is None:
+            raise ValueError(f"unknown task: {task_id}")
+        if task_record.project_id:
+            project = self._task_store.get_project(task_record.project_id)
+            if project and project.metadata.get("execution_suspended"):
+                raise ValueError("project execution is suspended; resume it before dispatch")
         try:
             task, attempt, job = self._tasks.submit_attempt(
                 task_id, worker_id=worker_id, notes=notes
