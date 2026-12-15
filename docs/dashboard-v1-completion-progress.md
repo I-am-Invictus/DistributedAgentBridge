@@ -363,7 +363,8 @@ the milestones that own those capabilities.
 - Production `/api/usage` collected 140 persisted session samples from authenticated OpenCode metadata. Observed totals: input `19,659,896`, output `6,444,969`, reasoning `104,752`, cached `687,526,935`. Account-wide subscription allowance was explicitly unavailable.
 - Production browser inspection captured desktop 1440x900 and mobile 375x812 project workspace views. Project overview markers, project session workspace, and usage analytics rendered from actual production sources.
 - Protected ForgeCAD session monitor API still returns `ses_d84ea7054ffejVMM1JrKjinzbg` with 15 bounded messages. Worker/OpenCode service continuity was preserved; no runtime, OpenCode, worker, or inference restart occurred.
-- Remaining acceptance gap: direct visual/manual confirmation of the in-project conversation after selecting the preserved session, plus the runtime-dependent project registration capability. The session API itself remains authorized and verified.
+- Remaining acceptance gap: runtime-dependent project registration capability and operator manual acceptance of sending a new course correction. The preserved session conversation is now visually verified in-project and the session API remains authorized.
+- Follow-up `1ebb8eb` fixed a loading recursion exposed by the production browser selection check. After the dashboard-only restart, selecting the preserved ForgeCAD session rendered the in-project conversation and composer successfully; final conversation screenshot captured at 1440x900.
 
 - Runtime: not modified or restarted
 - Dashboard: deployed from the current checkout; no commit was created because repository policy requires explicit approval
