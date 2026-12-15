@@ -111,6 +111,19 @@ RPC client, then verify the dashboard capability flags. Roll back by restoring
 the previous runtime build and restarting only `agent-bridge-runtime.service`;
 the dashboard remains compatible and marks the additive operations unavailable.
 
+## thor128-2 collector preparation
+
+`agent-bridge-host-telemetry.service` is a disabled template only. It binds to
+loopback by default, requires `HOST_TELEMETRY_TOKEN`, reads only `/proc`,
+`/sys`, disk usage, and `tegrastats`, and has no shell or inference access. Do
+not install it on thor128-2 without separate approval. If approved, deploy the
+wheel and unit on that host, set a mode-600 environment file, bind only to a
+private management address, and allow its port from thor128 only. Configure the
+runtime/dashboard remote collector URL and token through protected environment
+configuration. Verify `/health`, authenticated `/v1/telemetry`, freshness, and
+that unauthenticated/foreign-source requests are rejected. Roll back by
+stopping/disabling only the collector unit and removing its firewall rule.
+
 ## Recovery and bounded logging
 
 The dashboard has no durable state and can be restarted independently. A

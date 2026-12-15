@@ -83,6 +83,14 @@ The job and snapshot extensions are implemented but not activated in the
 running daemon. The dashboard does not inspect the
 production database or filesystem to fill the gaps.
 
+Local collector verification on 2026-12-15 read thor128 `/proc`, `/sys`,
+`tegrastats`, and disk usage successfully. The two registered local inference
+endpoints returned authenticated-free read-only `/metrics` and `/v1/models`
+responses: llama-swap exposed host/GPU metrics and llama.cpp exposed aggregate
+token/request counters. No inference request was generated. thor128-2 remote
+collection is implemented as an authenticated collector/client template but is
+not installed or activated.
+
 ## Host inspection
 
 Read-only inspection found `agent-bridge-runtime.service` active and enabled,

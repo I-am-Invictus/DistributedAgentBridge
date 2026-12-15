@@ -29,11 +29,11 @@ read-only operations. No inference endpoint is contacted and no LLM is used.
 | Escalations | manager store | `escalation_list` | 10s | Supported |
 | Integrations | task store | `integration_list` | 10s | Supported; decisions and landed outcomes remain distinct |
 | Metrics/cost | metrics and policy stores | `bridge_metrics`, `cost_status` | 30s target | Supported; unknown remains unknown |
-| Hardware telemetry | hosts/collectors | none | 5s target | Explicitly unavailable live; mock only. No remote collector installed |
-| Tool execution/activity | adapter/session records | `telemetry_snapshot` | bounded cursor | Correlation/lifecycle evidence; detailed tool fields remain unknown until publisher activation |
-| Source/worktree progress | registered worktree | none in current live protocol | bounded fixture summary | No arbitrary filesystem inspection |
-| Per-worker inference | session/request records | none in current live protocol | aggregate counters only | Never attributed from endpoint totals |
-| Operational warnings | deterministic classifier | mock evidence only | snapshot | Suspected and informational |
+| Hardware telemetry | `/proc`, `/sys`, `tegrastats`, optional collector | `telemetry_snapshot.nodes` | bounded snapshot | Remote collector requires approval |
+| Tool execution/activity | OpenCode message parts | `telemetry_snapshot` | bounded message page | OpenCode has no event cursor |
+| Source/worktree progress | registered worktree Git state | `job_list.progress` | active-job snapshot | Remote worktrees need publisher |
+| Per-worker inference | session tokens plus endpoint metrics | `telemetry_snapshot` | session attribution or aggregate | Aggregate never presented as per-worker |
+| Operational warnings | deterministic multi-signal classifier | `telemetry_snapshot.warnings` | snapshot | Informational, never mutating |
 
 ## Semantics
 

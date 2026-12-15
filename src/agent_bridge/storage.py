@@ -779,6 +779,18 @@ class JobStore:
             row = self._conn.execute("SELECT MAX(id) FROM events").fetchone()
         return int(row[0] or 0)
 
+    def latest_event(self, *, entity_type: str, entity_id: str, kind: Optional[str] = None) -> Optional[EventRecord]:
+        """Return one compact latest event for correlation reads."""
+        with self._lock:
+            query = "SELECT * FROM events WHERE entity_type = ? AND entity_id = ?"
+            params: list[Any] = [entity_type, entity_id]
+            if kind:
+                query += " AND kind = ?"
+                params.append(kind)
+            query += " ORDER BY id DESC LIMIT 1"
+            row = self._conn.execute(query, params).fetchone()
+        return self._row_to_event(row) if row is not None else None
+
     def get_consumer_cursor(self, consumer: str) -> int:
         """Last acknowledged event id for ``consumer`` (0 if unseen)."""
         with self._lock:

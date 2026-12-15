@@ -250,6 +250,23 @@ class DashboardState:
                     result["capabilities"]["job_history"] = True
                 elif name == "telemetry":
                     result["capabilities"]["execution_telemetry"] = True
+                    result["nodes"] = result[name].get("nodes", [])
+                    result["inference"] = result[name].get("inference", [])
+                    result["warnings"] = result[name].get("warnings", [])
+                    result["synchronization"] = result[name].get("synchronization", [])
+                    result["project_progress"] = result[name].get("project_progress", [])
+                    result["capabilities"]["hardware_telemetry"] = bool(result["nodes"])
+                    progress_by_project = {item.get("project_id"): item for item in result["project_progress"]}
+                    for project in result.get("projects", []):
+                        item = progress_by_project.get(project.get("project_id"))
+                        if item and item.get("total"):
+                            total = item["total"]
+                            project["progress"] = {
+                                "implementation": round(item["completed"] * 100 / total),
+                                "verification": round(item["verified"] * 100 / total),
+                                "integration": round(item["integrated"] * 100 / total),
+                                "calculation": item.get("calculation"),
+                            }
             except RuntimeErrorState as exc:
                 failures.append(f"{name}: {exc}")
                 result["source_status"][name] = {"status": "unavailable", "error": str(exc), "observed_at": now()}

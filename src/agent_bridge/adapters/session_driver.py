@@ -68,11 +68,13 @@ from typing import Any, Callable, Optional, Sequence
 import httpx2
 
 from ..models import Job, JobResult, JobState
+from ..telemetry import parse_opencode_messages
 from .base import RecoveryReport, WorkerAdapter, WorkerUnavailableError
 
 logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[str, str, str], None]
+TelemetryHandler = Callable[[dict[str, Any]], None]
 FinishHandler = Callable[[str, Optional[dict[str, Any]], Optional[str], bool], None]
 
 DEFAULT_USERNAME_ENV = "OPENCODE_SERVER_USERNAME"
@@ -111,6 +113,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT_SECONDS,
         health_interval: float = _DEFAULT_HEALTH_INTERVAL_SECONDS,
         on_event: Optional[EventHandler] = None,
+        on_telemetry: Optional[TelemetryHandler] = None,
         on_finish: Optional[FinishHandler] = None,
         on_availability_changed: Optional[Callable[[str, bool], None]] = None,
     ) -> None:
@@ -127,6 +130,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         self._stall_timeout = float(stall_timeout)
         self._health_interval = float(health_interval)
         self._on_event = on_event
+        self._on_telemetry = on_telemetry
         self._on_finish = on_finish
         self._on_availability_changed = on_availability_changed
 
@@ -136,6 +140,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         self._health_task: Optional[asyncio.Task[None]] = None
         self._available = True
         self._last_error: Optional[str] = None
+        self._last_telemetry_signature: dict[str, str] = {}
 
     # ------------------------------------------------------------ lifecycle
 
@@ -488,7 +493,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
     async def _watch(self, job_id: str, session_id: str) -> None:
         started = time.monotonic()
         try:
-            await self._await_completion(session_id)
+            await self._await_completion(session_id, job_id=job_id)
             await self._collect(job_id, session_id, started)
         except asyncio.CancelledError:
             raise
@@ -499,7 +504,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
             logger.exception("opencode watcher failed for job %s", job_id)
             self._finish(job_id, None, f"opencode watcher error: {exc}", False)
 
-    async def _await_completion(self, session_id: str) -> None:
+    async def _await_completion(self, session_id: str, *, job_id: Optional[str] = None) -> None:
         """Poll the session message log until the agent loop has settled.
 
         Raises :class:`WorkerUnavailableError` when the session makes no
@@ -510,7 +515,7 @@ class OpenCodeSessionDriver(WorkerAdapter):
         quiet_since: Optional[float] = None
         last_snapshot: Optional[str] = None
         while True:
-            entries = await self._message_entries(session_id)
+            entries = await self._message_entries(session_id, publish_job_id=job_id)
             snapshot = json.dumps(entries, sort_keys=True)
             now = time.monotonic()
             if snapshot != last_snapshot:
@@ -533,9 +538,25 @@ class OpenCodeSessionDriver(WorkerAdapter):
                 )
             await asyncio.sleep(self._poll_seconds)
 
-    async def _message_entries(self, session_id: str) -> list[dict[str, Any]]:
+    async def _publish_telemetry(self, session_id: str, job_id: Optional[str], messages: list[dict[str, Any]]) -> None:
+        if self._on_telemetry is None:
+            return
+        try:
+            record = parse_opencode_messages(messages, session_id=session_id,
+                                             job_id=job_id, worker_id=self.worker_id)
+            signature = repr((record.get("last_activity"), record["tools"], record.get("inference")))
+            if self._last_telemetry_signature.get(session_id) == signature:
+                return
+            self._last_telemetry_signature[session_id] = signature
+            self._on_telemetry(record)
+        except Exception:
+            logger.debug("telemetry collection failed for session %s", session_id, exc_info=True)
+
+    async def _message_entries(self, session_id: str, *, publish_job_id: Optional[str] = None) -> list[dict[str, Any]]:
         """Compact, comparable view of the session message log."""
         messages = await self._fetch_messages(session_id)
+        if publish_job_id is not None:
+            await self._publish_telemetry(session_id, publish_job_id, messages)
         entries: list[dict[str, Any]] = []
         for msg in messages:
             info = msg.get("info") or {}

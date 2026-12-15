@@ -39,7 +39,10 @@ logout/session revocation.
   source failures are explicit and event polling is cursor-bounded.
 - M13: existing runtime capability audit completed. Bounded `job_list` and
   `telemetry_snapshot` read operations are implemented and await approved
-  runtime activation; older runtimes remain explicitly unavailable.
+  runtime activation. OpenCode tool/session parsing, local worktree inspection,
+  llama.cpp/llama-swap metrics, local host metrics, synchronization, and
+  deterministic stall classification are now implemented; older runtimes
+  remain explicitly unavailable.
 - M14: hardened independent systemd unit and loopback-only live runbook
   prepared. It has not been installed or activated.
 - M16: safe acceptance tests and read-only host checks completed. Operator live
@@ -79,9 +82,9 @@ captured.
   LAN exposure needs an operator-approved HTTPS/authentication boundary.
 - No production runtime, database, worker, model, tunnel, or OpenCode service
   was modified. The dashboard service was separately rebound to the trusted LAN.
-- Detailed per-tool execution, source, session inference, host resources, and
-  per-worker inference rates remain unavailable until their publishers are
-  activated; unknown values remain explicit.
+- Detailed telemetry remains unavailable in the old production daemon until
+  activation; remote host metrics additionally require approved collector
+  deployment. Unknown values remain explicit.
 - Web Push is future architecture only; no notification service or background
   delivery is enabled.
 - The runtime listener was active on `127.0.0.1:4310` during read-only

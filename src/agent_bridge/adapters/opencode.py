@@ -59,6 +59,7 @@ class OpenCodeAdapter(OpenCodeSessionDriver):
         password_env: str = DEFAULT_PASSWORD_ENV,
         worktrees: Optional[WorktreeManager] = None,
         on_event=None,
+        on_telemetry=None,
         on_finish=None,
         **driver_kwargs,
     ) -> None:
@@ -68,6 +69,7 @@ class OpenCodeAdapter(OpenCodeSessionDriver):
             username_env=username_env,
             password_env=password_env,
             on_event=on_event,
+            on_telemetry=on_telemetry,
             on_finish=on_finish,
             **driver_kwargs,
         )

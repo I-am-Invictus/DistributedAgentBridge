@@ -5,12 +5,12 @@
 | Job lifecycle/history | Runtime job store | `job_list` | Implemented, awaiting runtime restart | Older daemon rejects operation |
 | Job/task/worker correlation | Job rows and task attempts | `job_list` | Implemented | Pre-task jobs have no task ID |
 | Execution snapshot | Runtime events and job records | `telemetry_snapshot` | Implemented, awaiting runtime restart | Detailed tool/session fields remain unknown |
-| OpenCode session identity | Adapter session map | Not yet published | Unknown | Requires structured adapter publisher |
-| Tool starts/completions | OpenCode message/event interface | Not yet published | Unknown | No reliable live event stream in current server |
-| Source/worktree progress | Worker worktree | Not exposed remotely | Unknown | Requires bounded worker-published summary |
-| Inference throughput | Inference endpoint | Not exposed by runtime | Aggregate only | Never attributed without request/session correlation |
-| Host CPU/memory/GPU | Host OS/NVIDIA collector | None | Unavailable | Collector requires separate approval/deployment |
-| Stall warnings | Deterministic dashboard classifier | Snapshot data | Fixture-tested | Live evidence is incomplete until publisher activation |
+| OpenCode session identity | Adapter session map/message title | `telemetry_snapshot` | Implemented, awaiting runtime activation | Historical sessions require API visibility |
+| Tool starts/completions | OpenCode message parts | `telemetry_snapshot` | Implemented, awaiting runtime activation | OpenCode exposes bounded polling, not a cursor |
+| Source/worktree progress | Registered worktree Git state | `job_list.progress` | Implemented for active local worktrees | Remote paths need collector deployment |
+| Inference throughput | llama.cpp/llama-swap Prometheus | `telemetry_snapshot.inference` | Implemented, aggregate | Per-worker attribution only from session tokens |
+| Host CPU/memory/GPU | `/proc`, `/sys`, `tegrastats` | `telemetry_snapshot.nodes` | Implemented locally | thor128-2 collector is deployment-gated |
+| Stall warnings | Deterministic multi-signal classifier | `telemetry_snapshot.warnings` | Implemented, awaiting runtime activation | Insufficient telemetry remains explicit |
 
 Unavailable values remain explicit. The dashboard never reads the runtime
 database directly, invokes inference, retrieves unrestricted logs, or treats

@@ -20,6 +20,10 @@
   passes: 7 tests, including Chromium browser coverage.
 - [x] `.venv/bin/pytest -q` passes the complete repository regression suite.
 - [x] `node --check src/agent_bridge_dashboard/static/app.js` passes.
+- [x] Telemetry unit tests cover OpenCode tool parsing, Prometheus parsing,
+  local worktree inspection, stall evidence, and remote collector gating.
+- [x] Live thor128 collector probes read `/proc`, `/sys`, `tegrastats`, disk
+  usage, llama-swap metrics, and llama.cpp metrics without inference requests.
 - [x] HTTP and browser smoke tests verify health, 401 protection, login cookie,
   snapshot, logout revocation, static serving, and protected API requests.
 - [x] Chromium verifies desktop/mobile navigation, refresh, invalid credentials,
@@ -33,8 +37,11 @@
   performed at desktop and 375px mobile viewports.
 - [ ] Live runtime snapshot: intentionally not connected without explicit
   operator approval.
-- [ ] Live job history and host telemetry: current runtime protocol does not
-  expose bounded read operations for either capability.
+- [ ] Production runtime activation: additive `job_list` and
+  `telemetry_snapshot` operations are implemented but the running daemon still
+  predates them.
+- [ ] thor128-2 collector deployment: implementation and unit template are
+  prepared but installation requires separate approval.
 
 ## Operator review before activation
 
@@ -60,4 +67,4 @@
   the authenticated desktop preview.
 - [ ] Operator approves installation and activation of the dashboard unit.
 - [ ] Runtime job history and execution telemetry extension are approved and
-  deployed, if required for the execution-observability checkpoint.
+  deployed at the consolidated M13 activation checkpoint.
