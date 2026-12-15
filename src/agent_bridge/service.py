@@ -75,6 +75,17 @@ from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
 
+
+def _elapsed_seconds(start: Optional[str], end: Optional[str] = None) -> Optional[float]:
+    if not start:
+        return None
+    try:
+        started = datetime.fromisoformat(start)
+        finished = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
+        return max(0.0, round((finished - started).total_seconds(), 3))
+    except (TypeError, ValueError):
+        return None
+
 #: Lease heartbeat/TTL defaults (decision D3): the owner refreshes
 #: ``heartbeat_at`` every ``lease_heartbeat_seconds``; a lease whose
 #: heartbeat is older than ``lease_ttl_seconds`` is stale and may be taken
@@ -1032,6 +1043,47 @@ class BridgeService:
     async def job_status(self, job_id: str) -> JobStatusResponse:
         job = self._manager.get_job(job_id)
         return self._status_response(job)
+
+    async def list_jobs(
+        self, *, offset: int = 0, limit: int = 100,
+        project_id: Optional[str] = None, worker_id: Optional[str] = None,
+        state: Optional[str] = None, task_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return compact, bounded records from the authoritative job store."""
+        if limit < 1 or limit > 500 or offset < 0:
+            raise ValueError("limit must be 1..500 and offset must be non-negative")
+        requested_state = JobState(state) if state else None
+        task_ids = None
+        if project_id:
+            task_ids = {task.task_id for task in self._task_store.list_tasks(project_id=project_id)}
+        if task_id:
+            task_ids = {task_id}
+        jobs = self._store.list_jobs(
+            offset=offset, limit=limit + 1, worker_id=worker_id, state=requested_state,
+            task_ids=task_ids,
+        )
+        has_more = len(jobs) > limit
+        jobs = jobs[:limit]
+        records = []
+        for job in jobs:
+            logs = self._manager.get_logs(job.job_id, limit=1)
+            result = job.result or {}
+            records.append({
+                "job_id": job.job_id, "task_id": job.task_id, "worker_id": job.worker_id,
+                "description": job.task, "state": job.state.value,
+                "created_at": job.created_at, "started_at": job.started_at,
+                "completed_at": job.completed_at, "status_message": job.status_message,
+                "failure_reason": job.error,
+                "result_status": "failed" if job.error else ("completed" if job.result else None),
+                "last_activity": logs[-1].ts if logs else job.started_at or job.created_at,
+                "worktree": self._store.get_worktree(job.job_id),
+                "model": result.get("model_used"),
+                "session_id": job.metadata.get("session_id"),
+                "verification_status": job.metadata.get("verification_status"),
+                "integration_status": job.metadata.get("integration_status"),
+                "error_class": job.error_class,
+            })
+        return {"jobs": records, "cursor": offset + len(jobs), "has_more": has_more, "count": len(records)}
 
     def _status_response(self, job) -> JobStatusResponse:
         return JobStatusResponse(

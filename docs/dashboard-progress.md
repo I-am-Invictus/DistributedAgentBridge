@@ -37,9 +37,9 @@ logout/session revocation.
   mobile behavior, and future Web Push/security documentation.
 - M12: live server-side adapter verified against the versioned runtime protocol;
   source failures are explicit and event polling is cursor-bounded.
-- M13: existing runtime capability audit completed. Worker status, projects,
-  tasks, events, approvals, escalations, integrations, and aggregate metrics are
-  available; execution telemetry remains unavailable without a runtime change.
+- M13: existing runtime capability audit completed. Bounded `job_list` and
+  `telemetry_snapshot` read operations are implemented and await approved
+  runtime activation; older runtimes remain explicitly unavailable.
 - M14: hardened independent systemd unit and loopback-only live runbook
   prepared. It has not been installed or activated.
 - M16: safe acceptance tests and read-only host checks completed. Operator live
@@ -77,10 +77,11 @@ captured.
   alter projects, or manage workers.
 - The standard-library server is suitable for loopback/SSH-tunnel deployment;
   LAN exposure needs an operator-approved HTTPS/authentication boundary.
-- No production runtime, service, database, worker, model, tunnel, or port was
-  modified.
-- Per-worker execution, source, session inference, host resources, and bounded
-  job history remain unavailable in live mode and are displayed explicitly.
+- No production runtime, database, worker, model, tunnel, or OpenCode service
+  was modified. The dashboard service was separately rebound to the trusted LAN.
+- Detailed per-tool execution, source, session inference, host resources, and
+  per-worker inference rates remain unavailable until their publishers are
+  activated; unknown values remain explicit.
 - Web Push is future architecture only; no notification service or background
   delivery is enabled.
 - The runtime listener was active on `127.0.0.1:4310` during read-only

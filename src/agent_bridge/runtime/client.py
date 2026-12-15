@@ -368,6 +368,16 @@ class DaemonClient:
         )
         return EventBatchResponse.model_validate(data)
 
+    async def list_jobs(self, **filters: Any) -> dict[str, Any]:
+        """Bounded read-only job history for operator clients."""
+        data = await self._rpc("job_list", filters)
+        return data if isinstance(data, dict) else {}
+
+    async def telemetry_snapshot(self, **filters: Any) -> dict[str, Any]:
+        """Bounded read-only execution telemetry; unknowns remain unknown."""
+        data = await self._rpc("telemetry_snapshot", filters)
+        return data if isinstance(data, dict) else {}
+
     async def create_project(self, name: str, repo_path: str) -> Project:
         data = await self._rpc(
             "project_create", {"name": name, "repo_path": repo_path}

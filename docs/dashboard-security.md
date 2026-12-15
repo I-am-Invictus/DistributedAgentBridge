@@ -7,8 +7,12 @@ display identifiers, not arbitrary filesystem browsing. No shell, RPC proxy,
 dispatch, cancellation, approval, integration, or configuration endpoint is
 available.
 
-Use loopback or an authenticated SSH tunnel for previews. LAN exposure requires
-operator-approved HTTPS, access control, and a protected environment. The PWA
+Use loopback or an authenticated SSH tunnel for previews. The trusted LAN
+deployment binds only to `192.168.0.115`, allows `192.168.0.0/24` in the
+application network gate, and preserves dashboard authentication. It is not a
+public listener and has no router forwarding. Host firewall rules still require
+root firewall permissions; nftables inspection was denied in the development
+session. The PWA
 service worker caches only the shell and bypasses `/api/`; snapshots and
 credentials are not cached. Operational notifications contain no source code,
 credentials, raw logs, or hidden reasoning.

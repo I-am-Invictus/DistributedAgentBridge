@@ -23,14 +23,14 @@ read-only operations. No inference endpoint is contacted and no LLM is used.
 | Workers | scheduler registry | `worker_list` | 5s | Supported; model/host enrichment is fixture/config only |
 | Projects | task store | `project_list` | 10s target | Supported |
 | Tasks | task store | `task_list`, `task_get` | 10s target | Supported; dependencies are not returned by current list response |
-| Jobs/history | job store | no list operation | 5s target | Live unavailable; mock demonstrates full view |
+| Jobs/history | authoritative job store | `job_list` | 5s | Implemented additively; bounded cursor/filters |
 | Events | append-only event log | `worker_events` | cursor | Supported; live first page is bounded |
 | Approvals | principal store | `principal_pending`, `principal_status` | 10s | Supported as summaries; no mutation |
 | Escalations | manager store | `escalation_list` | 10s | Supported |
 | Integrations | task store | `integration_list` | 10s | Supported; decisions and landed outcomes remain distinct |
 | Metrics/cost | metrics and policy stores | `bridge_metrics`, `cost_status` | 30s target | Supported; unknown remains unknown |
 | Hardware telemetry | hosts/collectors | none | 5s target | Explicitly unavailable live; mock only. No remote collector installed |
-| Tool execution/activity | adapter/session records | none in current live protocol | bounded fixture/cursor | Mock timeline only; unavailable live |
+| Tool execution/activity | adapter/session records | `telemetry_snapshot` | bounded cursor | Correlation/lifecycle evidence; detailed tool fields remain unknown until publisher activation |
 | Source/worktree progress | registered worktree | none in current live protocol | bounded fixture summary | No arbitrary filesystem inspection |
 | Per-worker inference | session/request records | none in current live protocol | aggregate counters only | Never attributed from endpoint totals |
 | Operational warnings | deterministic classifier | mock evidence only | snapshot | Suspected and informational |
@@ -67,11 +67,10 @@ and does not own its database or scheduler.
 
 ## Future additive extensions
 
-The runtime should eventually add bounded `job_list` and deterministic
-`telemetry_snapshot` operations. They must be read-only, versioned, fixture
-tested, and deployed independently. Until then the dashboard shows explicit
-capability-unavailable states rather than reading SQLite or fabricating live
-measurements.
+The runtime now includes bounded, read-only `job_list` and deterministic
+`telemetry_snapshot` operations. They are additive protocol-v1 operations and
+must be activated by an approved runtime restart. The dashboard remains honest
+when an older runtime rejects them: each capability is marked unavailable.
 
 The PWA service worker caches only the application shell. It bypasses every
 `/api/` request, so authenticated records and credentials are never cached.

@@ -178,6 +178,38 @@ class WorkerEventsParams(_StrictParams):
     limit: int = 100
 
 
+class JobListParams(_StrictParams):
+    project_id: Optional[str] = None
+    task_id: Optional[str] = None
+    worker_id: Optional[str] = None
+    state: Optional[str] = None
+    cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class JobListResponse(BaseModel):
+    jobs: list[dict[str, Any]] = Field(default_factory=list)
+    cursor: int = 0
+    has_more: bool = False
+    count: int = 0
+
+
+class TelemetrySnapshotParams(_StrictParams):
+    worker_id: Optional[str] = None
+    job_id: Optional[str] = None
+    since_cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=200)
+
+
+class TelemetrySnapshotResponse(BaseModel):
+    schema_version: int = 1
+    collected_at: str
+    workers: list[dict[str, Any]] = Field(default_factory=list)
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    cursor: int = 0
+    has_more: bool = False
+
+
 class ProjectCreateParams(_StrictParams):
     name: str = Field(min_length=1)
     repo_path: str = Field(min_length=1)
@@ -455,6 +487,26 @@ async def _op_worker_events(
     )
 
 
+async def _op_job_list(service: Any, params: JobListParams) -> JobListResponse:
+    result = await service.list_jobs(
+        offset=params.cursor, limit=params.limit, worker_id=params.worker_id,
+        project_id=params.project_id, state=params.state, task_id=params.task_id,
+    )
+    return JobListResponse.model_validate(result)
+
+
+async def _op_telemetry_snapshot(service: Any, params: TelemetrySnapshotParams) -> TelemetrySnapshotResponse:
+    batch = await service.worker_events(since_cursor=params.since_cursor, limit=params.limit)
+    jobs = await service.list_jobs(limit=200, worker_id=params.worker_id)
+    active = [j for j in jobs["jobs"] if not params.job_id or j["job_id"] == params.job_id]
+    workers: dict[str, dict[str, Any]] = {}
+    for job in active:
+        if not job.get("worker_id"):
+            continue
+        workers.setdefault(job["worker_id"], {"worker_id": job["worker_id"], "job_id": job["job_id"], "session_id": job.get("session_id"), "last_activity": job.get("last_activity"), "activity": job.get("status_message") or job.get("description"), "phase": "execution" if job["state"] == "RUNNING" else job["state"].lower(), "tools": {"current": None, "last_success": None, "last_failure": None, "successful": None, "failed": None}, "inference": {"state": "unknown", "attribution": "unavailable"}, "progress": {"last_activity": job.get("last_activity")}, "timeline": []})
+    return TelemetrySnapshotResponse(schema_version=1, collected_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), workers=list(workers.values()), events=[e.model_dump(mode="json") for e in batch.events], cursor=batch.cursor, has_more=batch.has_more)
+
+
 async def _op_project_create(service: Any, params: ProjectCreateParams) -> Project:
     result = service.create_project(name=params.name, repo_path=params.repo_path)
     if inspect.isawaitable(result):
@@ -674,6 +726,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     OperationSpec(
         "worker_events", WorkerEventsParams, EventBatchResponse, _op_worker_events
     ),
+    OperationSpec("job_list", JobListParams, JobListResponse, _op_job_list),
+    OperationSpec("telemetry_snapshot", TelemetrySnapshotParams, TelemetrySnapshotResponse, _op_telemetry_snapshot),
     OperationSpec(
         "project_create", ProjectCreateParams, Project, _op_project_create
     ),

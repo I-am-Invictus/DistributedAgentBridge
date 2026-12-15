@@ -58,6 +58,10 @@ class _ReadOnlyRuntime:
         if operation == "worker_events":
             self.event_cursors.append(params["since_cursor"])
             return {"result": {"events": [{"id": 4}], "cursor": 4, "has_more": False}}
+        if operation == "job_list":
+            raise RuntimeErrorState("runtime protocol does not expose jobs")
+        if operation == "telemetry_snapshot":
+            raise RuntimeErrorState("runtime protocol does not expose telemetry")
         if operation == "bridge_metrics":
             return {"result": {"counters": {"jobs_completed": 2}}}
         if operation == "cost_status":
@@ -83,7 +87,7 @@ def test_live_snapshot_marks_partial_sources_unavailable_without_mock_data():
     assert snapshot["workers"][0]["display_name"] == "w1"
     assert snapshot["projects"] == []
     assert snapshot["tasks"] == []
-    assert snapshot["unavailable"] == ["tasks"]
+    assert snapshot["unavailable"] == ["tasks", "jobs", "telemetry"]
     assert snapshot["source_status"]["tasks"]["status"] == "unavailable"
     assert snapshot["stale"] is True
     assert "task timeout" in snapshot["runtime_error"]

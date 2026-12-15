@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ LOG = logging.getLogger("agent_bridge_dashboard")
 PROTOCOL_VERSION = 1
 READ_ONLY_OPS = frozenset({
     "worker_list", "worker_status", "worker_status_many", "worker_events",
+    "job_list", "telemetry_snapshot",
     "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
     "principal_pending", "principal_status", "escalation_list", "integration_list",
 })
@@ -229,6 +231,8 @@ class DashboardState:
             ("projects", lambda: self.runtime.rpc("project_list"), lambda value: value.get("projects", [])),
             ("tasks", lambda: self.runtime.rpc("task_list", {"limit": 200}), lambda value: value.get("tasks", [])),
             ("events", lambda: self.runtime.rpc("worker_events", {"since_cursor": self.event_cursor, "limit": 100}), self._events_value),
+            ("jobs", lambda: self.runtime.rpc("job_list", {"limit": 100}), lambda value: value.get("jobs", [])),
+            ("telemetry", lambda: self.runtime.rpc("telemetry_snapshot", {"since_cursor": self.event_cursor, "limit": 100}), lambda value: value),
             ("metrics", lambda: self.runtime.rpc("bridge_metrics"), lambda value: value.get("counters", {})),
             ("cost", lambda: self.runtime.rpc("cost_status"), lambda value: value.get("status", {})),
             ("approvals", lambda: self.runtime.rpc("principal_pending"), lambda value: value.get("packets", [])),
@@ -242,6 +246,10 @@ class DashboardState:
                 value = payload.get("result", payload) if isinstance(payload, dict) else payload
                 result[name] = extract(value) if isinstance(value, dict) else value
                 result["source_status"][name] = {"status": "ok", "observed_at": now()}
+                if name == "jobs":
+                    result["capabilities"]["job_history"] = True
+                elif name == "telemetry":
+                    result["capabilities"]["execution_telemetry"] = True
             except RuntimeErrorState as exc:
                 failures.append(f"{name}: {exc}")
                 result["source_status"][name] = {"status": "unavailable", "error": str(exc), "observed_at": now()}
@@ -329,6 +337,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._network_allowed():
+            self._send(403, safe_error("source network is not permitted"))
+            return
         path = self.path.split("?", 1)[0]
         if path.startswith("/static/"):
             file = STATIC / path.removeprefix("/static/")
@@ -361,6 +372,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, safe_error("not found"))
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._network_allowed():
+            self._send(403, safe_error("source network is not permitted"))
+            return
         path = self.path.split("?", 1)[0]
         if path == "/api/logout":
             self._send(
@@ -390,6 +404,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
 
+    def _network_allowed(self) -> bool:
+        address = self.client_address[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        networks = self._app().config.get("allowed_networks")
+        if networks is None:
+            networks = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+        return any(ip in network for network in networks)
+
 
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], state: DashboardState, config: dict[str, Any]) -> None:
@@ -406,7 +431,14 @@ def make_config() -> dict[str, Any]:
     token = os.getenv("DASHBOARD_TOKEN", "")
     if mode == "live" and not (password or token):
         raise ValueError("DASHBOARD_PASSWORD or DASHBOARD_TOKEN is required in live mode")
-    return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1"}
+    networks = []
+    for value in os.getenv("DASHBOARD_ALLOWED_NETWORKS", "127.0.0.0/8,::1/128").split(","):
+        value = value.strip()
+        if value:
+            networks.append(ipaddress.ip_network(value, strict=False))
+    if not networks:
+        raise ValueError("DASHBOARD_ALLOWED_NETWORKS must not be empty")
+    return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks)}
 
 
 def main() -> None:

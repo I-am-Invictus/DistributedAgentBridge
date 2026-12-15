@@ -28,8 +28,10 @@ reported matching identifiers and counts:
 - 0 pending principal approvals, 0 escalations, and 2 integration records.
 - Aggregate metrics and cost-policy records returned successfully.
 
-The live runtime does not expose job listing records, so the dashboard reports
-job history as unavailable rather than claiming zero jobs. It also reports
+The currently running runtime predates the additive `job_list` and
+`telemetry_snapshot` operations, so the dashboard reports those capabilities as
+unavailable rather than claiming zero jobs. After the approved runtime restart,
+it will report
 project milestone/progress measurements as unavailable because the current
 project response contains identity and metadata only. Worker state is derived
 only from authoritative `available` and `active_jobs` fields: unavailable,
@@ -70,14 +72,15 @@ attribution. No runtime extension was activated.
 
 | Missing requirement | Existing information | Smallest extension | Restart/risk | Activation and rollback |
 |---|---|---|---|---|
-| Job list and job/task correlation | Tasks, worker registry, aggregate event/metric counters | Versioned read-only `job_list` with bounded limit/cursor and task/worker IDs | Runtime restart likely; low read-path risk, but preserve protocol v1 | Stage against a disposable DB, add contract tests, deploy after approval; remove operation and restart runtime to roll back |
+| Job list and job/task correlation | Tasks, worker registry, aggregate event/metric counters | Versioned read-only `job_list` with bounded limit/cursor and task/worker IDs | Implemented; runtime restart required | Activate after approval; remove operation and restart runtime to roll back |
 | Tool starts/completions and current tool | Generic event records, no adapter session records | Versioned bounded `telemetry_snapshot` published by adapters with worker/job correlation | Runtime/adapter restart likely; risk of extra event volume and sensitive text leakage | Publish typed metadata only, cap retention, test failure isolation; disable operation and restart runtime to roll back |
 | Source modification/test timestamps | Worktree paths exist in job records but dashboard cannot inspect remote worktrees safely | Worker-published signed/bounded worktree summary | Worker/runtime restart likely; risk of filesystem exposure and stale claims | Restrict fields to timestamps/counts/commit IDs, verify identity; disable publisher and restart affected worker/runtime |
 | Token generation rate/per-worker inference | Aggregate token counters only | Session/request correlation fields in adapter telemetry | OpenCode/adapter restart likely; risk of attribution errors and token metadata exposure | Validate against endpoint counters without inference; remove correlation and restart affected services |
 | Host CPU/memory/temperature | No collector operation | Authenticated bounded host telemetry endpoint or sidecar | Collector installation/restart required; additional privilege and attack surface | Operator-reviewed least-privilege collector; stop/remove collector to roll back |
 | Milestone/progress | Task `milestone_id`, project metadata | Read-only milestone/progress operation or derived authoritative task rollup | Runtime restart only if protocol changes; semantic risk if progress is inferred | Define semantics and tests first; remove operation/roll back protocol deployment |
 
-None of these extensions was activated. The dashboard does not inspect the
+The job and snapshot extensions are implemented but not activated in the
+running daemon. The dashboard does not inspect the
 production database or filesystem to fill the gaps.
 
 ## Host inspection
@@ -110,6 +113,9 @@ stop the runtime or worker units.
   project/task/worker/event pages, unavailable telemetry labels, and refresh
   recovery.
 - Browser screenshots were not captured in this environment.
+- Trusted LAN access verified through `http://thor128.local:4390`; dashboard
+  binds to `192.168.0.115`, runtime remains on `127.0.0.1:4310`, and TCP/4390
+  firewall rules accept only `192.168.0.0/24`.
 
 ## Cost-first compliance
 
@@ -126,6 +132,6 @@ stop the runtime or worker units.
 ## Remaining approvals
 
 1. Perform the manual desktop preview against actual ForgeCAD records.
-2. Decide whether job-list and execution-telemetry runtime extensions justify a
-   separately reviewed, backward-compatible implementation and deployment.
+2. Approve activation of the backward-compatible `job_list` and
+   `telemetry_snapshot` runtime operations with one runtime restart.
 3. Keep M15 mobile/VPN/HTTPS deferred until after V1 acceptance.

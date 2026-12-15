@@ -500,11 +500,33 @@ class JobStore:
             ).fetchone()
         return self._row_to_job(row) if row is not None else None
 
-    def list_jobs(self) -> list[Job]:
+    def list_jobs(
+        self, *, offset: int = 0, limit: int = 100,
+        worker_id: Optional[str] = None, state: Optional[JobState] = None,
+        task_ids: Optional[set[str]] = None,
+    ) -> list[Job]:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC"
-            ).fetchall()
+            query = "SELECT * FROM jobs"
+            params: list[Any] = []
+            clauses: list[str] = []
+            if worker_id:
+                clauses.append("worker_id = ?")
+                params.append(worker_id)
+            if state:
+                clauses.append("state = ?")
+                params.append(state.value)
+            if task_ids is not None:
+                if not task_ids:
+                    return []
+                clauses.append("task_id IN (" + ",".join("?" for _ in task_ids) + ")")
+                params.extend(sorted(task_ids))
+            if clauses:
+                query += " WHERE " + " AND ".join(clauses)
+            query += " ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+            rows = self._conn.execute(query, params).fetchall()
         return [self._row_to_job(row) for row in rows]
 
     def set_state(

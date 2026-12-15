@@ -157,3 +157,15 @@ server-side, never sent to clients.
   only (no inference proxying, no shell execution endpoint).
 - **No production database migration.** The Phase 4C changes are additive
   code paths; the existing schema and data are untouched.
+# Read-only telemetry extensions
+
+Protocol v1 now includes two additive operations for authenticated monitoring:
+
+- `job_list`: bounded records from the authoritative job store. It supports
+  `project_id`, `task_id`, `worker_id`, `state`, `cursor`, and `limit` filters.
+- `telemetry_snapshot`: bounded job-correlated activity and event records. It
+  exposes only compact metadata and explicit unknown attribution; it does not
+  expose prompts, transcripts, credentials, shell output, or inference calls.
+
+Both operations are read-only and preserve the existing job state machine. A
+runtime restart is required to activate them in an already-running daemon.

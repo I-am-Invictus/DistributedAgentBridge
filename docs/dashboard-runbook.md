@@ -73,6 +73,44 @@ Then use the SSH tunnel, sign in, and confirm the header says `LIVE MODE`.
 Do not enable autonomous integration or modify any runtime/worker unit as part
 of dashboard installation.
 
+## Trusted LAN access
+
+The trusted local-network configuration uses `DASHBOARD_HOST=192.168.0.115`
+and `DASHBOARD_ALLOWED_NETWORKS=192.168.0.0/24,127.0.0.0/8,::1/128` in the
+mode-600 dashboard environment file. Restart only the dashboard:
+
+```bash
+systemctl --user restart agent-bridge-dashboard.service
+ss -ltn '( sport = :4390 )'
+curl -i http://192.168.0.115:4390/api/health
+```
+
+Use `http://thor128.local:4390` and sign in normally. The runtime remains
+loopback-only on port 4310. The application rejects clients outside the listed
+CIDRs before authentication. A host-firewall rule allowing TCP/4390 only from
+the trusted LAN still requires privileged operator access; no public or router
+rule is part of this deployment.
+
+The currently applied firewall rules are:
+
+```text
+ACCEPT tcp -- 192.168.0.0/24 0.0.0.0/0 tcp dpt:4390
+DROP   tcp -- 0.0.0.0/0     0.0.0.0/0 tcp dpt:4390
+```
+
+Persist these rules through the host's approved firewall management before a
+reboot. Do not expose port 4310, worker ports, or inference endpoints.
+
+## Runtime telemetry activation checkpoint
+
+The checked-in runtime must be deployed to the runtime worktree, tested against
+a disposable database, and restarted only after operator approval. Activation
+does not change jobs, workers, OpenCode sessions, inference configuration, or
+the scheduler. Verify `job_list` and `telemetry_snapshot` with an authenticated
+RPC client, then verify the dashboard capability flags. Roll back by restoring
+the previous runtime build and restarting only `agent-bridge-runtime.service`;
+the dashboard remains compatible and marks the additive operations unavailable.
+
 ## Recovery and bounded logging
 
 The dashboard has no durable state and can be restarted independently. A
