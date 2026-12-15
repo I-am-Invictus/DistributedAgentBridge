@@ -484,6 +484,17 @@ class TaskManager:
         ``conflict`` -> ESCALATED, ``rejected``/``skipped`` -> CANCELLED.
         The runtime records decisions; it never executes git merges itself
         (Phase 4A §14).
+
+        Record-only vs. landed (Phase 4F.4, DD-2): rows created here carry
+        ``merged_commit=None`` — the decision is recorded, but no Git
+        integration was executed by the runtime (in manual integration mode
+        the reviewer merges by hand, outside the system). Executor-finalized
+        rows (``finalize_integration``) carry ``merged_commit`` landing
+        evidence plus verification. A record-only ``merged`` row is therefore
+        never evidence that code was landed: it is excluded from the
+        ``tasks.integrated`` metric and must not be reported as a landed
+        integration. The task reaching COMPLETED here marks the *decision
+        boundary*, not a Git landing.
         """
         if status not in ("merged", "conflict", "rejected", "skipped"):
             raise ValueError(f"unknown integration status: {status!r}")

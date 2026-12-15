@@ -22,6 +22,15 @@ Deterministic guarantees:
   run in the staging worktree before landing; a failing or timed-out
   verification preserves the staging evidence and escalates instead of
   landing.
+- **Fail-closed verification for autonomous integration** (Phase 4F.4,
+  DD-2): for projects with ``autonomous_integration`` enabled, the target
+  branch never advances unless verification actually ran and passed against
+  the exact staged merge result. A missing or invalid ``verification_command``
+  refuses the integration *before* staging; failed, timed-out, unrunnable,
+  or unbound verification evidence refuses it before landing. A manager's
+  textual assertion is never verification evidence. Manual integrations on
+  non-autonomous projects keep the Phase 4F.2 policy (verification optional;
+  the operator owns the risk).
 - **Idempotent**: requests are durable rows; re-execution after a restart
   detects an already-contained worker commit and finalizes instead of
   re-merging; a task can carry at most one open request.
@@ -423,6 +432,37 @@ class IntegrationExecutor:
                 },
             )
 
+        # --- fail-closed verification policy (Phase 4F.4, DD-2) ------------
+        # Autonomous integration may only land a merge that real verification
+        # evidence covers. Without a usable ``verification_command`` the
+        # integration is refused *before* staging, so the target branch can
+        # never advance for an unverified autonomous project. (The recovery
+        # path above does not advance the branch — the worker commit is
+        # already contained — so it stays available regardless.) Manual
+        # integrations on non-autonomous projects keep the Phase 4F.2 policy:
+        # verification is optional and the operator owns the risk.
+        autonomous = bool(project_metadata.get("autonomous_integration"))
+        if autonomous and not self._verification_configured(project_metadata):
+            return self._finalize(
+                integration_id,
+                status="verification_failed",
+                failure_class=FAILURE_VERIFICATION,
+                conflict_notes=(
+                    "autonomous integration requires a project "
+                    "verification_command; none is configured (or it does "
+                    "not parse as a command). The target branch was not "
+                    "advanced; configure verification and retry."
+                ),
+                verification={"status": "not_configured", "autonomous": True},
+                extra_updates={
+                    "worker_commit": worker_commit,
+                    "target_branch": target_branch,
+                    "review_ref": review_ref,
+                    "authorization": authorization,
+                    "rollback_ref": target_tip,
+                },
+            )
+
         # --- staging merge -------------------------------------------------
         staging_root = tempfile.mkdtemp(prefix="agent-bridge-int-")
         staging = os.path.join(staging_root, "staging")
@@ -463,16 +503,21 @@ class IntegrationExecutor:
                 )
             merge_commit = self._git(staging, "rev-parse", "HEAD").strip()
 
-            # --- verification ---------------------------------------------
-            verification = self._run_verification(project_metadata, staging)
-            if verification["status"] == "failed":
+            # --- verification (fail-closed for autonomous; DD-2) -----------
+            verification = self._run_verification(
+                project_metadata, staging, merge_commit
+            )
+            blocked = self._verification_gate(
+                verification, autonomous=autonomous, merge_commit=merge_commit
+            )
+            if blocked is not None:
                 # Preserve the staging worktree: it is the failure evidence.
                 return self._finalize(
                     integration_id,
                     status="verification_failed",
                     failure_class=FAILURE_VERIFICATION,
                     conflict_notes=(
-                        f"verification failed for {integration_id}; staging "
+                        f"{blocked} (integration {integration_id}); staging "
                         f"evidence preserved at {staging}"
                     ),
                     verification=verification,
@@ -536,9 +581,76 @@ class IntegrationExecutor:
 
     # ------------------------------------------------------------- helpers
 
+    @staticmethod
+    def _verification_configured(project_metadata: dict[str, Any]) -> bool:
+        """True when the project metadata carries a usable verification
+        command: present, non-blank, and parseable as at least one argument.
+
+        Used by the fail-closed autonomous precheck (Phase 4F.4, DD-2). An
+        unparseable command (e.g. unbalanced quotes) counts as *not*
+        configured here; the execution path still surfaces it as an
+        infrastructure failure for manual integrations, exactly as before.
+        """
+        command = project_metadata.get("verification_command")
+        if not command or not str(command).strip():
+            return False
+        try:
+            return bool(shlex.split(str(command)))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _verification_gate(
+        verification: dict[str, Any],
+        *,
+        autonomous: bool,
+        merge_commit: str,
+    ) -> Optional[str]:
+        """Return the reason landing must be refused, or ``None`` when the
+        verification evidence allows it to proceed.
+
+        Manual integrations (``autonomous=False``) on non-autonomous projects
+        keep the Phase 4F.2 behavior: only an executed, failed verification
+        refuses landing; an unconfigured command remains the operator's
+        responsibility.
+
+        Autonomous integrations (``autonomous=True``) are fail closed: only
+        passing evidence that corresponds to the exact staged merge result
+        allows landing. Missing, invalid, failed, timed-out, unrunnable, or
+        unbound evidence all refuse — a manager's textual assertion is never
+        verification evidence; the command must actually have run against
+        this staging result.
+        """
+        status = verification.get("status")
+        if status == "failed":
+            detail = verification.get("failure") or "non-zero exit"
+            return f"verification failed ({detail})"
+        if not autonomous:
+            return None
+        if status != "passed":
+            return (
+                "autonomous integration requires passing verification "
+                f"evidence; got status {status!r}"
+            )
+        if verification.get("merge_commit") != merge_commit:
+            return (
+                "verification evidence does not correspond to the staged "
+                "merge result being landed"
+            )
+        return None
+
     def _run_verification(
-        self, project_metadata: dict[str, Any], staging: str
+        self,
+        project_metadata: dict[str, Any],
+        staging: str,
+        merge_commit: str,
     ) -> dict[str, Any]:
+        """Run the project verification command in the staging worktree.
+
+        Every executed outcome records the ``merge_commit`` the evidence
+        corresponds to, so the landing gate can refuse evidence that does not
+        bind to the exact staged integration result (Phase 4F.4, DD-2).
+        """
         command = project_metadata.get("verification_command")
         if not command or not str(command).strip():
             return {"status": "not_configured"}
@@ -560,6 +672,7 @@ class IntegrationExecutor:
                 "exit_code": None,
                 "failure": "timeout",
                 "output_tail": "",
+                "merge_commit": merge_commit,
             }
         except OSError as exc:
             return {
@@ -568,6 +681,7 @@ class IntegrationExecutor:
                 "exit_code": None,
                 "failure": f"could not run: {exc}",
                 "output_tail": "",
+                "merge_commit": merge_commit,
             }
         output = (result.stdout or "") + (result.stderr or "")
         tail = output[-_VERIFICATION_OUTPUT_LIMIT:]
@@ -577,12 +691,14 @@ class IntegrationExecutor:
                 "command": str(command),
                 "exit_code": result.returncode,
                 "output_tail": tail,
+                "merge_commit": merge_commit,
             }
         return {
             "status": "passed",
             "command": str(command),
             "exit_code": 0,
             "output_tail": tail,
+            "merge_commit": merge_commit,
         }
 
     def _land(

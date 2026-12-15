@@ -141,8 +141,14 @@ class MetricsStore:
             result_rows = self._conn.execute(
                 "SELECT result FROM jobs WHERE result IS NOT NULL"
             ).fetchall()
+            # Phase 4F.4 (DD-2): only integrations the executor actually
+            # landed count — ``merged_commit`` is the landing evidence.
+            # Record-only ``merged`` decisions (manual integration mode:
+            # ``merged_commit`` IS NULL) are deliberately NOT counted; a
+            # record-only directive is not evidence that code was landed.
             integrated_rows = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM integrations WHERE status = 'merged'"
+                "SELECT COUNT(*) AS n FROM integrations "
+                "WHERE status = 'merged' AND merged_commit IS NOT NULL"
             ).fetchall()
             milestone_rows = self._conn.execute(
                 "SELECT COUNT(*) AS n FROM milestones WHERE status = 'done'"
@@ -157,9 +163,12 @@ class MetricsStore:
         # step is a manager invocation, counted separately. So the runtime
         # processes all events without inference.
         out["events.processed_without_llm"] = total_events
-        # Phase 4E: verified engineering output counters — tasks whose
-        # integration decision was recorded as merged, and milestones that
-        # passed the acceptance gate. Both derive from durable tables.
+        # Verified engineering output counters. Phase 4F.4 (DD-2) tightened
+        # ``tasks.integrated``: it counts integrations the executor actually
+        # landed (durable ``merged_commit`` evidence), not record-only merged
+        # decisions — a record-only directive is not evidence that code was
+        # landed. ``milestones.accepted`` counts milestones that passed the
+        # acceptance gate. Both derive from durable tables.
         out["tasks.integrated"] = int(integrated_rows[0][0]) if integrated_rows else 0
         out["milestones.accepted"] = (
             int(milestone_rows[0][0]) if milestone_rows else 0

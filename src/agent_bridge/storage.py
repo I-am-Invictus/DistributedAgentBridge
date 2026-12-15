@@ -743,6 +743,7 @@ class JobStore:
         since_cursor: int = 0,
         kinds: Optional[list[str]] = None,
         limit: int = 100,
+        project_id: Optional[str] = None,
     ) -> list[EventRecord]:
         """Events with ``id > since_cursor`` in durable order, capped."""
         limit = max(1, min(int(limit), 1000))
@@ -752,6 +753,9 @@ class JobStore:
             if kinds:
                 query += f" AND kind IN ({','.join('?' * len(kinds))})"
                 params.extend(kinds)
+            if project_id:
+                query += " AND project_id = ?"
+                params.append(project_id)
             query += " ORDER BY id ASC LIMIT ?"
             params.append(limit + 1)  # +1 lets callers detect has_more
             rows = self._conn.execute(query, params).fetchall()

@@ -195,7 +195,14 @@ def test_daemon_managed_hierarchical_autonomous_loop(tmp_path, repo):
             "project_update_metadata",
             {
                 "project_id": project_id,
-                "updates": {"autonomous_integration": True},
+                "updates": {
+                    "autonomous_integration": True,
+                    # Phase 4F.4 (DD-2): autonomous integration is fail
+                    # closed — a verification command is required before the
+                    # executor may land anything. This one verifies the
+                    # worker's actual deliverable in the staging worktree.
+                    "verification_command": "sh -c 'test -f feature.txt'",
+                },
             },
         )
         assert status == 200 and payload["ok"]
@@ -242,6 +249,10 @@ def test_daemon_managed_hierarchical_autonomous_loop(tmp_path, repo):
         assert row["review_ref"]
         assert row["decided_by"] == "manager"
         assert row["authorization"]["mode"] == "manager_routine"
+        # DD-2: the autonomous landing carries real verification evidence
+        # bound to the exact staged merge result that was landed.
+        assert row["verification"]["status"] == "passed"
+        assert row["verification"]["merge_commit"] == row["merged_commit"]
 
         # Git state: the worker's commit is contained in main; the file it
         # committed is present in the operator's working tree; the worker

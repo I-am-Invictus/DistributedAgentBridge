@@ -505,12 +505,21 @@ class ManagerDispatcher:
 
     def _select_project(self) -> Optional[str]:
         """The hierarchical project with the lowest oldest-un-acked qualifying
-        event id (deterministic); None when nothing qualifies."""
+        event id (deterministic); None when nothing qualifies.
+
+        The scan is filtered by qualifying kinds and by project in SQL so a
+        long prefix of non-qualifying (or other-project) events cannot push a
+        qualifying event out of the bounded window — otherwise selection would
+        return None forever and the cursor would never advance (Phase 4F.3
+        Checkpoint F regression)."""
         best: Optional[tuple[int, str]] = None
         for project_id in self.hierarchical_projects():
             cursor = self.get_cursor(project_id)
             events = self._job_store.list_events(
-                since_cursor=cursor, limit=self._batch_event_limit
+                since_cursor=cursor,
+                kinds=list(self._manager_kinds),
+                project_id=project_id,
+                limit=self._batch_event_limit,
             )
             for event in events:
                 if self._is_qualifying(event, project_id):

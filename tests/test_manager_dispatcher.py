@@ -325,3 +325,41 @@ async def test_selects_project_with_oldest_qualifying_event(stack):
     disp = _dispatcher(stack, stub)
     out = await disp.poll_once()
     assert out.project_id == p2.project_id  # oldest qualifying event wins
+
+
+async def test_qualifying_event_beyond_event_window_is_not_stalled(stack):
+    """Regression (Phase 4F.3 Checkpoint F, live production finding): when
+    more than ``batch_event_limit`` non-qualifying events accumulate between a
+    project's cursor and its next qualifying event, project selection must
+    still find it. Otherwise selection returns None, the early return never
+    consumes the non-qualifying prefix, the cursor never advances, and the
+    manager is permanently stalled for that project.
+
+    Live instance: production cursor stuck at event 20 while the qualifying
+    ``task.review_requested`` sat at event 44 (window of 20)."""
+    project = _hierarchical_project(stack)
+    # A non-qualifying prefix longer than the default window (20).
+    for i in range(25):
+        stack["store"].append_event(
+            kind="task.ready", entity_type="task", entity_id=f"noise-{i}",
+            project_id=project.project_id,
+        )
+    # The qualifying event arrives beyond that window.
+    _task_in_review(stack, project.project_id, title="late")
+    stub = ScriptedManagerAdapter()
+    # batch_event_limit=20 is the production value (registry max_batch_size);
+    # the constructor default (200) would hide the regression.
+    disp = _dispatcher(stack, stub, batch_event_limit=20)
+    # Each poll consumes at most one window of non-qualifying events; the
+    # qualifying event must be reached within a bounded number of polls.
+    invoked = False
+    for _ in range(6):
+        out = await disp.poll_once()
+        if out.invoked:
+            invoked = True
+            break
+    assert invoked, (
+        "manager stalled: qualifying event beyond the event window was never "
+        "reached (cursor stuck at %s)" % disp.get_cursor(project.project_id)
+    )
+    assert stub.call_count == 1

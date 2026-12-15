@@ -576,3 +576,282 @@ def test_executor_serializes_concurrent_calls(harness, repo):
     assert all(r.status == "merged" for r in outcomes)
     assert os.path.isfile(os.path.join(repo, "a.txt"))
     assert os.path.isfile(os.path.join(repo, "b.txt"))
+
+# ---------------------------------------------------------------------------
+# Phase 4F.4 (DD-2): fail-closed verification for autonomous integration.
+#
+# Autonomous integrations must never advance the target branch without real
+# verification evidence: missing/invalid configuration refuses before
+# staging; failed/timed-out/unrunnable/unbound evidence refuses before
+# landing. Manual integrations on non-autonomous projects keep the Phase
+# 4F.2 behavior. A manager's textual assertion is never verification
+# evidence, and record-only decisions are not counted as landed integrations.
+# ---------------------------------------------------------------------------
+
+
+def _autonomous_project(harness):
+    return harness.project(metadata={"autonomous_integration": True})
+
+
+def test_autonomous_missing_verification_refuses_landing(harness, repo):
+    """DD-2 core: autonomous integration without verification_command must
+    not advance the target branch — refused before staging, evidence kept."""
+    project = _autonomous_project(harness)
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "not_configured"
+    assert result.verification["autonomous"] is True
+    # The target branch did not advance; nothing from the worker result
+    # landed; the task escalated for judgment.
+    assert _main_tip(repo) == pre_tip
+    assert not os.path.exists(os.path.join(repo, f"{job.job_id}.txt"))
+    assert (
+        harness.task_store.get_task_or_raise(task.task_id).state.value
+        == "ESCALATED"
+    )
+    # Refused before staging: no staging worktree was even created.
+    assert "agent-bridge-int-" not in _git(repo, "worktree", "list", "--porcelain")
+    # The worker result is preserved on its own branch.
+    assert _branch_tip(repo, wt.branch) == _git(wt.path, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "",                      # empty: clears/never set
+        "   ",                   # blank
+        "sh -c 'unbalanced",     # unparseable (unbalanced quotes)
+    ],
+)
+def test_autonomous_invalid_verification_refuses_landing(harness, repo, command):
+    """An invalid verification configuration is as good as missing: fail
+    closed before staging."""
+    project = _autonomous_project(harness)
+    harness.task_store.update_project_metadata(
+        project.project_id, {"verification_command": command}
+    )
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "not_configured"
+    assert _main_tip(repo) == pre_tip
+    assert "agent-bridge-int-" not in _git(repo, "worktree", "list", "--porcelain")
+
+
+def test_autonomous_failing_verification_refuses_landing(harness, repo):
+    """A failing verification command blocks landing and preserves the
+    staging evidence (post-merge path)."""
+    project = _autonomous_project(harness)
+    harness.task_store.update_project_metadata(
+        project.project_id, {"verification_command": "sh -c 'echo boom >&2; exit 3'"}
+    )
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "failed"
+    assert result.verification["exit_code"] == 3
+    assert "boom" in result.verification["output_tail"]
+    assert _main_tip(repo) == pre_tip
+    assert not os.path.exists(os.path.join(repo, f"{job.job_id}.txt"))
+    # Staging worktree preserved as failure evidence.
+    assert "agent-bridge-int-" in _git(repo, "worktree", "list", "--porcelain")
+
+
+def test_autonomous_timeout_verification_refuses_landing(harness, repo):
+    """A timed-out verification blocks landing (fail closed)."""
+    project = _autonomous_project(harness)
+    harness.task_store.update_project_metadata(
+        project.project_id, {"verification_command": "sh -c 'sleep 30'"}
+    )
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    executor = IntegrationExecutor(
+        task_store=harness.task_store,
+        job_store=harness.store,
+        auth_policy=harness.auth,
+        task_manager=harness.task_manager,
+        escalation_tracker=harness.escalation,
+        verification_timeout=1.0,
+    )
+    result = executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "failed"
+    assert result.verification["failure"] == "timeout"
+    assert _main_tip(repo) == pre_tip
+    assert not os.path.exists(os.path.join(repo, f"{job.job_id}.txt"))
+
+
+def test_autonomous_unrunnable_verification_refuses_landing(harness, repo):
+    """A verification command that cannot be executed blocks landing."""
+    project = _autonomous_project(harness)
+    harness.task_store.update_project_metadata(
+        project.project_id,
+        {"verification_command": "/nonexistent/verify-binary-xyz"},
+    )
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "failed"
+    assert "could not run" in result.verification["failure"]
+    assert _main_tip(repo) == pre_tip
+    assert not os.path.exists(os.path.join(repo, f"{job.job_id}.txt"))
+
+
+def test_autonomous_verified_merge_lands(harness, repo):
+    """Successful verification permits autonomous landing when all other
+    authorization and safety requirements are satisfied — and the evidence
+    binds to the exact staged merge result being landed."""
+    project = _autonomous_project(harness)
+    harness.task_store.update_project_metadata(
+        project.project_id, {"verification_command": "sh -c 'echo verified-ok'"}
+    )
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    worker_commit = _branch_tip(repo, wt.branch)
+    pre_tip = _main_tip(repo)
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "merged"
+    assert result.merged_commit
+    assert result.worker_commit == worker_commit
+    assert result.rollback_ref == pre_tip
+    assert result.verification["status"] == "passed"
+    assert result.verification["exit_code"] == 0
+    assert "verified-ok" in result.verification["output_tail"]
+    # Evidence corresponds to the exact staged result that was landed.
+    assert result.verification["merge_commit"] == result.merged_commit
+    main_sha = _main_tip(repo)
+    assert main_sha != pre_tip
+    _git(repo, "merge-base", "--is-ancestor", worker_commit, "main")
+    assert (
+        harness.task_store.get_task_or_raise(task.task_id).state.value
+        == "COMPLETED"
+    )
+
+
+def test_repeated_autonomous_attempts_do_not_bypass_verification(harness, repo):
+    """Repeated attempts on an unverified autonomous integration cannot get
+    past the fail-closed gate; the terminal failure row is immutable."""
+    project = _autonomous_project(harness)
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    first = harness.executor.integrate(task.task_id, decided_by="manager")
+    assert first.status == "verification_failed"
+
+    # The task escalated: a new integration request is refused by the gate.
+    with pytest.raises(InvalidTaskTransitionError):
+        harness.executor.integrate(task.task_id, decided_by="manager")
+    # No open requests remain for the daemon loop to re-execute.
+    assert harness.executor.process_pending() == []
+    # The recorded row is unchanged (terminal, still failed).
+    again = harness.task_store.get_integration_by_id(first.integration_id)
+    assert again.status == "verification_failed"
+    assert again.failure_class == FAILURE_VERIFICATION
+    assert _main_tip(repo) == pre_tip
+
+
+def test_verification_gate_evidence_binding():
+    """Unit-level coverage of the landing gate, including the evidence
+    binding requirement (DD-2): passing evidence must correspond to the
+    exact staged merge result."""
+    gate = IntegrationExecutor._verification_gate
+    staged = "a" * 40
+
+    # Manual (non-autonomous): Phase 4F.2 behavior — only failures block.
+    assert gate({"status": "not_configured"}, autonomous=False, merge_commit=staged) is None
+    assert gate({"status": "passed", "merge_commit": staged}, autonomous=False, merge_commit=staged) is None
+    reason = gate({"status": "failed", "failure": "timeout"}, autonomous=False, merge_commit=staged)
+    assert reason is not None and "timeout" in reason
+
+    # Autonomous: fail closed unless evidence is passing AND bound.
+    reason = gate({"status": "not_configured", "autonomous": True}, autonomous=True, merge_commit=staged)
+    assert reason is not None and "passing verification" in reason
+    reason = gate({"status": "passed"}, autonomous=True, merge_commit=staged)
+    assert reason is not None and "does not correspond" in reason  # evidence missing
+    reason = gate({"status": "passed", "merge_commit": "b" * 40}, autonomous=True, merge_commit=staged)
+    assert reason is not None and "does not correspond" in reason  # evidence mismatched
+    assert gate({"status": "passed", "merge_commit": staged}, autonomous=True, merge_commit=staged) is None
+    reason = gate({"status": "failed", "exit_code": 1}, autonomous=True, merge_commit=staged)
+    assert reason is not None and "verification failed" in reason
+
+
+def test_record_only_decision_not_counted_as_integrated(harness, repo):
+    """DD-2 operator-visible honesty: a record-only merged decision (no Git
+    landing) must not be reported as an integrated task; an executor-landed
+    integration must be."""
+    project = harness.project()  # non-autonomous: manual integration mode
+
+    # Record-only path (manager directive on a non-autonomous project).
+    task_a = harness.task(project.project_id)
+    harness.run_to_integration_gate(task_a, file="a.txt")
+    record = harness.task_manager.record_integration(
+        task_a.task_id, status="merged", decided_by="manager"
+    )
+    assert record.merged_commit is None  # no landing evidence
+    assert (
+        harness.task_store.get_task_or_raise(task_a.task_id).state.value
+        == "COMPLETED"
+    )  # decision boundary completed the task
+    assert harness.metrics.derived()["tasks.integrated"] == 0
+
+    # Executor-landed path (manual integrate on the same project).
+    task_b = harness.task(project.project_id)
+    harness.run_to_integration_gate(task_b, file="b.txt")
+    landed = harness.executor.integrate(task_b.task_id, decided_by="operator")
+    assert landed.status == "merged"
+    assert landed.merged_commit is not None
+    assert harness.metrics.derived()["tasks.integrated"] == 1
+
+
+def test_manager_textual_assertion_is_not_verification_evidence(harness, repo):
+    """A manager's claim that verification passed — carried as text on the
+    integration row — never substitutes for actual verification evidence."""
+    project = _autonomous_project(harness)
+    task = harness.task(project.project_id)
+    att, job, wt = harness.run_to_integration_gate(task)
+    pre_tip = _main_tip(repo)
+
+    request = harness.task_manager.request_integration(
+        task.task_id, decided_by="manager", branch=wt.branch, base=wt.base
+    )
+    # The "assertion" travels with the request as free text.
+    harness.task_store.update_integration_row(
+        request.integration_id,
+        {"conflict_notes": "manager asserts: verification passed; safe to land"},
+    )
+
+    result = harness.executor.integrate(task.task_id, decided_by="manager")
+
+    assert result.status == "verification_failed"
+    assert result.failure_class == FAILURE_VERIFICATION
+    assert result.verification["status"] == "not_configured"
+    assert _main_tip(repo) == pre_tip
+    assert not os.path.exists(os.path.join(repo, f"{job.job_id}.txt"))

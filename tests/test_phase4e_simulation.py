@@ -242,7 +242,12 @@ async def test_cost_first_principal_loop(service):
     assert cost["remaining"]["invocations"] == 0  # the budget was never touched
 
     counters = service.bridge_metrics()
-    assert counters["tasks.integrated"] == 1
+    # Phase 4F.4 (DD-2): the simulation's integration is a record-only merged
+    # decision (merged_commit NULL — no executor landing), so it is
+    # deliberately NOT counted as an integrated task: a record-only directive
+    # is not evidence that code was landed. The decision itself remains
+    # durable in the integrations table and the event log.
+    assert counters["tasks.integrated"] == 0
     assert counters["milestones.accepted"] == 1
     assert counters["escalations.prepared"] == 1
     assert counters["escalations.resolved"] == 1
