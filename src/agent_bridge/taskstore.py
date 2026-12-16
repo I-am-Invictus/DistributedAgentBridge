@@ -217,14 +217,22 @@ class TaskStore:
     def update_milestone_status(self, milestone_id: str, status: str) -> Milestone:
         """Set a milestone's lifecycle status (Phase 4E acceptance gate).
         Raises :class:`KeyError` for an unknown milestone."""
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(
-                "UPDATE milestones SET status = ? WHERE milestone_id = ?",
-                (status, milestone_id),
+                """UPDATE milestones SET status = ? WHERE milestone_id = ?
+                   AND (? != 'done' OR (
+                       (required_deliverables IS NULL OR required_deliverables = '[]')
+                       AND (verification_requirements IS NULL OR verification_requirements = '[]')
+                       AND (acceptance_policy IS NULL OR acceptance_policy = 'manual')
+                   ))""",
+                (status, milestone_id, status),
             )
-            self._conn.commit()
             if cur.rowcount == 0:
-                raise KeyError(f"unknown milestone: {milestone_id}")
+                if self._conn.execute(
+                    "SELECT 1 FROM milestones WHERE milestone_id = ?", (milestone_id,)
+                ).fetchone() is None:
+                    raise KeyError(f"unknown milestone: {milestone_id}")
+                raise ValueError("milestone evidence gates are not yet implemented")
             row = self._conn.execute(
                 "SELECT * FROM milestones WHERE milestone_id = ?",
                 (milestone_id,),

@@ -90,3 +90,20 @@ can disclose cross-project dependency IDs, has no stable bounded pagination or
 consistent snapshot, and is not exposed through an authorized runtime API.
 Implement assignments and isolation first, then derive queues from them; do
 not present the prototype as an authoritative work queue.
+
+The legacy/V2 classification worker (`agent-bridge/job-45bbb01a9ffe`) was
+reviewed and not integrated. Its focused migration/classification/principal
+tests passed, but review found new milestones still routed through legacy
+creation, direct completed-V2 insertion, a rejected update leaving a write
+transaction open, and null/empty classifications potentially bypassing or
+disrupting the guard. It also does not provide an authenticated transition
+boundary. Its worktree is retained for reference.
+
+The direct legacy store status writer now atomically rejects `done` for
+declared evidence requirements, with a regression test that also verifies a
+second connection can write after rejection. This is a narrow backstop, not
+V2 classification, role authorization, or an acceptance gate. The full
+hermetic suite passed after this change. The existing runtime transport
+authenticates a shared bearer token (`runtime/transport.py`); it does not
+establish distinct authenticated engineering-role identities. A trustworthy
+identity binding must precede role-specific authorization.

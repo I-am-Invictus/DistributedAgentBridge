@@ -9,6 +9,8 @@ strictly additive — every new field has a safe default and no existing field o
 behavior changes.
 """
 
+import sqlite3
+
 import pytest
 
 from agent_bridge.jobs import JobManager
@@ -72,6 +74,17 @@ def test_milestone_requirements_fail_closed_until_gates_exist(tasks, project):
 def test_milestone_rejects_string_as_list(tasks, project):
     with pytest.raises(ValueError):
         tasks.create_milestone(project.project_id, "invalid", scope="schema")
+
+
+def test_direct_status_write_cannot_bypass_evidence_guard(tasks, project, task_store, tmp_path):
+    milestone = tasks.create_milestone(
+        project.project_id, "guarded", verification_requirements=["tests pass"]
+    )
+    with pytest.raises(ValueError, match="evidence gates"):
+        task_store.update_milestone_status(milestone.milestone_id, "done")
+    assert task_store.get_milestone(milestone.milestone_id).status == "draft"
+    with sqlite3.connect(tmp_path / "jobs.db", timeout=0.1) as other:
+        other.execute("UPDATE projects SET name = 'still writable' WHERE project_id = ?", (project.project_id,))
 
 
 # ------------------------------------------------------- create + round-trip
