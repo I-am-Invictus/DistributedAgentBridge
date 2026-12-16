@@ -826,6 +826,8 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
     if params.project_id is not None:
         authorize(principal, roles=frozenset({"product_owner", "chief_engineer", "engineering_manager", "worker", "runtime_service"}), project_id=params.project_id)
     rows = service.live.list(project_id=params.project_id, principal_id=params.principal_id, status=params.status, limit=params.limit)
+    if params.project_id is None and principal.role != "runtime_service":
+        rows = [row for row in rows if row.project_id in principal.projects]
     return V2ActivationListResponse(activations=[row.model_dump(mode="json") for row in rows], count=len(rows))
 
 

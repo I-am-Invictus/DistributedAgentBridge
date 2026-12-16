@@ -102,6 +102,7 @@ class ActivationCoordinator:
         )
         self._bindings: dict[str, tuple[LiveRoleBinding, V2OpenCodeAdapter]] = {}
         self._wake_task: Optional[asyncio.Task[None]] = None
+        self._wake_pending = False
         self._dispatch_lock = asyncio.Lock()
 
     def register_binding(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter) -> None:
@@ -167,7 +168,20 @@ class ActivationCoordinator:
             return activation
         try:
             handle = await adapter.create_session(bound)
-            self.ledger.mark_sending(activation.activation_id, session_id=handle.session_id)
+            try:
+                self.ledger.mark_sending(activation.activation_id, session_id=handle.session_id)
+            except ActivationConflict:
+                # Session creation does not issue inference. If a project or
+                # responsibility fence changed before the send-intention
+                # commit, retire the still-unarmed claim so it cannot strand
+                # capacity or be mistaken for a retryable prompt.
+                current = self.ledger.get_activation(activation.activation_id)
+                if current.status == STATUS_CLAIMED and self.lease.owns():
+                    return self.ledger.stop(
+                        activation.activation_id,
+                        outcome="dispatch fenced before delivery",
+                    )
+                return current
             # The file lease and SQLite transaction cannot be atomic. This
             # second read fences the physical HTTP request.
             if not self.lease.owns():
@@ -190,18 +204,22 @@ class ActivationCoordinator:
         """Apply one exact-session observation for R4/R5 result processing."""
         outcome = json.dumps({
             "state": observation.state.value,
-            "result": observation.result,
-            "diagnostic": observation.diagnostic,
-            "evidence": list(observation.evidence),
+            "result": observation.result[:6000] if observation.result else None,
+            "diagnostic": observation.diagnostic[:1200] if observation.diagnostic else None,
+            "evidence": [str(item)[:100] for item in observation.evidence[:40]],
             "usage": (observation.usage.__dict__ if observation.usage else None),
-        }, sort_keys=True)[:12000]
+        }, sort_keys=True)
         if observation.state is ExecutionState.SUCCEEDED:
-            return self.ledger.mark_completed(activation_id, outcome=outcome)
-        if observation.state is ExecutionState.FAILED:
-            return self.ledger.mark_failed(activation_id, outcome=outcome)
-        if observation.state is ExecutionState.CANCELLED:
-            return self.ledger.stop(activation_id, outcome=outcome)
-        return self.ledger.mark_ambiguous(activation_id, outcome=outcome)
+            result = self.ledger.mark_completed(activation_id, outcome=outcome)
+        elif observation.state is ExecutionState.FAILED:
+            result = self.ledger.mark_failed(activation_id, outcome=outcome)
+        elif observation.state is ExecutionState.CANCELLED:
+            result = self.ledger.stop(activation_id, outcome=outcome)
+        else:
+            result = self.ledger.mark_ambiguous(activation_id, outcome=outcome)
+        if result.status in {STATUS_COMPLETED, STATUS_FAILED, STATUS_STOPPED}:
+            self.wakeup()
+        return result
 
     async def stop(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
         async with self._dispatch_lock:
@@ -246,6 +264,7 @@ class ActivationCoordinator:
 
     def wakeup(self) -> None:
         if self._wake_task is not None and not self._wake_task.done():
+            self._wake_pending = True
             return
         try:
             loop = asyncio.get_running_loop()
@@ -254,42 +273,60 @@ class ActivationCoordinator:
         self._wake_task = loop.create_task(self.scan_and_dispatch())
 
     async def scan_and_dispatch(self) -> None:
-        async with self._dispatch_lock:
-            rows = self.service.store.connection.execute(
-                "SELECT responsibility_id, project_id, owner_id, owner_role, revision "
-                "FROM engineering_responsibilities WHERE state IN ('assigned','acknowledged') "
-                "ORDER BY created_at, responsibility_id LIMIT 200"
-            ).fetchall()
-            for row in rows:
-                item = self._bindings.get(row["owner_id"])
-                if item is None or item[0].role != row["owner_role"]:
-                    continue
-                existing = self.ledger.find_by_origin(row["project_id"], _ROLE_SLOT.get(row["owner_role"], ""), row["responsibility_id"], row["revision"])
-                if existing is not None:
-                    continue
-                principal = self.service.organization._principals.get(row["owner_id"])
-                if principal is None:
-                    continue
-                try:
-                    context = self.service.organization.role_context(
-                        principal,
-                        org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
-                    )
-                    if hasattr(context, "model_dump"):
-                        context = context.model_dump(mode="json")
-                    instruction = json.dumps({"responsibility": context, "directive": "execute the assigned responsibility"}, sort_keys=True, separators=(",", ":"))
-                    await self._claim_and_dispatch(item[0], item[1], project_id=row["project_id"],
-                                                   origin_id=row["responsibility_id"], origin_revision=row["revision"],
-                                                   instruction=instruction, responsibility_id=row["responsibility_id"],
-                                                   expected_revision=row["revision"])
-                except (ActivationConflict, PermissionError, KeyError, ValueError):
-                    continue
+        try:
+            async with self._dispatch_lock:
+                rows = self.service.store.connection.execute(
+                    "SELECT responsibility_id, project_id, owner_id, owner_role, revision "
+                    "FROM engineering_responsibilities WHERE state IN ('assigned','acknowledged') "
+                    "ORDER BY created_at, responsibility_id LIMIT 200"
+                ).fetchall()
+                for row in rows:
+                    item = self._bindings.get(row["owner_id"])
+                    if item is None or item[0].role != row["owner_role"]:
+                        continue
+                    existing = self.ledger.find_by_origin(row["project_id"], _ROLE_SLOT.get(row["owner_role"], ""), row["responsibility_id"], row["revision"])
+                    if existing is not None:
+                        continue
+                    principal = self.service.organization._principals.get(row["owner_id"])
+                    if principal is None:
+                        continue
+                    try:
+                        context = self.service.organization.role_context(
+                            principal,
+                            org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
+                        )
+                        if hasattr(context, "model_dump"):
+                            context = context.model_dump(mode="json")
+                        instruction = json.dumps({"responsibility": context, "directive": "execute the assigned responsibility"}, sort_keys=True, separators=(",", ":"))
+                        await self._claim_and_dispatch(item[0], item[1], project_id=row["project_id"],
+                                                       origin_id=row["responsibility_id"], origin_revision=row["revision"],
+                                                       instruction=instruction, responsibility_id=row["responsibility_id"],
+                                                       expected_revision=row["revision"])
+                    except (ActivationConflict, PermissionError, KeyError, ValueError):
+                        continue
+        finally:
+            current = asyncio.current_task()
+            if self._wake_task is current:
+                self._wake_task = None
+            if self._wake_pending:
+                self._wake_pending = False
+                self.wakeup()
 
     async def startup_recovery(self) -> None:
         """Observe persisted sessions; never create a replacement session."""
         for activation in self.ledger.list_unresolved(limit=500):
             item = self._bindings.get(activation.principal_id)
-            if item is None or not activation.session_id:
+            if not activation.session_id:
+                # A claimed activation has not persisted a send intention, so
+                # no prompt could have been issued. Retire it after restart
+                # rather than letting its origin permanently block scheduling.
+                if activation.status == STATUS_CLAIMED and self.lease.owns():
+                    try:
+                        self.ledger.stop(activation.activation_id, outcome="unarmed claim recovered at startup")
+                    except ActivationConflict:
+                        pass
+                continue
+            if item is None:
                 continue
             binding, adapter = item
             try:
