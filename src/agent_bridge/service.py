@@ -166,6 +166,9 @@ class BridgeService:
         #: Phase 4B durable task layer (additive; direct-mode jobs without a
         #: task_id are unaffected).
         self._task_store = TaskStore(self._store)
+        from .organization_live import ActivationCoordinator
+        self._live = ActivationCoordinator(self)
+        self.organization.set_commit_hook(lambda _project_id: self._live.wakeup())
         self._tasks = TaskManager(self._task_store, self._manager)
         #: Phase 4D: cost-first telemetry counters (shares the JobStore
         #: connection/lock; additive to the existing event log).
@@ -305,6 +308,14 @@ class BridgeService:
     @property
     def config(self) -> BridgeConfig:
         return self._config
+
+    @property
+    def live(self) -> ActivationCoordinator:
+        return self._live
+
+    def register_live_binding(self, binding: Any, adapter: Any) -> None:
+        """Register an operator-configured V2 role binding for this runtime."""
+        self._live.register_binding(binding, adapter)
 
     @property
     def integration_executor(self) -> IntegrationExecutor:
@@ -1000,6 +1011,7 @@ class BridgeService:
                 pass
             self._lease_task = None
         self._release_lease()
+        await self._live.shutdown()
         await self._scheduler.shutdown()
         self._store.close()
 

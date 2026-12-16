@@ -378,6 +378,28 @@ class DaemonClient:
         data = await self._rpc("telemetry_snapshot", filters)
         return data if isinstance(data, dict) else {}
 
+    async def v2_start_chief_turn(self, project_id: str, request_id: str,
+                                  instruction: str) -> dict[str, Any]:
+        return await self._rpc("v2_start_chief_turn", {
+            "project_id": project_id, "request_id": request_id,
+            "instruction": instruction,
+        })
+
+    async def v2_activation_status(self, activation_id: str) -> dict[str, Any]:
+        return await self._rpc("v2_activation_status", {"activation_id": activation_id})
+
+    async def v2_activation_list(self, **filters: Any) -> dict[str, Any]:
+        return await self._rpc("v2_activation_list", filters)
+
+    async def v2_stop_activation(self, activation_id: str) -> dict[str, Any]:
+        return await self._rpc("v2_stop_activation", {"activation_id": activation_id})
+
+    async def v2_set_activation_enabled(self, project_id: str, enabled: bool) -> Project:
+        data = await self._rpc("v2_set_activation_enabled", {
+            "project_id": project_id, "enabled": enabled,
+        })
+        return Project.model_validate(data)
+
     async def create_project(self, name: str, repo_path: str) -> Project:
         data = await self._rpc(
             "project_create", {"name": name, "repo_path": repo_path}

@@ -1,0 +1,317 @@
+"""Runtime-owned V2 activation scheduling and execution.
+
+This module is intentionally an orchestration boundary.  Durable
+responsibilities remain authoritative; the activation ledger records attempts,
+and the OpenCode adapter is the only component that performs network I/O.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from .adapters.v2_opencode import (
+    ExecutionBinding,
+    ExecutionObservation,
+    ExecutionState,
+    V2OpenCodeAdapter,
+)
+from .organization_activation import (
+    ACTIVATION_OPT_IN_KEY,
+    Activation,
+    ActivationConflict,
+    ActivationLedger,
+    SLOT_KIND_CHIEF_TURN,
+    SLOT_KIND_MANAGER_TURN,
+    SLOT_KIND_WORKER_TURN,
+    STATUS_AMBIGUOUS,
+    STATUS_CLAIMED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_SENDING,
+    STATUS_STOPPED,
+    canonical_digest,
+)
+from .runtime.identity import EngineeringPrincipal, authorize
+from . import organization as org
+
+logger = logging.getLogger(__name__)
+
+_ROLE_SLOT = {
+    "chief_engineer": SLOT_KIND_CHIEF_TURN,
+    "engineering_manager": SLOT_KIND_MANAGER_TURN,
+    "worker": SLOT_KIND_WORKER_TURN,
+}
+_TERMINAL_OBSERVATIONS = {
+    ExecutionState.SUCCEEDED,
+    ExecutionState.FAILED,
+    ExecutionState.CANCELLED,
+}
+
+
+class ServiceLeaseGuard:
+    """Adapt BridgeService's uncached lease check to the R1 contract."""
+
+    def __init__(self, service: Any) -> None:
+        self._service = service
+
+    @property
+    def generation(self) -> str:
+        return str(getattr(self._service, "_lease_id", "") or "unleased")
+
+    def owns(self) -> bool:
+        try:
+            if getattr(self._service, "_daemon_owned", False):
+                return False
+            if getattr(self._service, "_is_owner", False):
+                return bool(self._service._check_ownership())
+            # Embedded services are deliberately allowed to use deterministic
+            # tests and explicit callers without a file lease.
+            return not bool(getattr(self._service, "_read_only_peer", False))
+        except Exception:
+            return False
+
+
+@dataclass(frozen=True)
+class LiveRoleBinding:
+    """Server-owned role binding; no endpoint/model comes from a request."""
+
+    principal_id: str
+    role: str
+    endpoint_key: str
+    working_directory: str
+    capabilities: frozenset[str]
+    context_budget: int = 12000
+
+
+class ActivationCoordinator:
+    """Claim, dispatch, observe, and reconcile V2 activation slots."""
+
+    def __init__(self, service: Any, *, max_active_per_project: int = 4,
+                 max_active_per_principal: int = 2) -> None:
+        self.service = service
+        self.lease = ServiceLeaseGuard(service)
+        self.ledger = ActivationLedger(
+            service.store,
+            lease=self.lease,
+            max_active_per_project=max_active_per_project,
+            max_active_per_principal=max_active_per_principal,
+        )
+        self._bindings: dict[str, tuple[LiveRoleBinding, V2OpenCodeAdapter]] = {}
+        self._wake_task: Optional[asyncio.Task[None]] = None
+        self._dispatch_lock = asyncio.Lock()
+
+    def register_binding(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter) -> None:
+        if binding.role not in _ROLE_SLOT:
+            raise ValueError(f"unsupported live role: {binding.role}")
+        self._bindings[binding.principal_id] = (binding, adapter)
+
+    def _binding(self, principal_id: str, role: str) -> tuple[LiveRoleBinding, V2OpenCodeAdapter]:
+        item = self._bindings.get(principal_id)
+        if item is None or item[0].role != role:
+            raise ActivationConflict("no authorized execution binding for role principal")
+        return item
+
+    @staticmethod
+    def _authorize(principal: EngineeringPrincipal, *, roles: frozenset[str], project_id: str) -> None:
+        authorize(principal, roles=roles, project_id=project_id)
+
+    def _instruction(self, principal: EngineeringPrincipal, project_id: str,
+                     text: str, responsibility_id: str | None = None) -> str:
+        if not isinstance(text, str) or not text.strip() or len(text) > 12000:
+            raise ValueError("instruction must be bounded non-empty text")
+        context = {
+            "project_id": project_id,
+            "principal_id": principal.principal_id,
+            "role": principal.role,
+            "responsibility_id": responsibility_id,
+            "instruction": text.strip(),
+        }
+        return json.dumps(context, sort_keys=True, separators=(",", ":"))
+
+    async def start_chief_turn(self, principal: EngineeringPrincipal, *, project_id: str,
+                               request_id: str, instruction: str) -> Activation:
+        self._authorize(principal, roles=frozenset({"chief_engineer"}), project_id=project_id)
+        if not request_id or len(request_id) > 128:
+            raise ValueError("request_id must be a bounded non-empty identifier")
+        binding, adapter = self._binding(principal.principal_id, principal.role)
+        exact = self._instruction(principal, project_id, instruction)
+        async with self._dispatch_lock:
+            return await self._claim_and_dispatch(
+                binding, adapter, project_id=project_id, origin_id=request_id,
+                origin_revision=0, instruction=exact,
+            )
+
+    async def _claim_and_dispatch(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter,
+                                  *, project_id: str, origin_id: str, origin_revision: int,
+                                  instruction: str, responsibility_id: str | None = None,
+                                  expected_revision: int | None = None) -> Activation:
+        bound = adapter.bind(
+            principal_id=binding.principal_id, role=binding.role,
+            endpoint_key=binding.endpoint_key, working_directory=binding.working_directory,
+            capabilities=binding.capabilities, context_budget=binding.context_budget,
+        )
+        digest = canonical_digest({"instruction": instruction})
+        activation = self.ledger.claim(
+            project_id=project_id, slot_kind=_ROLE_SLOT[binding.role],
+            origin_id=origin_id, origin_revision=origin_revision,
+            principal_id=binding.principal_id, role=binding.role,
+            context_digest=digest, endpoint_key=bound.endpoint_key, model=bound.model,
+            responsibility_id=responsibility_id,
+            expected_responsibility_revision=expected_revision,
+        )
+        if activation.status != STATUS_CLAIMED:
+            return activation
+        try:
+            handle = await adapter.create_session(bound)
+            self.ledger.mark_sending(activation.activation_id, session_id=handle.session_id)
+            # The file lease and SQLite transaction cannot be atomic. This
+            # second read fences the physical HTTP request.
+            if not self.lease.owns():
+                return self.ledger.mark_ambiguous(activation.activation_id, outcome="lease lost before delivery")
+            observation = await adapter.deliver(handle, instruction)
+            if observation.state is ExecutionState.DELIVERY_AMBIGUOUS:
+                return self.ledger.mark_ambiguous(activation.activation_id, outcome=observation.diagnostic)
+            observation = await adapter.observe_until_terminal(handle)
+            return self.process_execution_result(activation.activation_id, observation)
+        except ActivationConflict:
+            raise
+        except Exception as exc:
+            logger.exception("activation dispatch failed; preserving uncertainty")
+            try:
+                return self.ledger.mark_ambiguous(activation.activation_id, outcome=str(exc)[:1200])
+            except ActivationConflict:
+                return self.ledger.get_activation(activation.activation_id)
+
+    def process_execution_result(self, activation_id: str, observation: ExecutionObservation) -> Activation:
+        """Apply one exact-session observation for R4/R5 result processing."""
+        outcome = json.dumps({
+            "state": observation.state.value,
+            "result": observation.result,
+            "diagnostic": observation.diagnostic,
+            "evidence": list(observation.evidence),
+            "usage": (observation.usage.__dict__ if observation.usage else None),
+        }, sort_keys=True)[:12000]
+        if observation.state is ExecutionState.SUCCEEDED:
+            return self.ledger.mark_completed(activation_id, outcome=outcome)
+        if observation.state is ExecutionState.FAILED:
+            return self.ledger.mark_failed(activation_id, outcome=outcome)
+        if observation.state is ExecutionState.CANCELLED:
+            return self.ledger.stop(activation_id, outcome=outcome)
+        return self.ledger.mark_ambiguous(activation_id, outcome=outcome)
+
+    async def stop(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
+        async with self._dispatch_lock:
+            return await self._stop_unlocked(principal, activation_id)
+
+    async def _stop_unlocked(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
+        activation = self.ledger.get_activation(activation_id)
+        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
+        if principal.role == "product_owner" and activation.project_id not in principal.projects:
+            raise PermissionError("principal is not authorized for this project")
+        item = self._bindings.get(activation.principal_id)
+        if item and activation.session_id and activation.status in {STATUS_CLAIMED, STATUS_SENDING, STATUS_AMBIGUOUS}:
+            binding, adapter = item
+            bound = adapter.bind(principal_id=binding.principal_id, role=binding.role,
+                                 endpoint_key=binding.endpoint_key, working_directory=binding.working_directory,
+                                 capabilities=binding.capabilities, context_budget=binding.context_budget)
+            handle = adapter.observe_existing(bound, activation.session_id)
+            observed = await adapter.cancel(handle)
+            if observed.state is ExecutionState.CANCELLED:
+                return self.ledger.stop(activation_id, outcome="confirmed cancellation")
+            return self.ledger.mark_ambiguous(activation_id, outcome="cancellation uncertain")
+        return self.ledger.stop(activation_id, outcome="operator stop before session")
+
+    def status(self, activation_id: str) -> Activation:
+        return self.ledger.get_activation(activation_id)
+
+    def list(self, **filters: Any) -> list[Activation]:
+        return self.ledger.list_activations(**filters)
+
+    def set_activation_enabled(self, principal: EngineeringPrincipal, project_id: str, enabled: bool) -> Any:
+        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=project_id)
+        project = self.service.task_store.update_project_metadata(
+            project_id, {ACTIVATION_OPT_IN_KEY: bool(enabled)}
+        )
+        if project is None:
+            raise ValueError(f"unknown project: {project_id}")
+        self.service.store.append_event(kind="v2.activation_enabled", entity_type="project",
+                                        entity_id=project_id, payload={"enabled": bool(enabled), "principal_id": principal.principal_id})
+        if enabled:
+            self.wakeup()
+        return project
+
+    def wakeup(self) -> None:
+        if self._wake_task is not None and not self._wake_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._wake_task = loop.create_task(self.scan_and_dispatch())
+
+    async def scan_and_dispatch(self) -> None:
+        async with self._dispatch_lock:
+            rows = self.service.store.connection.execute(
+                "SELECT responsibility_id, project_id, owner_id, owner_role, revision "
+                "FROM engineering_responsibilities WHERE state IN ('assigned','acknowledged') "
+                "ORDER BY created_at, responsibility_id LIMIT 200"
+            ).fetchall()
+            for row in rows:
+                item = self._bindings.get(row["owner_id"])
+                if item is None or item[0].role != row["owner_role"]:
+                    continue
+                existing = self.ledger.find_by_origin(row["project_id"], _ROLE_SLOT.get(row["owner_role"], ""), row["responsibility_id"], row["revision"])
+                if existing is not None:
+                    continue
+                principal = self.service.organization._principals.get(row["owner_id"])
+                if principal is None:
+                    continue
+                try:
+                    context = self.service.organization.role_context(
+                        principal,
+                        org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
+                    )
+                    if hasattr(context, "model_dump"):
+                        context = context.model_dump(mode="json")
+                    instruction = json.dumps({"responsibility": context, "directive": "execute the assigned responsibility"}, sort_keys=True, separators=(",", ":"))
+                    await self._claim_and_dispatch(item[0], item[1], project_id=row["project_id"],
+                                                   origin_id=row["responsibility_id"], origin_revision=row["revision"],
+                                                   instruction=instruction, responsibility_id=row["responsibility_id"],
+                                                   expected_revision=row["revision"])
+                except (ActivationConflict, PermissionError, KeyError, ValueError):
+                    continue
+
+    async def startup_recovery(self) -> None:
+        """Observe persisted sessions; never create a replacement session."""
+        for activation in self.ledger.list_unresolved(limit=500):
+            item = self._bindings.get(activation.principal_id)
+            if item is None or not activation.session_id:
+                continue
+            binding, adapter = item
+            try:
+                bound = adapter.bind(principal_id=binding.principal_id, role=binding.role,
+                                     endpoint_key=binding.endpoint_key, working_directory=binding.working_directory,
+                                     capabilities=binding.capabilities, context_budget=binding.context_budget)
+                handle = adapter.observe_existing(bound, activation.session_id)
+                observation = await adapter.retrieve_result(handle)
+                if observation.state in _TERMINAL_OBSERVATIONS:
+                    try:
+                        self.process_execution_result(activation.activation_id, observation)
+                    except ActivationConflict:
+                        logger.info("stale activation result retained: %s", activation.activation_id)
+            except Exception:
+                logger.exception("could not observe persisted activation %s", activation.activation_id)
+
+    async def shutdown(self) -> None:
+        if self._wake_task is not None and not self._wake_task.done():
+            self._wake_task.cancel()
+            try:
+                await self._wake_task
+            except asyncio.CancelledError:
+                pass
+        for _, adapter in self._bindings.values():
+            await adapter.shutdown()
