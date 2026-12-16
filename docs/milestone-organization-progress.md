@@ -1,0 +1,40 @@
+# Milestone Organization Implementation Progress
+
+Status: in progress. No production migration or deployment has been performed.
+
+## Development baselines
+
+* Runtime V2: `feature/milestone-v2`, worktree `/tmp/opencode/dab-milestone-v2`,
+  based on `main` at `58f30dc`. The original runtime checkout has unrelated
+  uncommitted work and an earlier copy of the ownership guard; it is preserved.
+* Dashboard: `feature/engineering-control-center`, worktree
+  `/home/nmc220/code/DistributedAgentBridge-dashboard`, based on `38841b7`.
+  This branch diverges from runtime `main`; do not merge them implicitly.
+* Deployment worktrees are not proof of the running revision. Running
+  revisions and production database identity remain unverified.
+
+## Independently verified safeguards
+
+* Runtime `694c032` rejects nonexistent or cross-project milestone task
+  associations and preserves legacy null associations. The task, principal
+  workflow and manager lifecycle suites passed (55 tests) in the isolated
+  worktree using `PYTHONPATH=src`. This is not the full Phase A domain model.
+* Dashboard `34597fc` binds Chief Engineer prompts to the selected project's
+  existing session association. Dashboard backend tests passed.
+* Dashboard `5d4c9da` records an unknown outcome before external prompt
+  delivery, reports partial stop outcomes, and upgrades the service-worker
+  shell cache. The focused dashboard/backend/browser run passed 36 tests;
+  service-worker unit tests passed 4. Prompt safety is at-most-once per
+  idempotency key, not exactly-once external delivery. The dashboard and
+  runtime branches were pushed; neither change has been deployed or manually
+  accepted. Full dashboard suite and deployed-browser upgrade remain unverified.
+
+## Remaining
+
+Session-history race handling and browser acceptance are still required.
+Complete the Phase A migration and lifecycle, then workflow, communications,
+UI, acceptance, progression and the isolated end-to-end phases in
+`milestone-organization-design.md`. Record per-principle cost-first evidence
+for each completed phase. Do not treat a recorded merge as verified landing,
+or assign historical data fabricated milestones or acceptance evidence.
+Production migration and coordinated deployment require separate approval.
