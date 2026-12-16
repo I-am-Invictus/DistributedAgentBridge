@@ -533,9 +533,16 @@ class DashboardState:
             raise RuntimeErrorState("invalid_request: prompt must contain 1 to 20,000 characters")
         client, _ = self._authorized_session("chief_engineer", project_id, session_id)
         self._authorized_model(client, model)
-        client.prompt(session_id, text, model)
-        response = {"accepted": True, "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
-        self.operator_store.save_request(request_id, "prompt_chief_session", body, response, now_value)
+        unknown = {"accepted": False, "delivery": "unknown", "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
+        if not self.operator_store.claim_prompt(request_id, body, unknown, now_value):
+            return self.operator_store.request(request_id, "prompt_chief_session", body, now_value)
+        try:
+            client.prompt(session_id, text, model)
+            response = {"accepted": True, "delivery": "accepted", "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
+            self.operator_store.complete_prompt(request_id, response)
+        except Exception:
+            LOG.exception("Prompt delivery outcome unknown for request %s", request_id)
+            return unknown
         self.operator_store.audit("prompt_chief_session", project_id, session_id, request_id, "prompt accepted", now_value)
         return response
 
@@ -583,22 +590,63 @@ class DashboardState:
                 raise RuntimeErrorState("runtime_unavailable: project suspension requires the runtime")
             self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": True, "reason": "operator stop all agents"})
             stopped = []
+            errors = []
+            partial = False
+            bound_sessions = self.operator_store.sessions_for_project(project_id)
             for role, client in self.session_clients.items():
-                for session in client.list_sessions():
-                    if session.get("project_id") != project_id and session["id"] not in self.operator_store.sessions_for_project(project_id):
+                try:
+                    sessions = client.list_sessions()
+                except Exception as exc:
+                    errors.append({"operation": "list_sessions", "role": role, "error": str(exc)[:300]})
+                    partial = True
+                    continue
+                for session in sessions:
+                    if session.get("project_id") != project_id and session["id"] not in bound_sessions:
                         continue
-                    client.abort(session["id"])
-                    stopped.append({"role": role, "session_id": session["id"], "outcome": "stop_requested"})
+                    item = {"role": role, "session_id": session["id"]}
+                    try:
+                        acknowledged = client.abort(session["id"])
+                        item["outcome"] = "stop_requested" if acknowledged else "stop_unconfirmed"
+                        if not acknowledged:
+                            partial = True
+                    except Exception as exc:
+                        item.update(outcome="stop_failed", error=str(exc)[:300])
+                        partial = True
+                    stopped.append(item)
             cancelled = []
-            task_payload = self.runtime.rpc("task_list", {"project_id": project_id, "limit": 200})
-            tasks = (task_payload.get("result", task_payload) or {}).get("tasks", [])
+            task_results = []
+            try:
+                task_payload = self.runtime.rpc("task_list", {"project_id": project_id, "limit": 200})
+                tasks = (task_payload.get("result", task_payload) or {}).get("tasks", [])
+                if len(tasks) >= 200:
+                    errors.append({"operation": "task_list", "error": "task list may be truncated at 200 entries"})
+                    partial = True
+            except Exception as exc:
+                errors.append({"operation": "task_list", "error": str(exc)[:300]})
+                partial = True
+                tasks = []
             for task in tasks:
                 if task.get("state") in {"QUEUED", "RUNNING", "CANCEL_REQUESTED"}:
-                    self.runtime.mutate("task_cancel", {"task_id": task["task_id"], "reason": "operator stopped project"})
-                    cancelled.append(task["task_id"])
-            response = {"accepted": True, "outcome": "stop_requested", **body, "sessions": stopped, "tasks_cancelled": cancelled}
+                    item = {"task_id": task["task_id"]}
+                    try:
+                        result = self.runtime.mutate("task_cancel", {"task_id": task["task_id"], "reason": "operator stopped project"})
+                        state = (result.get("result", result) or {}).get("state")
+                        if state == "CANCELLED":
+                            item["outcome"] = "cancelled"
+                            cancelled.append(task["task_id"])
+                        elif state == "CANCEL_REQUESTED":
+                            item["outcome"] = "cancel_requested"
+                        else:
+                            item["outcome"] = "cancel_unconfirmed"
+                            partial = True
+                    except Exception as exc:
+                        item.update(outcome="cancel_failed", error=str(exc)[:300])
+                        partial = True
+                    task_results.append(item)
+            outcome = "partial_failure" if partial else "stop_requested"
+            response = {"accepted": True, "outcome": outcome, **body, "sessions": stopped, "tasks_cancelled": cancelled, "tasks": task_results, "errors": errors}
             self.operator_store.save_request(request_id, "stop_project", body, response, now_value)
-            self.operator_store.audit("stop_project", project_id, None, request_id, "stop_requested", now_value)
+            self.operator_store.audit("stop_project", project_id, None, request_id, outcome, now_value)
             return response
 
     def resume_project(self, project_id: str, request_id: str, now_value: str) -> dict[str, Any]:

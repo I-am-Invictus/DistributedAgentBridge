@@ -70,22 +70,30 @@
     const text = input.value;
     if (!text.trim()) { status.textContent = "Enter a prompt first."; input.focus(); return; }
     if (text.length > 20000) { status.textContent = "Prompt is limited to 20,000 characters. Your draft was preserved."; input.focus(); return; }
+    const uncertaintyKey = `ecc:prompt-uncertain:${project}`;
+    try {
+      if (localStorage.getItem(uncertaintyKey) && !window.confirm("A previous instruction may have been delivered. Check the session before sending again. Send anyway?")) return;
+    } catch (_) { status.textContent = "Cannot safely track delivery uncertainty. Enable browser storage before sending."; return; }
     status.textContent = "Submitting...";
     composer.querySelector("button").disabled = true;
     const draft = { text, project, model };
     writeDraft(project, session, draft);
     fetch("/api/session-mutation-token", { credentials: "same-origin" }).then(r => r.json()).then(token => {
       const headers = { "Content-Type": "application/json", "X-CSRF-Token": token.csrf_token, "Idempotency-Key": makeKey() };
-      if (session) return fetch("/api/chief-engineer/prompt", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ session_id: session, project_id: project, model, text }) });
+      if (session) { localStorage.setItem(uncertaintyKey, session); return fetch("/api/chief-engineer/prompt", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ session_id: session, project_id: project, model, text }) }); }
       return fetch("/api/chief-engineer/session", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ project_id: project, model }) }).then(async response => {
         if (!response.ok) return response;
         const created = await response.clone().json();
         composer.dataset.session = created.session?.id || "";
         headers["Idempotency-Key"] = makeKey();
+        localStorage.setItem(uncertaintyKey, composer.dataset.session);
         return fetch("/api/chief-engineer/prompt", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ session_id: composer.dataset.session, project_id: project, model, text }) });
       });
     }).then(async response => {
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error?.message || "Submission failed");
+      const result = await response.json();
+      if (result.accepted !== true) throw new Error("Delivery is unknown; the instruction may have been delivered. Check the session before sending again");
+      localStorage.removeItem(uncertaintyKey);
       clearDraft(project, session);
       input.value = "";
       status.textContent = "Accepted by the dashboard.";
@@ -93,7 +101,7 @@
       input.focus();
       if (window.loadSessionOverview) window.loadSessionOverview();
     }).catch(error => {
-      status.textContent = `${error.message || "Submission failed"}. Draft preserved.`;
+      status.textContent = `${error.message || "Submission failed"}. Delivery may be unknown; check the session before sending again. Draft preserved.`;
       composer.querySelector("button").disabled = false;
       input.focus();
     });

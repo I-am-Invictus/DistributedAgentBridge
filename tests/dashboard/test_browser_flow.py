@@ -274,6 +274,36 @@ def test_session_creation_and_prompt_are_single_submission_and_failures_keep_dra
         browser.close()
 
 
+def test_project_prompt_unknown_requires_explicit_confirmation_after_reload(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "idle", "models": [{"id": "openai/test", "name": "Test"}], "default_model": "openai/test", "sessions": []}]}
+        calls = []
+        page.route("**/api/session-overview*", lambda route: route.fulfill(json=overview))
+        page.route("**/api/chief-engineer/session", lambda route: route.fulfill(json={"accepted": True, "session": {"id": "session"}}))
+        page.route("**/api/chief-engineer/prompt", lambda route: (calls.append(1), route.fulfill(json={"accepted": False, "delivery": "unknown"})))
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="projects"]').click()
+        page.locator("[data-project-open]").first.click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator("#project-prompt").fill("Do not duplicate")
+        page.locator("#project-start").click()
+        page.wait_for_function("document.querySelector('#project-status')?.textContent.includes('unknown')")
+        assert len(calls) == 1
+        page.reload()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator("#project-prompt").fill("Do not duplicate")
+        page.on("dialog", lambda dialog: dialog.dismiss())
+        page.locator("#project-start").click()
+        assert len(calls) == 1
+        browser.close()
+
+
 def test_project_workspace_and_jobs_events_are_project_scoped(dashboard_url):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()

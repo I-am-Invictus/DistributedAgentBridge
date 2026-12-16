@@ -80,6 +80,25 @@ class OperatorSessionStore:
             self.connection.execute("INSERT INTO operator_requests VALUES (?, ?, ?, ?, ?)", (key, action, digest, json.dumps(response, separators=(",", ":")), now))
             self.connection.commit()
 
+    def claim_prompt(self, key: str, body: dict[str, Any], unknown: dict[str, Any], now: str) -> bool:
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self.lock:
+            cursor = self.connection.execute(
+                "INSERT OR IGNORE INTO operator_requests VALUES (?, ?, ?, ?, ?)",
+                (key, "prompt_chief_session", digest, json.dumps(unknown, separators=(",", ":")), now),
+            )
+            self.connection.commit()
+            return cursor.rowcount == 1
+
+    def complete_prompt(self, key: str, response: dict[str, Any]) -> None:
+        with self.lock:
+            try:
+                self.connection.execute("UPDATE operator_requests SET response_json=? WHERE idempotency_key=?", (json.dumps(response, separators=(",", ":")), key))
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
+
     def save_session(self, role: str, project_id: str, directory: str, model: str, session_id: str, now: str) -> None:
         with self.lock:
             self.connection.execute("INSERT INTO operator_sessions (role, project_id, directory, model, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?)", (role, project_id, directory, model, session_id, now))

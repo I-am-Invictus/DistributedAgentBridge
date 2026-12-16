@@ -193,6 +193,73 @@ def test_chief_prompt_requires_session_project_association(tmp_path):
     assert client.prompts == [("stored", "hello", "provider/model"), ("reported", "hello", "provider/model")]
 
 
+def test_prompt_uncertainty_survives_failure_and_restart(tmp_path):
+    class Client:
+        calls = 0
+
+        def list_sessions(self):
+            return [{"id": "session", "project_id": "project"}]
+
+        def available_models(self):
+            return [{"id": "provider/model"}]
+
+        def prompt(self, *args):
+            self.calls += 1
+            raise TimeoutError("response lost after delivery")
+
+    config = {"_chief_projects": [{"project_id": "project", "directory": str(tmp_path)}], "_operator_db": str(tmp_path / "operator.db")}
+    client = Client()
+    state = DashboardState("live", None, session_config=config)
+    state.session_clients["chief_engineer"] = client
+    args = ("session", "project", "provider/model", "hello", "key", "now")
+    result = state.prompt_chief_session(*args)
+    assert result["delivery"] == "unknown"
+    restarted = DashboardState("live", None, session_config=config)
+    restarted.session_clients["chief_engineer"] = client
+    assert restarted.prompt_chief_session(*args) == result
+    assert client.calls == 1
+    with __import__("pytest").raises(ValueError, match="different request"):
+        restarted.prompt_chief_session("session", "project", "provider/model", "changed", "key", "now")
+
+
+def test_prompt_result_persistence_failure_does_not_resend(tmp_path, monkeypatch):
+    class Client:
+        calls = 0
+
+        def list_sessions(self):
+            return [{"id": "session", "project_id": "project"}]
+
+        def available_models(self):
+            return [{"id": "provider/model"}]
+
+        def prompt(self, *args):
+            self.calls += 1
+
+    config = {"_chief_projects": [{"project_id": "project", "directory": str(tmp_path)}], "_operator_db": str(tmp_path / "operator.db")}
+    state = DashboardState("live", None, session_config=config)
+    client = Client()
+    state.session_clients["chief_engineer"] = client
+    monkeypatch.setattr(state.operator_store, "complete_prompt", lambda *args: (_ for _ in ()).throw(OSError("disk failure")))
+    args = ("session", "project", "provider/model", "hello", "key", "now")
+    assert state.prompt_chief_session(*args)["delivery"] == "unknown"
+    restarted = DashboardState("live", None, session_config=config)
+    restarted.session_clients["chief_engineer"] = client
+    assert restarted.prompt_chief_session(*args)["delivery"] == "unknown"
+    assert client.calls == 1
+
+
+def test_prompt_claim_failure_prevents_dispatch(tmp_path, monkeypatch):
+    state = DashboardState("live", None, session_config={"_chief_projects": [{"project_id": "project", "directory": str(tmp_path)}]})
+    class Client:
+        def list_sessions(self): return [{"id": "session", "project_id": "project"}]
+        def available_models(self): return [{"id": "provider/model"}]
+        def prompt(self, *args): __import__("pytest").fail("must not dispatch")
+    state.session_clients["chief_engineer"] = Client()
+    monkeypatch.setattr(state.operator_store, "claim_prompt", lambda *args: (_ for _ in ()).throw(OSError("disk failure")))
+    with __import__("pytest").raises(OSError, match="disk failure"):
+        state.prompt_chief_session("session", "project", "provider/model", "hello", "key", "now")
+
+
 def test_runtime_project_identity_and_model_preflight_are_canonical():
     class Runtime:
         def rpc(self, operation, params=None):
