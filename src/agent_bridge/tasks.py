@@ -184,6 +184,12 @@ class TaskManager:
         it is immediately READY (dependency resolution is explicit)."""
         if project_id is not None and self._store.get_project(project_id) is None:
             raise KeyError(f"unknown project: {project_id}")
+        if milestone_id is not None:
+            milestone = self._store.get_milestone(milestone_id)
+            if milestone is None:
+                raise KeyError(f"unknown milestone: {milestone_id}")
+            if project_id != milestone.project_id:
+                raise ValueError("milestone must belong to the task project")
         for dep in depends_on or []:
             if self._store.get_task(dep) is None:
                 raise KeyError(f"unknown dependency task: {dep}")

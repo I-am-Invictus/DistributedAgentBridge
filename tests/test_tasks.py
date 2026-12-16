@@ -58,6 +58,23 @@ def test_create_task_unknown_project_raises(tasks):
         tasks.create_task(title="t", spec="s", repo_path="/r", project_id="proj-nope")
 
 
+def test_milestone_task_requires_matching_project(tasks):
+    first = tasks.create_project("first", "/r")
+    second = tasks.create_project("second", "/r")
+    milestone = tasks.create_milestone(first.project_id, "milestone")
+    for project_id in (None, second.project_id):
+        with pytest.raises(ValueError, match="milestone.*project"):
+            tasks.create_task(title="t", spec="s", repo_path="/r",
+                              project_id=project_id, milestone_id=milestone.milestone_id)
+    with pytest.raises(KeyError, match="milestone"):
+        tasks.create_task(title="t", spec="s", repo_path="/r",
+                          project_id=first.project_id, milestone_id="missing")
+    task = tasks.create_task(title="t", spec="s", repo_path="/r",
+                             project_id=first.project_id, milestone_id=milestone.milestone_id)
+    assert task.milestone_id == milestone.milestone_id
+    assert _ready_task(tasks).milestone_id is None
+
+
 def test_add_dependency_rejects_cycles(tasks):
     a = _ready_task(tasks, "a")
     b = tasks.create_task(title="b", spec="sb", repo_path="/r", depends_on=[a.task_id])
