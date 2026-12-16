@@ -1,6 +1,24 @@
 # Milestone Organization Implementation Progress
 
-Status: in progress. No production migration or deployment has been performed.
+Status: foundational V2 runtime implemented and verified on the development
+branch. No production migration or deployment has been performed.
+
+## V2 foundation checkpoint
+
+| State | Evidence |
+|---|---|
+| Implemented | Schema 6/7; authenticated and revision-checked milestone lifecycle through `executing`; durable planning, work, review, and consolidation responsibilities; exact-revision submissions, corrections, acceptance, and consolidation inputs. Later milestone transitions remain disabled. |
+| Verified | 124 focused tests at the lifecycle increment, 60 focused tests at the workflow increment, and 648 tests in the final full hermetic suite (`PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q`). The real daemon fixture uses two workers, separate credentials, isolated Git/SQLite, and no inference. |
+| Committed | `e7cb233` lifecycle and `f1b5398` responsibilities and reviews. |
+| Pushed | Both runtime commits on `origin/feature/milestone-v2`. Dashboard branch/worktree unchanged in this assignment. |
+| Deployed | No. No production DB migration, service restart, credential/model change, inference enablement, integration opt-in, or ForgeCAD work. |
+| Manually accepted | No. No deployed runtime was exercised for operator acceptance. Worker-deliverable acceptance in a fixture is not milestone or production acceptance. |
+
+See [the implementation handoff](milestone-v2-implementation-handoff.md) for
+RPC examples, invariants, test instructions, all 15 cost-first principle
+statuses, and dependency-ordered follow-up assignments. Sections below retain
+the historical audit and implementation record; unresolved statements there
+describe the state before this checkpoint.
 
 ## Development baselines
 
@@ -44,7 +62,7 @@ Status: in progress. No production migration or deployment has been performed.
   (12 tests). Historical pagination ordering and deployed-browser acceptance
   still require verification.
 
-## Remaining
+## Earlier remaining-work assessment
 
 Browser acceptance and remaining history-pagination checks are still required.
 Complete the Phase A migration and lifecycle, then workflow, communications,
