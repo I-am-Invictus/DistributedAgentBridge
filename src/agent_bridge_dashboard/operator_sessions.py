@@ -114,9 +114,14 @@ class OperatorSessionStore:
             row = self.connection.execute("SELECT project_id FROM operator_sessions WHERE session_id=?", (session_id,)).fetchone()
         return str(row["project_id"]) if row else None
 
-    def sessions_for_project(self, project_id: str) -> set[str]:
+    def sessions_for_project(self, project_id: str, role: str | None = None) -> set[str]:
         with self.lock:
-            rows = self.connection.execute("SELECT session_id FROM operator_sessions WHERE project_id=?", (project_id,)).fetchall()
+            sql = "SELECT session_id FROM operator_sessions WHERE project_id=?"
+            args = (project_id,)
+            if role is not None:
+                sql += " AND role=?"
+                args += (role,)
+            rows = self.connection.execute(sql, args).fetchall()
         return {str(row["session_id"]) for row in rows}
 
     def project_for_sessions(self) -> dict[str, str]:

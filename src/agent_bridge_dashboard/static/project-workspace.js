@@ -21,7 +21,8 @@
   const projectState = project => { try { return JSON.parse(localStorage.getItem(stateKey(project)) || "{}") || {}; } catch (_) { return {}; } };
   const saveProjectState = (project, patch) => { try { localStorage.setItem(stateKey(project), JSON.stringify({...projectState(project), ...patch})); } catch (_) {} };
   const id = () => { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return [...bytes].map(value => value.toString(16).padStart(2, "0")).join(""); };
-  const route = () => { const parts = location.hash.slice(1).split("/"); return parts[0] === "project" && parts[1] ? {id: decodeURIComponent(parts[1]), view: parts[2] || "overview"} : null; };
+  const route = () => { const parts = location.hash.slice(1).split("/"); return parts[0] === "project" && parts[1] ? {id: decodeURIComponent(parts[1]), view: parts[2] || "overview", milestone: decodeURIComponent(parts[3] || "")} : null; };
+  const organizationEnabled = project => snapshot?.v2_projects?.includes(project.project_id);
   const currentProject = () => (snapshot?.projects || []).find(project => project.project_id === route()?.id);
   const tasksFor = project => (snapshot?.tasks || []).filter(task => task.project_id === project.project_id);
   const jobsFor = project => (snapshot?.jobs || []).filter(job => job.project_id === project.project_id);
@@ -49,7 +50,7 @@
   }
 
   function projectHeader(project, view) {
-    const tabs = [["overview", "Overview"], ["sessions", "Sessions"], ["tasks", "Milestones & Tasks"], ["activity", "Activity"]];
+    const tabs = organizationEnabled(project) ? [["overview", "Overview"], ["roadmap", "Roadmap"], ["organization", "Organization"], ["tasks", "Tasks"], ["activity", "Activity"], ["acceptance", "Acceptance"], ["sessions", "Sessions"]] : [["overview", "Overview"], ["sessions", "Sessions"], ["tasks", "Milestones & Tasks"], ["activity", "Activity"]];
     const suspended = Boolean(project.metadata?.execution_suspended);
     return `<div class="project-header"><div class="project-header-main"><button class="back-link" data-page="projects">Projects</button><div><p class="eyebrow">PROJECT WORKSPACE</p><h2>${escText(project.name)}</h2><p class="project-repo" title="${escText(project.repo_path || "")}">${escText(project.repo_path || "Repository unavailable")}</p></div></div><div class="project-header-actions"><span class="pill">${escText(project.metadata?.orchestration_mode || "status unavailable")}</span><span class="pill ${suspended ? "warn" : "good"}" data-project-execution-status>${suspended ? "Suspended" : "Execution available"}</span><button class="primary" data-project-new-session>New Session</button>${suspended ? `<button class="primary compact-action" data-resume-project>Resume Project</button>` : `<button class="danger compact-action" data-stop-all-agents>Stop All Agents</button>`}</div></div><nav class="project-tabs" aria-label="Project navigation">${tabs.map(([key, label]) => `<button class="secondary ${view === key ? "active" : ""}" data-project-tab="${key}">${label}</button>`).join("")}</nav>`;
   }
@@ -151,12 +152,27 @@
     if (workspace?.sessionId) ensureSessionOption(workspace.sessionId);
     document.querySelectorAll(".session-role-tab").forEach(button => { const item = agentFor(button.dataset.sessionRole); const status = button.querySelector("small"); if (status) status.textContent = item.status || "not observed"; });
     document.querySelectorAll(".session-role-tab").forEach(button => button.classList.toggle("active", button.dataset.sessionRole === currentRole()));
+    const model = document.querySelector("[data-compose-model]");
+    if (model && model !== document.activeElement && agent.models?.length && !agent.models.some(item => item.id === model.value)) {
+      model.replaceChildren(...agent.models.map(item => new Option(item.name, item.id)));
+      model.value = agent.default_model || agent.models[0].id;
+    }
   }
 
   function renderProject() {
     const project = currentProject(); if (!project) { document.querySelector("#content").innerHTML = `<div class="empty-state"><strong>Project unavailable</strong><span>This project is not currently registered by the runtime.</span></div>`; return; }
     const view = route().view; document.querySelector("#page-title").textContent = `${project.name} Workspace`;
     if (!overview && !overviewRequest) { const request = {}; overviewRequest = request; fetch(`/api/session-overview?project_id=${encodeURIComponent(project.project_id)}`, {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : null).then(value => { if (overviewRequest !== request || route()?.id !== project.project_id) return; overviewRequest = null; if (!value) return; overview = value; if (workspace) workspace.overview = value; syncSessionChrome(project); renderProject(); }).catch(() => { if (overviewRequest === request) overviewRequest = null; }); }
+    if (organizationEnabled(project) && window.organizationView?.supports(view)) {
+      let root = document.querySelector("[data-organization-view]");
+      if (!root || root.dataset.organizationView !== location.hash) {
+        document.querySelector("#content").innerHTML = `${projectHeader(project, view)}<div data-organization-view></div>`;
+        root = document.querySelector("[data-organization-view]");
+        root.dataset.organizationView = location.hash;
+      }
+      window.organizationView.mount(root, project.project_id, view, route().milestone, overview?.agents);
+      return;
+    }
     if (view === "sessions" && !workspace) { const saved = projectState(project.project_id); const role = saved.session_role || "chief_engineer"; workspace = {role, sessionId: saved.session_id || selectedSessionId(role), newSession: false}; }
     if (view === "sessions" && document.querySelector(".project-session-workspace") && !historyLoading && !initialFollowPending) {
       if (workspace?.sessionId && history?.session?.id === workspace.sessionId) refreshConversation();

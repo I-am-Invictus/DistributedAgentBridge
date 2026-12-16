@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .operator_sessions import OperatorSessionStore
+from .documents import git_common_dir, read_document
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -37,9 +38,16 @@ READ_ONLY_OPS = frozenset({
     "worker_list", "worker_status", "worker_status_many", "worker_events",
     "job_list", "telemetry_snapshot",
     "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
-    "principal_pending", "principal_status", "escalation_list", "integration_list",
+    "principal_pending", "principal_status", "escalation_list", "integration_list", "v2_project_projection",
 })
-MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel"})
+MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
+                          "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone"})
+V2_ACTIONS = {
+    "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
+    "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
+    "accept": ("v2_accept_milestone", {"responsibility_id", "expected_revision", "evidence_id", "evidence_revision", "feedback"}),
+    "correct": ("v2_correct_milestone", {"responsibility_id", "expected_revision", "evidence_id", "evidence_revision", "feedback", "reopen_task_ids"}),
+}
 
 
 def now() -> str:
@@ -56,6 +64,12 @@ def safe_error(message: str) -> dict[str, str]:
 
 class RuntimeErrorState(Exception):
     pass
+
+
+class RuntimeRejection(RuntimeErrorState):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class RuntimeClient:
@@ -91,6 +105,15 @@ class RuntimeClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read(1_500_000))
+        except urllib.error.HTTPError as exc:
+            try:
+                error = json.loads(exc.read(8192)).get("error", {})
+                message = str(error.get("message", "runtime rejected request"))
+            except (ValueError, AttributeError):
+                message = "runtime rejected request"
+            if 400 <= exc.code < 500:
+                raise RuntimeRejection(exc.code, message) from exc
+            raise RuntimeErrorState("runtime did not confirm the operation") from exc
         except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeErrorState(f"runtime unavailable: {exc}") from exc
         if not isinstance(payload, dict):
@@ -104,10 +127,11 @@ class RuntimeClient:
 class OpenCodeSessionClient:
     """Read-only, allowlisted access to one configured OpenCode server."""
 
-    def __init__(self, url: str, credentials_file: str, timeout: float = 20.0) -> None:
+    def __init__(self, url: str, credentials_file: str, timeout: float = 20.0, pinned_model: str | None = None) -> None:
         self.url = url.rstrip("/")
         self.credentials_file = credentials_file
         self.timeout = timeout
+        self.pinned_model = pinned_model
 
     def _credentials(self) -> tuple[str, str]:
         values: dict[str, str] = {}
@@ -158,11 +182,17 @@ class OpenCodeSessionClient:
         connected = set(payload.get("connected", [])) if isinstance(payload, dict) else set()
         models: list[dict[str, str]] = []
         for provider in payload.get("all", []) if isinstance(payload, dict) else []:
-            if not isinstance(provider, dict) or provider.get("id") != "openai" or "openai" not in connected:
+            if not isinstance(provider, dict):
+                continue
+            provider_id = provider.get("id")
+            if provider_id not in connected or provider_id != (self.pinned_model.split("/", 1)[0] if self.pinned_model else "openai"):
                 continue
             for model_id, item in (provider.get("models") or {}).items():
+                full_id = f"{provider_id}/{model_id}"
+                if self.pinned_model and full_id != self.pinned_model:
+                    continue
                 name = item.get("name") if isinstance(item, dict) else None
-                models.append({"id": f"openai/{model_id}", "name": str(name or model_id)[:200]})
+                models.append({"id": full_id, "name": str(name or model_id)[:200]})
         return sorted(models, key=lambda item: item["id"])
 
     def prompt(self, session_id: str, text: str, model: str) -> None:
@@ -179,6 +209,12 @@ class OpenCodeSessionClient:
         payload = self._get("/api/session")
         sessions = payload.get("data", []) if isinstance(payload, dict) else []
         return [self._session(item) for item in sessions if isinstance(item, dict) and item.get("id")]
+
+    def session(self, session_id: str) -> dict[str, Any]:
+        item = self._get(f"/session/{urllib.parse.quote(session_id, safe='')}")
+        if not isinstance(item, dict) or item.get("id") != session_id:
+            raise RuntimeErrorState("OpenCode returned an invalid session")
+        return self._session(item)
 
     def messages(self, session_id: str, limit: int | None = None) -> list[dict[str, Any]]:
         query = f"?limit={int(limit)}" if limit else ""
@@ -211,7 +247,7 @@ class OpenCodeSessionClient:
         tokens = item.get("tokens") if isinstance(item.get("tokens"), dict) else {}
         cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
         return {"id": str(item.get("id")), "title": str(item.get("title") or "Untitled session")[:200],
-                "directory": str(location.get("directory") or "")[:500], "project_id": item.get("projectID"),
+                "directory": str(location.get("directory") or item.get("directory") or "")[:500], "project_id": item.get("projectID"),
                 "model": "/".join(str(model.get(key)) for key in ("providerID", "id") if model.get(key)) or None,
                 "provider": str(model.get("providerID") or "") or None,
                 "created_at": _millis_iso(timing.get("created")), "updated_at": _millis_iso(timing.get("updated")),
@@ -399,8 +435,12 @@ class DashboardState:
         self.runtime = runtime
         self.deployment = deployment or {}
         self.session_config = session_config or {}
+        owner_token = self.session_config.get("_v2_owner_token")
+        self.v2_owner = RuntimeClient(runtime.url, owner_token) if isinstance(runtime, RuntimeClient) and owner_token else None
+        self.v2_projects = frozenset(self.session_config.get("_v2_projects", []))
+        self.bound_sessions_only = self.session_config.get("_bound_sessions_only", False)
         self.authorized_worktree_roots = self.session_config.get("_authorized_worktree_roots", [])
-        self.session_clients = {role: OpenCodeSessionClient(item["url"], item["credentials_file"])
+        self.session_clients = {role: OpenCodeSessionClient(item["url"], item["credentials_file"], pinned_model=item.get("model") if item.get("pin_model") else None)
                                 for role, item in self.session_config.items()
                                 if not role.startswith("_") and item.get("url") and item.get("credentials_file")}
         self.session_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -417,6 +457,48 @@ class DashboardState:
 
     def mutation_token(self) -> str:
         return self.operator_csrf
+
+    def organization_projection(self, project_id: str, section: str, milestone_id: str, after: str) -> dict:
+        if self.v2_owner is None or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 organization is not configured for this project")
+        params = {"project_id": project_id, "section": section, "limit": 20}
+        if milestone_id:
+            params["milestone_id"] = milestone_id
+        if after:
+            params["after"] = after
+        return self.v2_owner.rpc("v2_project_projection", params)["result"]
+
+    def organization_action(self, action: str, body: dict, request_id: str) -> dict:
+        project_id = body.get("project_id")
+        if self.v2_owner is None or not isinstance(project_id, str) or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 organization is not configured for this project")
+        operation, required = V2_ACTIONS[action]
+        if set(body) != required | {"project_id"}:
+            raise ValueError("Invalid fields for engineering action")
+        payload = {**body, "request_id": request_id}
+        if action in {"accept", "correct"}:
+            payload["verdict"] = action
+        return self.v2_owner.mutate(operation, payload)["result"]
+
+    def document(self, project_id: str, path: str, role: str, session_id: str) -> dict:
+        project = self._authorized_project(project_id)
+        directory = Path(project.get("directory") or project["repo_path"]).resolve()
+        if role or session_id:
+            _, session = self._authorized_session(role, project_id, session_id)
+            worktree = Path(session.get("directory") or "/").resolve()
+            if worktree != directory:
+                if not any(worktree.is_relative_to(Path(root).resolve()) for root in self.authorized_worktree_roots):
+                    raise RuntimeRejection(403, "Worktree is outside authorized roots")
+                if git_common_dir(worktree) != git_common_dir(directory):
+                    raise RuntimeRejection(403, "Worktree does not belong to the selected repository")
+            directory = worktree
+        return {**read_document(directory, path), "project_id": project_id, "session_id": session_id or None}
+
+    def _assert_execution_allowed(self, project_id: str) -> None:
+        if project_id in self.v2_projects:
+            project = self.organization_projection(project_id, "roadmap", "", "")["project"]
+            if project.get("metadata", {}).get("execution_suspended"):
+                raise RuntimeRejection(409, "Project execution is suspended")
 
     def authorized_projects(self) -> list[dict[str, Any]]:
         configured = [item for item in self.session_config.get("_chief_projects", []) if isinstance(item, dict) and item.get("project_id")]
@@ -453,6 +535,12 @@ class DashboardState:
     ) -> dict[str, Any]:
         with self.mutation_lock:
             body = {"name": name.strip(), "repo_path": repo_path.strip(), "mode": mode}
+            registration_root = self.session_config.get("_registration_root")
+            if registration_root and body["repo_path"]:
+                directory = Path(body["repo_path"]).resolve()
+                if not directory.is_relative_to(Path(registration_root).resolve()) or not (directory / ".git").is_dir():
+                    raise RuntimeRejection(403, "Registration requires a Git repository inside the permitted trial directory")
+                body["repo_path"] = str(directory)
             previous = self.operator_store.request(request_id, "register_project", body, now_value)
             if previous is not None:
                 return previous
@@ -495,6 +583,7 @@ class DashboardState:
         client = self.session_clients.get("chief_engineer")
         if client is None:
             raise RuntimeErrorState("provider_unavailable: Chief Engineer is not configured")
+        self._assert_execution_allowed(project_id)
         self._authorized_model(client, model)
         return {"authorized": True, "project_id": project_id, "project_name": project.get("name", project_id), "directory": str(project.get("directory") or project.get("repo_path")), "model": model}
 
@@ -511,6 +600,7 @@ class DashboardState:
         client = self.session_clients.get("chief_engineer")
         if client is None:
             raise RuntimeErrorState("chief engineer is not configured")
+        self._assert_execution_allowed(project_id)
         self._authorized_model(client, model)
         session = client.create_session(str(project["directory"]), body["title"] or f"Chief Engineer · {project.get('name', project_id)}", model)
         response = {"session": session, "project_id": project_id, "model": model, "accepted": True}
@@ -531,6 +621,7 @@ class DashboardState:
         self._authorized_project(project_id)
         if not (1 <= len(text) <= 20_000):
             raise RuntimeErrorState("invalid_request: prompt must contain 1 to 20,000 characters")
+        self._assert_execution_allowed(project_id)
         client, _ = self._authorized_session("chief_engineer", project_id, session_id)
         self._authorized_model(client, model)
         unknown = {"accepted": False, "delivery": "unknown", "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
@@ -551,10 +642,15 @@ class DashboardState:
         client = self.session_clients.get(role)
         if client is None:
             raise RuntimeErrorState("agent role is not configured")
+        bound = self.operator_store.sessions_for_project(project_id, role)
+        if self.bound_sessions_only or project_id in self.v2_projects:
+            if session_id not in bound:
+                raise RuntimeRejection(403, "Session is not bound to this project and role")
+            return client, client.session(session_id)
         session = next((item for item in client.list_sessions() if item["id"] == session_id), None)
         if session is None:
             raise RuntimeErrorState("session is not authorized for this role")
-        if session_id not in self.operator_store.sessions_for_project(project_id) and session.get("project_id") != project_id:
+        if session_id not in bound and session.get("project_id") != project_id:
             raise RuntimeErrorState("session_project_mismatch: session is not associated with the selected project")
         return client, session
 
@@ -588,14 +684,18 @@ class DashboardState:
             self._authorized_project(project_id)
             if self.runtime is None:
                 raise RuntimeErrorState("runtime_unavailable: project suspension requires the runtime")
-            self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": True, "reason": "operator stop all agents"})
+            v2 = project_id in self.v2_projects
+            if v2:
+                self._set_v2_suspension(project_id, True, "operator stop all agents", request_id)
+            else:
+                self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": True, "reason": "operator stop all agents"})
             stopped = []
             errors = []
             partial = False
-            bound_sessions = self.operator_store.sessions_for_project(project_id)
             for role, client in self.session_clients.items():
+                bound_sessions = self.operator_store.sessions_for_project(project_id, role)
                 try:
-                    sessions = client.list_sessions()
+                    sessions = [{"id": session_id} for session_id in bound_sessions] if v2 else client.list_sessions()
                 except Exception as exc:
                     errors.append({"operation": "list_sessions", "role": role, "error": str(exc)[:300]})
                     partial = True
@@ -616,7 +716,7 @@ class DashboardState:
             cancelled = []
             task_results = []
             try:
-                task_payload = self.runtime.rpc("task_list", {"project_id": project_id, "limit": 200})
+                task_payload = {} if v2 else self.runtime.rpc("task_list", {"project_id": project_id, "limit": 200})
                 tasks = (task_payload.get("result", task_payload) or {}).get("tasks", [])
                 if len(tasks) >= 200:
                     errors.append({"operation": "task_list", "error": "task list may be truncated at 200 entries"})
@@ -658,11 +758,20 @@ class DashboardState:
             self._authorized_project(project_id)
             if self.runtime is None:
                 raise RuntimeErrorState("runtime_unavailable: project resume requires the runtime")
-            self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": False, "reason": "operator resumed project"})
+            if project_id in self.v2_projects:
+                self._set_v2_suspension(project_id, False, "operator resumed project", request_id)
+            else:
+                self.runtime.mutate("project_set_execution", {"project_id": project_id, "suspended": False, "reason": "operator resumed project"})
             response = {"accepted": True, "outcome": "resumed", **body}
             self.operator_store.save_request(request_id, "resume_project", body, response, now_value)
             self.operator_store.audit("resume_project", project_id, None, request_id, "resumed; stopped and historical tasks were not retried", now_value)
             return response
+
+    def _set_v2_suspension(self, project_id: str, suspended: bool, reason: str, request_id: str) -> None:
+        metadata = self.organization_projection(project_id, "roadmap", "", "")["project"]["metadata"]
+        if bool(metadata.get("execution_suspended")) != suspended:
+            self.organization_action("suspension", {"project_id": project_id, "suspended": suspended,
+                                     "reason": reason, "expected_revision": metadata.get("execution_revision", 0)}, request_id)
 
     def snapshot(self) -> dict[str, Any]:
         if self.mode == "mock":
@@ -677,6 +786,7 @@ class DashboardState:
         data["deployment"] = self._deployment_snapshot(data.get("health", {}))
         data["last_successful_update"] = self.last_success
         data["runtime_error"] = self.last_error
+        data["v2_projects"] = sorted(self.v2_projects) if self.v2_owner else []
         return data
 
     def session_overview(self, project_id: str | None = None) -> dict[str, Any]:
@@ -693,14 +803,26 @@ class DashboardState:
                 continue
             try:
                 sessions = client.list_sessions()
-                if project_id:
-                    bound = self.operator_store.sessions_for_project(project_id)
-                    sessions = [session for session in sessions if session["id"] in bound or session.get("project_id") == project_id]
+                if self.bound_sessions_only and not project_id:
+                    sessions = []
+                elif project_id:
+                    bound = self.operator_store.sessions_for_project(project_id, role)
+                    if self.bound_sessions_only or project_id in self.v2_projects:
+                        sessions = [session for session in sessions if session["id"] in bound]
+                        missing = bound - {session["id"] for session in sessions}
+                        for session_id in sorted(missing)[-5:]:
+                            try:
+                                sessions.append(client.session(session_id))
+                            except RuntimeErrorState:
+                                continue
+                        sessions.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+                    else:
+                        sessions = [session for session in sessions if session["id"] in bound or session.get("project_id") == project_id]
                 item["sessions"] = sessions
                 if role == "chief_engineer":
                     item["models"] = client.available_models()
                     item["default_model"] = "openai/gpt-5.6-luna" if any(model["id"] == "openai/gpt-5.6-luna" for model in item["models"]) else (item["models"][0]["id"] if item["models"] else None)
-                item["status"] = "idle" if item["sessions"] else "available"
+                item["status"] = "available"
                 if item["current_session_id"] and not any(s["id"] == item["current_session_id"] for s in item["sessions"]):
                     item["current_session_id"] = None
             except RuntimeErrorState as exc:
@@ -752,6 +874,8 @@ class DashboardState:
         for role, client in self.session_clients.items():
             try:
                 for session in client.list_sessions():
+                    if self.bound_sessions_only and session.get("id") not in project_by_session:
+                        continue
                     tokens = session.get("tokens") if isinstance(session.get("tokens"), dict) else {}
                     model = str(session.get("model") or "")
                     sample_key = ":".join((role, str(session.get("id") or ""), str(session.get("updated_at") or "")))
@@ -791,12 +915,17 @@ class DashboardState:
         client = self.session_clients.get(role)
         if not config or not client or not session_id:
             raise RuntimeErrorState("session role is not configured")
-        sessions = client.list_sessions()
-        session = next((item for item in sessions if item["id"] == session_id), None)
-        if session is None:
-            raise RuntimeErrorState("session is not authorized for this role")
-        if project_id and session_id not in self.operator_store.sessions_for_project(project_id) and session.get("project_id") != project_id:
-            raise RuntimeErrorState("session_project_mismatch: session is not associated with the selected project")
+        if self.bound_sessions_only or project_id in self.v2_projects:
+            if not project_id:
+                raise RuntimeRejection(403, "Select the project for this session")
+            _, session = self._authorized_session(role, project_id, session_id)
+        else:
+            sessions = client.list_sessions()
+            session = next((item for item in sessions if item["id"] == session_id), None)
+            if session is None:
+                raise RuntimeErrorState("session is not authorized for this role")
+            if project_id and session_id not in self.operator_store.sessions_for_project(project_id, role) and session.get("project_id") != project_id:
+                raise RuntimeErrorState("session_project_mismatch: session is not associated with the selected project")
         key = (role, session_id)
         cached = self.session_cache.get(key)
         unchanged = known and cached is not None and cached.get("updated_at") == session.get("updated_at") and before == 0
@@ -1011,6 +1140,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._send(200, {"status": "ok", "mode": self._app().config["mode"], "read_only": True, "deployment": self._app().state.deployment, "startup_at": self._app().state.started_at})
             return
+        if path in {"/api/organization", "/api/document"}:
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            def param(key: str, default: str = "") -> str:
+                return query.get(key, [default])[0]
+            try:
+                if path == "/api/document":
+                    result = self._app().state.document(param("project_id"), param("path"), param("role"), param("session_id"))
+                else:
+                    result = self._app().state.organization_projection(param("project_id"), param("section", "roadmap"),
+                                                                       param("milestone_id"), param("after"))
+                self._send(200, result)
+            except RuntimeRejection as exc:
+                self._send(exc.status, safe_error(str(exc)))
+            except ValueError as exc:
+                self._send(400, safe_error(str(exc)))
+            except RuntimeErrorState as exc:
+                self._send(503, safe_error(str(exc)))
+            return
         if path in {"/api/session-overview", "/api/session-monitor", "/api/chief-engineer/preflight"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
@@ -1031,6 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
                     known = query.get("known", ["0"])[0] == "1"
                     project_id = query.get("project_id", [""])[0][:200] or None
                     self._send(200, self._app().state.session_monitor(role, session_id, before=before, known=known, project_id=project_id))
+            except RuntimeRejection as exc:
+                self._send(exc.status, {"error": safe_error(str(exc))})
             except RuntimeErrorState as exc:
                 self._send(503, {"error": safe_error(str(exc)), "stale": True})
             return
@@ -1084,7 +1236,8 @@ class Handler(BaseHTTPRequestHandler):
                 extra={"Set-Cookie": "dab_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"},
             )
             return
-        if path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        org_action = path.removeprefix("/api/organization/")
+        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1099,7 +1252,11 @@ class Handler(BaseHTTPRequestHandler):
                 request_id = self.headers.get("Idempotency-Key", "")[:120]
                 if not request_id:
                     raise ValueError("Idempotency-Key is required")
-                if path == "/api/projects/register":
+                if not isinstance(body, dict):
+                    raise ValueError("request body must be an object")
+                if org_action in V2_ACTIONS:
+                    result = self._app().state.organization_action(org_action, body, request_id)
+                elif path == "/api/projects/register":
                     result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now())
                 elif path == "/api/agents/stop":
                     result = self._app().state.stop_agent(str(body.get("role", "")), str(body.get("project_id", "")), str(body.get("session_id", "")), request_id, now())
@@ -1112,6 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = self._app().state.prompt_chief_session(str(body.get("session_id", "")), str(body.get("project_id", "")), str(body.get("model", "")), str(body.get("text", "")), request_id, now())
                 self._send(200, result)
+            except RuntimeRejection as exc:
+                self._send(exc.status, {"error": safe_error(str(exc))})
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send(400, safe_error(str(exc)))
             except RuntimeErrorState as exc:
@@ -1201,6 +1360,7 @@ def make_config() -> dict[str, Any]:
         if url or credentials_file:
             session_config[role] = {"display_name": label, "url": url, "credentials_file": credentials_file,
                                     "model": os.getenv(f"DASHBOARD_{prefix}_MODEL") or None,
+                                    "pin_model": os.getenv(f"DASHBOARD_{prefix}_PIN_MODEL") == "1",
                                     "session_id": os.getenv(f"DASHBOARD_{prefix}_SESSION_ID") or None}
     additional = os.getenv("DASHBOARD_ADDITIONAL_SESSIONS", "")
     if additional:
@@ -1221,6 +1381,10 @@ def make_config() -> dict[str, Any]:
         raise ValueError("chief engineer project configuration must be valid JSON") from exc
     session_config["_chief_projects"] = projects if isinstance(projects, list) else []
     session_config["_operator_db"] = os.getenv("DASHBOARD_OPERATOR_DB", "/home/nmc220/.local/state/agent-bridge-dashboard/operator.sqlite3")
+    session_config["_v2_owner_token"] = os.getenv("DASHBOARD_V2_OWNER_TOKEN", "")
+    session_config["_v2_projects"] = [item.strip() for item in os.getenv("DASHBOARD_V2_PROJECTS", "").split(",") if item.strip()]
+    session_config["_registration_root"] = os.getenv("DASHBOARD_REGISTRATION_ROOT", "")
+    session_config["_bound_sessions_only"] = os.getenv("DASHBOARD_BOUND_SESSIONS_ONLY") == "1"
     return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks), "deployment": deployment, "session_config": session_config}
 
 
