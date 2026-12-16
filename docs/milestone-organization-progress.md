@@ -1,7 +1,35 @@
 # Milestone Organization Implementation Progress
 
-Status: V2 Assignments A and B implemented and verified on the development
-branch. No production migration or deployment has been performed.
+Status: V2 Assignments A, B and C implemented and verified on the development
+branch. No production migration, deployment, or manual acceptance has been performed.
+
+## Assignment C Checkpoint
+
+Schema 10 links existing integration evidence to a durable V2 intent. The
+exact approving Chief authorizes and runs local integration for an accepted
+submission; the operator configures the fixed target branch and required
+verifier through the project-bound `runtime_service` RPC. The runtime validates
+local commit and base provenance and both source and landing file boundaries,
+then verifies a detached merge candidate before committing a landing checkpoint.
+A Git compare-and-swap uses the authorized old tip and writes a per-intent
+marker; reconciliation requires that exact marker and candidate ancestry.
+Evidence and task completion commit together. Unknown outcomes are observed,
+never blindly retried; the milestone remains in `verification`.
+
+The real-daemon test lands two exact worker commits with actual Git changes and
+checks parents, file contents, command exit code, marker and observed target.
+The failure suite covers repository substitution, missing or invalid objects,
+incorrect base, stale approvals, unauthorized files, conflict, failed or dirty
+verification, checked-out targets, branch races, duplicate/legacy paths,
+suspension and abrupt process exit on both sides of the Git ref transaction.
+Focused: **79 passed**. Full hermetic runtime suite: **667 passed**. Neither
+fixture repositories nor fixture refs were pushed. No model or worker adapter
+was used in the workflow.
+
+See [the handoff](milestone-v2-implementation-handoff.md) for schema and RPC
+contracts, recovery and operator limits, the current per-principle cost-first
+report, and the exact starting steps for Assignment D. Assignment D and
+production work were not started.
 
 ## V2 foundation checkpoint
 

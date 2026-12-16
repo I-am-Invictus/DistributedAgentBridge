@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
+import os
 import uuid
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .models import Milestone, Task, TaskState, utc_now
+from .integration import IntegrationExecutor, IntegrationPrecheckError
+from .models import Integration, Milestone, Task, TaskState, utc_now
 from .taskstore import TaskStore
+from .verified_git import VerifiedGit
 
 
 class OrganizationConflict(ValueError):
@@ -21,6 +25,7 @@ class OrganizationConflict(ValueError):
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 Revision = Annotated[int, Field(ge=1, le=2**63 - 1)]
+GitOID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 
 
 class ProjectQuery(BaseModel):
@@ -127,6 +132,7 @@ class ExecutionResult(BaseModel):
 class SubmitDeliverable(ResponsibilityMutation):
     artifact_ref: Annotated[str, StringConstraints(pattern=r"^(git:[0-9a-f]{40}|sha256:[0-9a-f]{64})$")]
     summary: Text
+    git_base: GitOID | None = None
 
 
 class Submission(BaseModel):
@@ -138,6 +144,7 @@ class Submission(BaseModel):
     summary: str
     supersedes: str | None
     created_at: str
+    git_base: str | None = None
 
 
 class SubmissionResult(BaseModel):
@@ -259,6 +266,40 @@ class ChiefReviewResult(BaseModel):
     milestone: Milestone
 
 
+class RequestIntegration(MilestoneMutation):
+    package_id: Identifier
+    package_revision: Revision
+    package_decision_id: Identifier
+    submission_id: Identifier
+    target_tip: GitOID
+    source_base: GitOID | None = None  # Explicit Chief binding for pre-v10 Git submissions.
+
+
+class ConfigureIntegration(Mutation):
+    target_branch: Identifier
+    verification_command: Text
+
+
+class IntegrationQuery(ProjectQuery):
+    integration_id: Identifier
+
+
+class RunIntegration(IntegrationQuery):
+    abandon_unobserved: bool = False
+
+
+class VerifiedIntegrationResult(BaseModel):
+    integration: Integration
+    package_decision_id: str
+    submission_id: str
+    milestone_revision: int
+    repository: dict
+    candidate_commit: str | None
+    observed_tip: str | None
+    observed_marker: str | None
+    updated_at: str
+
+
 class Organization:
     def __init__(self, store, principals=()):
         self._store = store
@@ -303,6 +344,8 @@ class Organization:
             ).fetchone()
             if previous is not None:
                 valid = {fingerprint}
+                if op == "submit_deliverable" and payload.get("git_base") is None:
+                    valid.add(digest([op, principal.role, {k: v for k, v in payload.items() if k != "git_base"}]))
                 # V6 had three fixed-role mutations and no planning assignee.
                 if op in {"create_milestone", "advance_milestone", "set_suspension"} and payload.get("manager_id") is None:
                     valid.add(digest([op, {k: v for k, v in payload.items() if k != "manager_id"}]))
@@ -343,7 +386,7 @@ class Organization:
         self._store._insert_event(
             kind=f"v2.{kind}", entity_type=entity_type, entity_id=entity_id,
             project_id=params.project_id, payload={"actor": principal.principal_id,
-                "role": principal.role, "request_id": params.request_id, **payload},
+                "role": principal.role, "request_id": getattr(params, "request_id", None), **payload},
         )
 
     def create_milestone(self, principal, params: CreateMilestone):
@@ -608,6 +651,8 @@ class Organization:
 
     def submit_deliverable(self, principal, params: SubmitDeliverable):
         def effect(_):
+            if params.git_base is not None and not params.artifact_ref.startswith("git:"):
+                raise ValueError("git_base requires a Git artifact")
             item = self._current(principal, params, state="acknowledged", kind="work")
             task = self._task(item)
             previous = self._latest_submission(task.task_id)
@@ -623,11 +668,12 @@ class Organization:
             submission = Submission(submission_id=f"sub-{uuid.uuid4().hex}", task_id=task.task_id,
                                     revision=revision, worker_id=principal.principal_id,
                                     artifact_ref=params.artifact_ref, summary=params.summary,
-                                    supersedes=previous.submission_id if previous else None, created_at=utc_now())
+                                    supersedes=previous.submission_id if previous else None, created_at=utc_now(),
+                                    git_base=params.git_base)
             self._conn.execute(
                 """INSERT INTO deliverable_submissions (submission_id, task_id, revision, worker_id, artifact_ref,
-                   summary, supersedes, created_at) VALUES (:submission_id, :task_id, :revision, :worker_id,
-                   :artifact_ref, :summary, :supersedes, :created_at)""", submission.model_dump(),
+                   summary, supersedes, created_at, git_base) VALUES (:submission_id, :task_id, :revision, :worker_id,
+                    :artifact_ref, :summary, :supersedes, :created_at, :git_base)""", submission.model_dump(),
             )
             self._audit(principal, params, "deliverable.submitted", "submission", submission.submission_id,
                         task_id=task.task_id, revision=revision, supersedes=submission.supersedes)
@@ -914,3 +960,300 @@ class Organization:
             )
 
         return self._mutate("review_consolidation", principal, "chief_engineer", params, effect)
+
+    def _integration_binding(self, principal, params, decision_id, submission_id, milestone_revision):
+        decision = self._conn.execute(
+            "SELECT d.*, p.milestone_id FROM package_review_decisions d JOIN consolidated_packages p "
+            "ON p.package_id = d.package_id WHERE d.decision_id = ? AND p.project_id = ?",
+            (decision_id, params.project_id),
+        ).fetchone()
+        if decision is None or decision["verdict"] != "approve":
+            raise OrganizationConflict("an exact Chief package approval is required")
+        self._authorize(principal, "chief_engineer", params.project_id, decision["reviewer_id"])
+        package = self._package(params.project_id, decision["package_id"], decision["package_revision"])
+        milestone = self._milestone(params.project_id, package.milestone_id)
+        latest = self._conn.execute(
+            "SELECT MAX(package_revision) FROM consolidated_packages WHERE milestone_id = ?", (milestone.milestone_id,),
+        ).fetchone()[0]
+        if (milestone.status != "verification" or milestone.revision != milestone_revision
+                or package.package_revision != latest):
+            raise OrganizationConflict("stale milestone or package approval")
+        accepted, cancelled = self._accepted_projection(params.project_id, milestone.milestone_id)
+        ids = {item.submission.submission_id for item in accepted}
+        if (ids != set(package.submission_ids) or ids != set(package.decision_ids)
+                or set(cancelled) != set(package.cancelled_task_ids) or submission_id not in ids):
+            raise OrganizationConflict("submission is not in the exact current approved set")
+        submission = next(item.submission for item in accepted if item.submission.submission_id == submission_id)
+        task = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (submission.task_id,)).fetchone()
+        if task["state"] != TaskState.AWAITING_INTEGRATION.value:
+            raise OrganizationConflict("task is not awaiting integration")
+        if self._conn.execute(
+            "SELECT 1 FROM task_deps d JOIN tasks t ON t.task_id = d.depends_on "
+            "WHERE d.task_id = ? AND t.state != 'COMPLETED'", (submission.task_id,),
+        ).fetchone():
+            raise OrganizationConflict("task dependencies are not integrated")
+        return package, submission, TaskStore._row_to_task(task)
+
+    def request_integration(self, principal, params: RequestIntegration):
+        def effect(project):
+            package, submission, task = self._integration_binding(
+                principal, params, params.package_decision_id, params.submission_id, params.expected_revision,
+            )
+            if (package.package_id, package.package_revision, package.milestone_id) != (
+                    params.package_id, params.package_revision, params.milestone_id):
+                raise OrganizationConflict("approval does not bind the requested package")
+            base = submission.git_base or params.source_base
+            if not submission.artifact_ref.startswith("git:") or not base:
+                raise OrganizationConflict("submission has no exact Git source and base")
+            if params.source_base is not None and params.source_base != base:
+                raise OrganizationConflict("requested base does not match immutable submission")
+            if self._conn.execute(
+                "SELECT 1 FROM v2_integration_intents v JOIN integrations i USING(integration_id) "
+                "WHERE v.task_id = ? AND i.status IN ('v2_requested', 'v2_landing', 'v2_unknown', 'merged')",
+                (task.task_id,),
+            ).fetchone():
+                raise OrganizationConflict("task already has an integration intent or outcome to reconcile")
+            branch = project.metadata.get("integration_target_branch")
+            command = project.metadata.get("verification_command")
+            if not isinstance(branch, str) or not branch.startswith("refs/heads/"):
+                raise OrganizationConflict("configure an operator-owned full integration target branch")
+            if not IntegrationExecutor._verification_configured(project.metadata):
+                raise OrganizationConflict("configure an operator-owned verification command")
+            git = VerifiedGit(project.repo_path)
+            if git.path != VerifiedGit(task.repo_path).path:
+                raise OrganizationConflict("task repository does not match its project")
+            try:
+                git.run("check-ref-format", branch)
+                identity = git.identity()
+            except IntegrationPrecheckError as exc:
+                raise OrganizationConflict(exc.reason) from exc
+            iid = f"v2int-{uuid.uuid4().hex}"
+            self._conn.execute(
+                """INSERT INTO integrations (integration_id, task_id, status, base, decided_by, created_at,
+                   worker_commit, target_branch, review_ref, authorization, rollback_ref)
+                   VALUES (?, ?, 'v2_requested', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (iid, task.task_id, base, principal.principal_id, utc_now(),
+                 submission.artifact_ref[4:], branch, params.package_decision_id,
+                 json.dumps({"mode": "v2_chief", "package_id": package.package_id,
+                             "package_revision": package.package_revision, "milestone_id": package.milestone_id,
+                             "submission_revision": submission.revision, "authorized_files": task.authorized_files}),
+                 params.target_tip),
+            )
+            self._conn.execute(
+                """INSERT INTO v2_integration_intents (integration_id, project_id, task_id, package_decision_id,
+                   submission_id, milestone_revision, repository, verification_command, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (iid, params.project_id, task.task_id, params.package_decision_id, submission.submission_id,
+                 params.expected_revision, json.dumps(identity), command, utc_now()),
+            )
+            self._audit(principal, params, "integration.requested", "integration", iid,
+                        package_decision_id=params.package_decision_id, submission_id=submission.submission_id)
+            return self._integration_record(params.project_id, iid)[0]
+
+        return self._mutate("request_integration", principal, "chief_engineer", params, effect)
+
+    def configure_integration(self, principal, params: ConfigureIntegration):
+        def effect(project):
+            if not self._conn.execute("SELECT 1 FROM milestones WHERE project_id = ? AND lifecycle = 'v2'",
+                                      (params.project_id,)).fetchone():
+                raise OrganizationConflict("integration configuration requires a V2 milestone")
+            if not params.target_branch.startswith("refs/heads/"):
+                raise ValueError("target_branch must be a full refs/heads/ name")
+            try:
+                VerifiedGit(project.repo_path).run("check-ref-format", params.target_branch)
+            except IntegrationPrecheckError as exc:
+                raise ValueError("invalid Git target branch") from exc
+            metadata = project.metadata | {"integration_target_branch": params.target_branch,
+                                           "verification_command": params.verification_command}
+            if not IntegrationExecutor._verification_configured(metadata):
+                raise ValueError("verification_command must parse as a command")
+            if self._conn.execute("SELECT 1 FROM v2_integration_intents WHERE project_id = ?", (params.project_id,)).fetchone():
+                raise OrganizationConflict("integration policy is fixed once an intent exists")
+            self._conn.execute("UPDATE projects SET metadata = ? WHERE project_id = ?",
+                               (json.dumps(metadata), params.project_id))
+            self._audit(principal, params, "integration.configured", "project", params.project_id,
+                        target_branch=params.target_branch)
+            return self._project(params.project_id)
+
+        return self._mutate("configure_integration", principal, "runtime_service", params, effect)
+
+    def _integration_record(self, project_id, iid):
+        row = self._conn.execute(
+            "SELECT * FROM v2_integration_intents WHERE project_id = ? AND integration_id = ?", (project_id, iid),
+        ).fetchone()
+        if row is None:
+            raise KeyError("unknown V2 integration in project")
+        integration = self._conn.execute("SELECT * FROM integrations WHERE integration_id = ?", (iid,)).fetchone()
+        record = VerifiedIntegrationResult(
+            integration=TaskStore._row_to_integration(integration), package_decision_id=row["package_decision_id"],
+            submission_id=row["submission_id"], milestone_revision=row["milestone_revision"],
+            repository=json.loads(row["repository"]), candidate_commit=row["candidate_commit"],
+            observed_tip=row["observed_tip"], observed_marker=row["observed_marker"], updated_at=row["updated_at"],
+        )
+        return record, row["verification_command"]
+
+    def integration_status(self, principal, params: IntegrationQuery):
+        self._authorize(principal, {"chief_engineer", "product_owner"}, params.project_id)
+        with self._transaction(write=False):
+            return self._integration_record(params.project_id, params.integration_id)[0]
+
+    def _integration_gate(self, principal, params, record, command, *, landing):
+        project = self._project(params.project_id)
+        integration = record.integration
+        _, submission, task = self._integration_binding(
+            principal, params, record.package_decision_id, record.submission_id, record.milestone_revision,
+        )
+        if (task.task_id != integration.task_id or submission.git_base not in {None, integration.base}
+                or submission.artifact_ref != f"git:{integration.worker_commit}"):
+            raise OrganizationConflict("integration source binding changed")
+        if landing and project.metadata.get("execution_suspended"):
+            raise OrganizationConflict("project execution is suspended")
+        if not landing:
+            return
+        if (project.metadata.get("integration_target_branch") != integration.target_branch
+                or project.metadata.get("verification_command") != command
+                or str(VerifiedGit(project.repo_path).path) != record.repository["path"]
+                or str(VerifiedGit(task.repo_path).path) != record.repository["path"]
+                or task.authorized_files != integration.authorization["authorized_files"]):
+            raise OrganizationConflict("integration policy or repository binding changed")
+
+    def _integration_outcome(self, principal, params, status, *, candidate=None, verification=None,
+                             failure=None, note=None, tip=None, marker=None):
+        iid = params.integration_id
+        self._conn.execute(
+            """UPDATE integrations SET status = ?, merged_commit = ?, failure_class = ?, conflict_notes = ?,
+               verification = COALESCE(?, verification) WHERE integration_id = ?""",
+            (status, candidate if status == "merged" else None, failure, note,
+             json.dumps(verification) if verification is not None else None, iid),
+        )
+        self._conn.execute(
+            """UPDATE v2_integration_intents SET candidate_commit = COALESCE(?, candidate_commit),
+               observed_tip = ?, observed_marker = ?, updated_at = ? WHERE integration_id = ?""",
+            (candidate, tip, marker, utc_now(), iid),
+        )
+        result, _ = self._integration_record(params.project_id, iid)
+        if status == "merged":
+            changed = self._conn.execute(
+                "UPDATE tasks SET state = 'COMPLETED', updated_at = ? WHERE task_id = ? AND state = 'AWAITING_INTEGRATION'",
+                (utc_now(), result.integration.task_id),
+            ).rowcount
+            if changed != 1:
+                raise OrganizationConflict("task left integration gate")
+            self._audit(principal, params, "task.transitioned", "task", result.integration.task_id,
+                        source="AWAITING_INTEGRATION", to="COMPLETED", integration_id=iid)
+        self._audit(principal, params, "integration." + status.removeprefix("v2_"), "integration", iid,
+                    candidate_commit=result.candidate_commit, failure_class=failure, observed_tip=tip,
+                    observed_marker=marker)
+        return result
+
+    def _observe_integration(self, principal, params, git, record):
+        """Called only under the write transaction; never writes to Git."""
+        integration = record.integration
+        candidate = record.candidate_commit
+        tip = marker = None
+        try:
+            if git.identity() != record.repository:
+                raise IntegrationPrecheckError("repository identity changed")
+            tip = git.ref(integration.target_branch)
+            marker = git.ref(f"refs/agent-bridge/verified/{integration.integration_id}")
+            evidence = integration.verification or {}
+            if (candidate and marker == candidate and tip and git.ancestor(candidate, tip)
+                    and evidence.get("exit_code") == 0 and evidence.get("status") == "passed"
+                    and evidence.get("merge_commit") == candidate):
+                return self._integration_outcome(principal, params, "merged", candidate=candidate, tip=tip, marker=marker)
+            note = "target does not prove that the exact verified candidate landed"
+        except IntegrationPrecheckError as exc:
+            note = exc.reason
+        else:
+            if params.abandon_unobserved and tip == integration.rollback_ref and marker is None:
+                if self._project(params.project_id).metadata.get("execution_suspended"):
+                    raise OrganizationConflict("project execution is suspended")
+                return self._integration_outcome(principal, params, "failed", failure="abandoned_unobserved",
+                                                 note="Chief abandoned an unobserved attempt; no Git update repeated",
+                                                 tip=tip)
+        if integration.status == "v2_unknown" and (tip, marker, note) == (
+                record.observed_tip, record.observed_marker, integration.conflict_notes):
+            return record
+        return self._integration_outcome(principal, params, "v2_unknown", failure="landing_unknown", note=note,
+                                         tip=tip, marker=marker)
+
+    def run_integration(self, principal, params: RunIntegration, *, ownership_guard=lambda: True):
+        self._authorize(principal, "chief_engineer", params.project_id)
+        # Cross-connection/process serialization. The landing child inherits this
+        # lock, so recovery cannot race a surviving update-ref after parent death.
+        lock_path = os.path.realpath(self._store.db_path) + ".v2-git.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise OrganizationConflict("a V2 integration is already running") from exc
+            return self._run_integration_locked(principal, params, fd, ownership_guard)
+        finally:
+            os.close(fd)
+
+    def _run_integration_locked(self, principal, params, fd, ownership_guard):
+        with self._transaction(write=True):
+            record, command = self._integration_record(params.project_id, params.integration_id)
+            integration = record.integration
+            self._authorize(principal, "chief_engineer", params.project_id, integration.decided_by)
+            git = VerifiedGit(record.repository["path"])
+            if integration.status in {"v2_landing", "v2_unknown"}:
+                self._integration_gate(principal, params, record, command, landing=False)
+                return self._observe_integration(principal, params, git, record)
+            if integration.status != "v2_requested":
+                return record
+            if params.abandon_unobserved:
+                raise OrganizationConflict("only an ambiguous landing can be abandoned")
+            self._integration_gate(principal, params, record, command, landing=True)
+
+        try:
+            if git.identity() != record.repository:
+                raise IntegrationPrecheckError("repository identity changed")
+            git.require_target(integration.target_branch, integration.rollback_ref)
+            files = integration.authorization["authorized_files"]
+            source_paths = git.validate_source(integration.worker_commit, integration.base, integration.rollback_ref, files)
+            with git.staged(integration.worker_commit, integration.rollback_ref, files,
+                            f"Agent Bridge V2 verified integration {integration.integration_id}") as staged:
+                staging, candidate, landed_paths = staged
+                verification = git.verify(command, staging, candidate)
+                verification.update(source_paths=source_paths, landed_paths=landed_paths)
+                with self._transaction(write=True):
+                    if verification["status"] != "passed":
+                        return self._integration_outcome(principal, params, "verification_failed", candidate=candidate,
+                                                         failure="verification", verification=verification)
+                    self._integration_gate(principal, params, record, command, landing=True)
+                    self._integration_outcome(principal, params, "v2_landing", candidate=candidate, verification=verification)
+
+                # The checkpoint must commit before any target ref update. This
+                # short second transaction orders live landing against suspension.
+                return self._land_integration(principal, params, git, fd, ownership_guard)
+        except IntegrationPrecheckError as exc:
+            with self._transaction(write=True):
+                current, _ = self._integration_record(params.project_id, params.integration_id)
+                if current.integration.status != "v2_requested":
+                    raise
+                return self._integration_outcome(principal, params, "conflict" if exc.failure_class == "conflict" else "failed",
+                                                 failure=exc.failure_class, note=exc.reason)
+
+    def _land_integration(self, principal, params, git, fd, ownership_guard):
+        with self._transaction(write=True):
+            record, command = self._integration_record(params.project_id, params.integration_id)
+            integration = record.integration
+            try:
+                self._integration_gate(principal, params, record, command, landing=True)
+                if not ownership_guard():
+                    raise OrganizationConflict("runtime ownership lost")
+                if git.identity() != record.repository:
+                    raise IntegrationPrecheckError("repository identity changed")
+                git.require_target(integration.target_branch, integration.rollback_ref)
+            except (OrganizationConflict, IntegrationPrecheckError) as exc:
+                failure = exc.failure_class if isinstance(exc, IntegrationPrecheckError) else "authorization"
+                return self._integration_outcome(principal, params, "failed", failure=failure, note=str(exc))
+            try:
+                git.land(integration.target_branch, integration.rollback_ref, record.candidate_commit,
+                         f"refs/agent-bridge/verified/{integration.integration_id}", fd)
+            except IntegrationPrecheckError:
+                # A timeout or an unexpected exit is not evidence of non-landing.
+                pass
+            return self._observe_integration(principal, params, git, record)

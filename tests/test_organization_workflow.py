@@ -2,39 +2,63 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import sqlite3
 import subprocess
+import sys
 import threading
 
 import httpx2
 import pytest
 
 from agent_bridge.models import Integration, Project, Review, Task, TaskState
+from agent_bridge.integration import IntegrationPrecheckError
 from agent_bridge.organization import Organization, OrganizationConflict, ReviewDeliverable
 from agent_bridge.runtime.daemon import RuntimeDaemon
 from agent_bridge.runtime.identity import EngineeringPrincipal
 from agent_bridge.storage import JobStore
 from agent_bridge.taskstore import TaskStore
+from agent_bridge.verified_git import VerifiedGit
 
 
 def key(item, request_id):
     return {"responsibility_id": item["responsibility_id"], "expected_revision": item["revision"], "request_id": request_id}
 
 
+TARGET = "refs/heads/delivery"
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def commit_file(repo, name, text):
+    (repo / name).write_text(text)
+    git(repo, "add", "--", name)
+    git(repo, "commit", "-qm", text.strip())
+    return git(repo, "rev-parse", "HEAD")
+
+
 @pytest.fixture
 async def runtime(tmp_path):
     repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "work", str(repo)], check=True)
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    commit_file(repo, "README", "fixture\n")
+    git(repo, "branch", "delivery")
     config = tmp_path / "workers.yaml"
     config.write_text("workers: []\n")
     db = tmp_path / "runtime.db"
     store = JobStore(db)
-    TaskStore(store).insert_project(Project(project_id="p", name="isolated", repo_path=str(repo)))
+    TaskStore(store).insert_project(Project(project_id="p", name="isolated", repo_path=str(repo), metadata={
+        "integration_target_branch": TARGET,
+        "verification_command": "git ls-files --error-unmatch README alice.txt",
+    }))
     TaskStore(store).insert_project(Project(project_id="q", name="other", repo_path=str(repo)))
     store.close()
     roles = {"chief": "chief_engineer", "manager": "engineering_manager", "second": "engineering_manager",
-             "alice": "worker", "bob": "worker", "outsider": "worker", "owner": "product_owner"}
+             "alice": "worker", "bob": "worker", "outsider": "worker", "owner": "product_owner",
+             "other-chief": "chief_engineer", "operator": "runtime_service"}
     principals = {name: EngineeringPrincipal(name, role, frozenset({"q" if name == "outsider" else "p"}))
                   for name, role in roles.items()}
     daemons = []
@@ -108,10 +132,14 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     assert (await call(daemon, "alice", "v2_responsibility_queue"))["items"][0]["task"]["task_id"] == alice["task_id"]
     assert await call(daemon, "manager", "v2_responsibility_queue") == {"items": [], "next_cursor": None}
 
+    repo = db.parent / "repo"
+    base = git(repo, "rev-parse", TARGET)
+
     async def submit(actor, item, suffix):
         acknowledged = await call(daemon, actor, "v2_acknowledge_responsibility", **key(item, f"ack-{suffix}"))
-        artifact = hashlib.sha256(suffix.encode()).hexdigest()
-        args = dict(**key(acknowledged, f"submit-{suffix}"), artifact_ref=f"sha256:{artifact}", summary=suffix)
+        git(repo, "switch", "-qc", suffix, base)
+        artifact = commit_file(repo, f"{actor}.txt", suffix + "\n")
+        args = dict(**key(acknowledged, f"submit-{suffix}"), artifact_ref=f"git:{artifact}", git_base=base, summary=suffix)
         result = await call(daemon, actor, "v2_submit_deliverable", **args)
         assert await call(daemon, actor, "v2_submit_deliverable", **args) == result
         return result
@@ -216,7 +244,7 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         daemon, "manager", "v2_consolidate_deliverables",
         **key(consolidation, "commit-package"), accepted_submission_ids=accepted_submission_ids,
         accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
-        known_limitations=["fixture artifact provenance is not checked"],
+        known_limitations=["fixture verification only"],
         proposed_verification=["run fixture regression suite"],
     )
     assert committed["package"]["package_revision"] == 1
@@ -239,7 +267,7 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         daemon, "manager", "v2_consolidate_deliverables",
         **key(consolidation, "commit-package"), accepted_submission_ids=accepted_submission_ids,
         accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
-        known_limitations=["fixture artifact provenance is not checked"],
+        known_limitations=["fixture verification only"],
         proposed_verification=["run fixture regression suite"],
     )
     assert chief_review["state"] == "acknowledged"
@@ -269,7 +297,7 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         daemon, "manager", "v2_consolidate_deliverables",
         **key(manager_revision, "reconsolidate"), accepted_submission_ids=accepted_submission_ids,
         accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
-        known_limitations=["fixture artifact provenance is not checked", "revised package"],
+        known_limitations=["fixture verification only", "revised package"],
         proposed_verification=["run fixture regression suite"],
     )
     assert revised["package"]["package_revision"] == 2
@@ -309,6 +337,260 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     assert len(store.list_events(kinds=["v2.deliverable.reviewed"])) == 3
     assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
     assert {t.state for t in daemon.service.task_store.list_tasks("p")} == {TaskState.AWAITING_INTEGRATION}
+    request = dict(milestone_id=milestone_id, expected_revision=approved["milestone"]["revision"],
+                   package_id=revised["package"]["package_id"], package_revision=2,
+                   package_decision_id=approved["decision"]["decision_id"])
+    await call(daemon, "chief", "v2_request_integration", 409, **(request | {
+        "package_id": committed["package"]["package_id"], "package_revision": 1,
+        "package_decision_id": corrected["decision"]["decision_id"],
+    }), submission_id=a["submission"]["submission_id"], target_tip=base, request_id="corrected-package")
+    await call(daemon, "chief", "v2_request_integration", 409, **request,
+               submission_id=b["submission"]["submission_id"], target_tip=base, request_id="corrected-submission")
+    prev_tip = base
+    for worker, item, delivered in [("alice", alice, a), ("bob", bob, c)]:
+        args = dict(**request, submission_id=delivered["submission"]["submission_id"], target_tip=prev_tip)
+        await call(daemon, "other-chief", "v2_request_integration", 403, **args, request_id=f"other-{worker}")
+        await call(daemon, "legacy-test", "task_integrate", 403, project_id=None, task_id=item["task_id"], decided_by="chief")
+        intent = await call(daemon, "chief", "v2_request_integration", **args, request_id=f"intent-{worker}")
+        assert intent["integration"]["status"] == "v2_requested"
+        assert intent == await call(daemon, "chief", "v2_request_integration", **args, request_id=f"intent-{worker}")
+        await call(daemon, "chief", "v2_request_integration", 409, **args, request_id=f"duplicate-{worker}")
+        iid = intent["integration"]["integration_id"]
+        await call(daemon, "manager", "v2_run_integration", 403, integration_id=iid)
+        await call(daemon, "other-chief", "v2_run_integration", 403, integration_id=iid)
+        result = await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+        merged = result["integration"]
+        assert merged["status"] == "merged", result
+        landed = git(repo, "rev-parse", TARGET)
+        assert landed == result["observed_tip"] == result["observed_marker"] == merged["merged_commit"]
+        assert git(repo, "rev-list", "--parents", "-1", landed).split() == [
+            landed, prev_tip, delivered["submission"]["artifact_ref"][4:],
+        ]
+        assert merged["verification"]["merge_commit"] == landed
+        assert merged["verification"]["landed_paths"] == [f"{worker}.txt"]
+        assert merged["verification"]["exit_code"] == 0
+        assert git(repo, "show", f"{TARGET}:{worker}.txt") == delivered["submission"]["summary"]
+        assert daemon.service.task_store.get_task(item["task_id"]).state == TaskState.COMPLETED
+        assert result == await call(daemon, "owner", "v2_integration_status", integration_id=iid)
+        assert result == await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+        prev_tip = landed
+    assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
+
+
+async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD"):
+    start, call, db, _ = runtime
+    daemon = await start()
+    repo = db.parent / "repo"
+    milestone_id, (alice, bob) = await begin(daemon, call)
+    await call(daemon, "chief", "v2_configure_integration", 403, request_id="config-no", target_branch=TARGET,
+               verification_command=command)
+    await call(daemon, "operator", "v2_configure_integration", request_id="config-yes", target_branch=TARGET,
+               verification_command=command)
+    await call(daemon, "chief", "v2_cancel_responsibility", **key(bob, "cancel-bob"), reason="fixture single task")
+    base = git(repo, "rev-parse", TARGET)
+    if case == "foreign":
+        foreign = db.parent / "foreign"
+        git(repo, "clone", "-q", "--no-hardlinks", str(repo), str(foreign))
+        git(foreign, "config", "user.name", "Fixture")
+        git(foreign, "config", "user.email", "fixture@example.invalid")
+        oid = commit_file(foreign, "alice.txt", "foreign\n")
+    elif case == "missing":
+        oid = "0" * 40
+    elif case == "blob":
+        oid = git(repo, "rev-parse", "HEAD:README")
+    elif case == "digest":
+        oid = None
+    else:
+        oid = commit_file(repo, "unapproved.txt" if case == "scope" else "alice.txt", "approved\n")
+    target = base
+    if case == "conflict":
+        git(repo, "switch", "-qc", "independent", base)
+        target = commit_file(repo, "alice.txt", "conflicting\n")
+        git(repo, "update-ref", TARGET, target, base)
+    work = await call(daemon, "alice", "v2_acknowledge_responsibility", **key(alice, "ack-work"))
+    artifact = {"artifact_ref": f"git:{oid}", "git_base": oid if case == "wrong-base" else base} if oid else {
+        "artifact_ref": "sha256:" + "a" * 64,
+    }
+    delivered = await call(daemon, "alice", "v2_submit_deliverable", **key(work, "submit"), **artifact, summary="fixture")
+    sub = delivered["submission"]["submission_id"]
+    review = await call(daemon, "manager", "v2_acknowledge_responsibility", **key(delivered["review"], "ack-review"))
+    accepted = await call(daemon, "manager", "v2_review_deliverable", **key(review, "accept"), submission_id=sub,
+                          verdict="accept", feedback="fixture review")
+    manager = await call(daemon, "manager", "v2_acknowledge_responsibility", **key(accepted["next_responsibility"], "ack-package"))
+    package = await call(daemon, "manager", "v2_consolidate_deliverables", **key(manager, "package"),
+                         accepted_submission_ids=[sub], accepted_decision_ids=[sub], scope_coverage={"fixtures": [sub]})
+    chief = await call(daemon, "chief", "v2_acknowledge_responsibility", **key(package["handoff"], "ack-chief"))
+    package_ref = {k: package["package"][k] for k in ("package_id", "package_revision")}
+    approved = await call(daemon, "chief", "v2_review_consolidation", **key(chief, "approve"), **package_ref,
+                          verdict="approve", feedback="fixture approval")
+    args = dict(**package_ref, milestone_id=milestone_id, expected_revision=approved["milestone"]["revision"],
+                package_decision_id=approved["decision"]["decision_id"], submission_id=sub, target_tip=target)
+    intent = await call(daemon, "chief", "v2_request_integration", 409 if case == "digest" else 200,
+                        **args, request_id="intent")
+    return daemon, repo, target, args, intent, alice["task_id"]
+
+
+@pytest.mark.parametrize("case,status,failure", [
+    ("missing", "failed", "artifact"), ("foreign", "failed", "artifact"), ("blob", "failed", "artifact"),
+    ("wrong-base", "failed", "artifact"), ("scope", "failed", "file_scope"),
+    ("conflict", "conflict", "conflict"), ("verify", "verification_failed", "verification"),
+    ("dirty-verifier", "verification_failed", "verification"), ("checked-out", "failed", "target_checked_out"),
+    ("swapped-repo", "failed", "precheck"),
+])
+async def test_verified_integration_refuses_invalid_git(runtime, case, status, failure):
+    _, call, _, _ = runtime
+    commands = {"verify": "git ls-files --error-unmatch missing.txt",
+                "dirty-verifier": "sh -c 'printf changed > alice.txt'"}
+    daemon, repo, target, _, intent, task = await approved_intent(
+        runtime, case, command=commands.get(case, "git diff --check HEAD^ HEAD"),
+    )
+    if case == "checked-out":
+        git(repo, "switch", "-q", "delivery")
+    if case == "swapped-repo":
+        old = repo.with_name("old-repo")
+        repo.rename(old)
+        git(old, "clone", "-q", "--no-hardlinks", str(old), str(repo))
+        git(repo, "branch", "delivery", target)
+    iid = intent["integration"]["integration_id"]
+    result = await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+    assert result["integration"]["status"] == status, result
+    assert result["integration"]["failure_class"] == failure
+    assert git(repo, "rev-parse", TARGET) == target
+    assert not git(repo, "for-each-ref", "refs/agent-bridge/verified")
+    assert daemon.service.task_store.get_task(task).state == TaskState.AWAITING_INTEGRATION
+
+
+async def test_digest_is_not_an_integrable_artifact(runtime):
+    daemon, repo, target, _, _, _ = await approved_intent(runtime, "digest")
+    assert git(repo, "rev-parse", TARGET) == target
+    assert daemon.service.task_store.list_integrations() == []
+
+
+@pytest.mark.parametrize("crash", ["before-checkpoint", "before-landing", "after-landing", "ambiguous-return"])
+async def test_verified_integration_restart(runtime, monkeypatch, crash):
+    start, call, _, _ = runtime
+    daemon, repo, target, args, intent, task = await approved_intent(runtime, crash)
+    iid = intent["integration"]["integration_id"]
+    original_land = VerifiedGit.land
+
+    def interrupted(*args, **kwargs):
+        if crash in {"after-landing", "ambiguous-return"}:
+            assert original_land(*args, **kwargs).returncode == 0
+        if crash == "ambiguous-return":
+            raise IntegrationPrecheckError("reply lost after update-ref", "infrastructure")
+        raise RuntimeError("fixture interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VerifiedGit, "verify" if crash == "before-checkpoint" else "land", interrupted)
+        await call(daemon, "chief", "v2_run_integration", 200 if crash == "ambiguous-return" else 500, integration_id=iid)
+    checkpoint = await call(daemon, "chief", "v2_integration_status", integration_id=iid)
+    assert checkpoint["integration"]["status"] == {
+        "before-checkpoint": "v2_requested", "before-landing": "v2_landing",
+        "after-landing": "v2_landing", "ambiguous-return": "merged",
+    }[crash]
+    if crash != "ambiguous-return":
+        assert daemon.service.task_store.get_task(task).state == TaskState.AWAITING_INTEGRATION
+    await daemon.stop()
+    daemon = await start()
+    if crash != "before-checkpoint":
+        def unexpected_landing(*args, **kwargs):
+            pytest.fail("recovery attempted a second landing")
+        monkeypatch.setattr(VerifiedGit, "land", unexpected_landing)
+    if crash == "after-landing":
+        # Show that recovery proves the exact candidate, not the latest tip.
+        git(repo, "switch", "-qc", "after-land", TARGET)
+        advanced = commit_file(repo, "other.txt", "independent advance\n")
+        git(repo, "update-ref", TARGET, advanced, checkpoint["candidate_commit"])
+        await call(daemon, "owner", "v2_set_suspension", request_id="suspend-recovery", suspended=True,
+                   expected_revision=0, reason="recover read-only during suspension")
+    result = await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+    if crash == "before-landing":
+        assert result["integration"]["status"] == "v2_unknown"
+        assert result["observed_tip"] == target == git(repo, "rev-parse", TARGET)
+        assert result["observed_marker"] is None
+        await call(daemon, "chief", "v2_request_integration", 409, **args, request_id="still-unknown")
+        abandoned = await call(daemon, "chief", "v2_run_integration", integration_id=iid, abandon_unobserved=True)
+        assert abandoned["integration"]["failure_class"] == "abandoned_unobserved"
+        assert daemon.service.task_store.get_task(task).state == TaskState.AWAITING_INTEGRATION
+        await call(daemon, "chief", "v2_request_integration", **args, request_id="fresh-explicit-intent")
+    else:
+        assert result["integration"]["status"] == "merged"
+        assert result["observed_marker"] == result["integration"]["merged_commit"]
+        assert result["observed_tip"] == git(repo, "rev-parse", TARGET)
+        if crash == "after-landing":
+            assert result["integration"]["merged_commit"] == checkpoint["candidate_commit"] != advanced
+        assert daemon.service.task_store.get_task(task).state == TaskState.COMPLETED
+
+
+async def test_verified_landing_cas_and_suspension(runtime, monkeypatch):
+    _, call, _, _ = runtime
+    daemon, repo, target, args, intent, task = await approved_intent(runtime, "race")
+    iid = intent["integration"]["integration_id"]
+    await call(daemon, "owner", "v2_set_suspension", request_id="hold", suspended=True, expected_revision=0, reason="hold")
+    await call(daemon, "chief", "v2_run_integration", 409, integration_id=iid)
+    await call(daemon, "owner", "v2_set_suspension", request_id="resume", suspended=False, expected_revision=1, reason="resume")
+    git(repo, "switch", "-qc", "race", target)
+    advanced = commit_file(repo, "other.txt", "racing change\n")
+    original_land = VerifiedGit.land
+
+    def competing_update(self, *args, **kwargs):
+        git(repo, "update-ref", TARGET, advanced, target)
+        assert original_land(self, *args, **kwargs).returncode != 0
+        raise IntegrationPrecheckError("ambiguous return", "infrastructure")
+
+    monkeypatch.setattr(VerifiedGit, "land", competing_update)
+    result = await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+    assert result["integration"]["status"] == "v2_unknown"
+    assert result["observed_tip"] == git(repo, "rev-parse", TARGET) == advanced
+    assert result["observed_marker"] is None
+    assert daemon.service.task_store.get_task(task).state == TaskState.AWAITING_INTEGRATION
+    await call(daemon, "chief", "v2_request_integration", 409, **(args | {"target_tip": advanced}), request_id="blocked-new")
+
+
+@pytest.mark.parametrize("after_update", [False, True])
+async def test_reconcile_after_executor_process_exit(runtime, after_update):
+    start, call, db, _ = runtime
+    daemon, repo, target, _, intent, task = await approved_intent(runtime, "process-exit")
+    iid = intent["integration"]["integration_id"]
+    await daemon.stop()
+    script = """
+import os
+import sys
+from agent_bridge.organization import Organization, RunIntegration
+from agent_bridge.runtime.identity import EngineeringPrincipal
+from agent_bridge.storage import JobStore
+from agent_bridge.verified_git import VerifiedGit
+
+original = VerifiedGit.land
+def exit_mid_landing(self, *args):
+    if sys.argv[3] == 'True':
+        assert original(self, *args).returncode == 0
+    os._exit(91)
+VerifiedGit.land = exit_mid_landing
+p = EngineeringPrincipal('chief', 'chief_engineer', frozenset({'p'}))
+Organization(JobStore(sys.argv[1]), [p]).run_integration(p, RunIntegration(project_id='p', integration_id=sys.argv[2]))
+"""
+    child = subprocess.run([sys.executable, "-c", script, str(db), iid, str(after_update)], timeout=20, capture_output=True)
+    assert child.returncode == 91, child.stderr.decode()
+    daemon = await start()
+    status = await call(daemon, "chief", "v2_integration_status", integration_id=iid)
+    assert status["integration"]["status"] == "v2_landing"
+    assert daemon.service.task_store.get_task(task).state == TaskState.AWAITING_INTEGRATION
+    assert git(repo, "rev-parse", TARGET) == (status["candidate_commit"] if after_update else target)
+    result = await call(daemon, "chief", "v2_run_integration", integration_id=iid)
+    assert result["integration"]["status"] == ("merged" if after_update else "v2_unknown")
+    assert daemon.service.task_store.get_task(task).state == (
+        TaskState.COMPLETED if after_update else TaskState.AWAITING_INTEGRATION
+    )
+    # A hard stop leaves only a detached worktree. Clean this fixture's entry
+    # without pruning any worktrees outside its disposable repository.
+    for entry in git(repo, "worktree", "list", "--porcelain").split("\n\n"):
+        lines = entry.splitlines()
+        if "detached" in lines:
+            staging = lines[0].removeprefix("worktree ")
+            git(repo, "worktree", "remove", "--force", staging)
+            from pathlib import Path
+            Path(staging).parent.rmdir()
 
 
 async def test_consolidation_rejects_all_cancelled_fixture(runtime):

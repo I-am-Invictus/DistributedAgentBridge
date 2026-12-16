@@ -22,6 +22,7 @@ credentials, subscriptions, or quotas.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
@@ -845,6 +846,13 @@ def _organization_operation(name, params_model, result_model):
     return OperationSpec(f"v2_{name}", params_model, result_model, handler, principal_bound=True)
 
 
+async def _op_v2_run_integration(service, params, principal):
+    if not service._is_owner or not service._check_ownership():
+        raise OwnershipLostError("runtime ownership required for verified integration")
+    return await asyncio.to_thread(service.organization.run_integration, principal, params,
+                                   ownership_guard=lambda: service._is_owner and service._check_ownership())
+
+
 _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("create_milestone", org.CreateMilestone, org.MilestoneResult),
     _organization_operation("advance_milestone", org.AdvanceMilestone, org.MilestoneResult),
@@ -861,6 +869,11 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("consolidate_deliverables", org.ConsolidateDeliverables, org.ConsolidationCommitResult),
     _organization_operation("chief_review_package", org.PackageQuery, org.PackageReadResult),
     _organization_operation("review_consolidation", org.ReviewConsolidation, org.ChiefReviewResult),
+    _organization_operation("request_integration", org.RequestIntegration, org.VerifiedIntegrationResult),
+    _organization_operation("configure_integration", org.ConfigureIntegration, Project),
+    _organization_operation("integration_status", org.IntegrationQuery, org.VerifiedIntegrationResult),
+    OperationSpec("v2_run_integration", org.RunIntegration, org.VerifiedIntegrationResult,
+                  _op_v2_run_integration, principal_bound=True),
     OperationSpec("v2_chief_roadmap", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_chief_roadmap, principal_bound=True),
     OperationSpec("v2_manager_project", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_manager_project, principal_bound=True),
     OperationSpec("worker_list", WorkerListParams, WorkerListResponse, _op_worker_list),

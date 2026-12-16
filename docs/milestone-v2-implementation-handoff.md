@@ -6,8 +6,9 @@
 `f1b5398`; initial Manager consolidation in `96feea6`. These are development
 commits, not a production deployment or manual acceptance. The runtime runs
 the two-worker workflow without invoking any model. The current candidate also
-contains the Assignment B Chief package review path; nothing is integrated,
-Git-verified, or accepted at milestone level by this increment.
+contains the Assignment B Chief package review path (`ff42de4`) and Assignment
+C's verified local Git landing. Milestone-level verification and manual
+acceptance are not implemented. Nothing has been deployed.
 
 ## Source of truth
 
@@ -16,7 +17,7 @@ Git-verified, or accepted at milestone level by this increment.
 | Authentication | `runtime/identity.py`, `runtime/transport.py`, and `runtime/daemon.py`. The daemon loads an operator-owned, mode-0600 regular file with `token`, `principal_id`, `role`, and explicit `projects` per entry. Use distinct high-entropy credentials, stable principal IDs, and restart for changes. Legacy and principal-bound RPC credentials are disjoint. |
 | Authorization | `Organization._authorize` checks the server-bound principal, role, project grant, and exact owner when applicable. `owner_id` on assignment/transfer is a target, never the actor. `milestones.owner` is descriptive only. |
 | Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 planning/execution uses `planned@1 -> ready@2 -> planning@3 -> executing@4`; Assignment B adds exact-package `executing -> engineering_review -> verification` with correction returning to `executing`. |
-| Persistence | `storage.py` migrations 6 through 9 extend the same DB; `tasks` stores assignment intent and task state, not a new task database. `engineering_responsibilities` owns handoffs; `deliverable_submissions`, `deliverable_decisions`, `consolidated_packages`, and `package_review_decisions` are append-only exact-revision evidence. Existing job/attempt/review/integration rows remain legacy evidence, not V2 substitutes. |
+| Persistence | `storage.py` migrations 6 through 10 extend the same DB. `tasks` stores task state, `engineering_responsibilities` owns handoffs, and submissions, deliverable decisions, packages and package decisions are append-only. Schema 10 adds `deliverable_submissions.git_base` and `v2_integration_intents` linked to the existing `integrations` table. Only rows with a V2 intent binding are V2 integration evidence. |
 | Compatibility | `taskstore.py`, legacy principal packets, and `integration.py` fence old writers. No new legacy milestones or milestone-linked legacy tasks. After a project has a V2 milestone, legacy task creation and project metadata writes for that project are rejected; historical tasks and milestones retain their existing semantics. V2 dependency edges are immutable at creation, same-project and V2-only; historical `done` is never V2 `accepted`. |
 | Read models | `v2_responsibility_queue` shows only the current owner's open responsibilities and associated task/review/correction context. Cursor sorts by `responsibility_id`; each page is a SQLite snapshot, not a cross-page snapshot. `v2_accepted_deliverables` returns exact accepted revisions and separate cancelled task IDs for the assigned consolidation owner. |
 
@@ -65,7 +66,8 @@ Git-verified, or accepted at milestone level by this increment.
 
 Use `POST /v1/rpc`, `Authorization: Bearer <principal token>`, and
 `{"protocol_version":1,"op":"...","params":{...}}`. All operations below take
-`project_id`; all mutations take `request_id`. Request schemas reject unknown
+`project_id`; mutations take `request_id` except `run_integration`, which uses
+the durable integration ID as its replay boundary. Request schemas reject unknown
 fields and type coercion. `400` is invalid input (including unsupported target
 names), `403` is authorization failure, `404` is absent in the provided scope,
 and `409` is a current-state, stale-revision, suspension, or replay conflict.
@@ -79,13 +81,17 @@ and `409` is a current-state, stale-revision, suspension, or replay conflict.
 | `start_execution` | Assigned Manager | `responsibility_id`, `expected_revision`, `expected_milestone_revision`, `assignments` (1–16). Each has `worker_id`, `title`, `spec`, `acceptance_criteria`, exact repo-relative `authorized_files`, optional `max_revisions` (default 3, range 1–10). Returns `{milestone, planning, assignments}`. |
 | `acknowledge_responsibility` | Exact assigned owner | `responsibility_id`, `expected_revision`; returns updated responsibility. |
 | `transfer_responsibility` / `cancel_responsibility` | Chief | `responsibility_id`, `expected_revision`, `reason`; transfer also takes new `owner_id`. Returns updated responsibility. |
-| `submit_deliverable` | Assigned worker | `responsibility_id`, `expected_revision`, `artifact_ref` (`git:` plus 40 lowercase hex or `sha256:` plus 64), `summary`; returns `{submission, review}`. |
+| `submit_deliverable` | Assigned worker | `responsibility_id`, `expected_revision`, `artifact_ref` (`git:` plus 40 lowercase hex or `sha256:` plus 64), `summary`, optional `git_base` (40 lowercase hex, Git only). Returns `{submission, review}`. A digest-only artifact cannot land. |
 | `review_deliverable` | Assigned Manager | `responsibility_id`, `expected_revision`, `submission_id`, `verdict` (`accept` / `correct`), `feedback`; returns `{decision, next_responsibility}`. Correction cannot exceed the planned revision budget. |
 | `responsibility_queue` | Worker, Manager | Optional `after` and `limit` (1–50). Returns `{items, next_cursor}`, each item containing `responsibility`, optional `task`, `submission`, `feedback`. |
 | `accepted_deliverables` | Consolidation owner | `milestone_id`; returns `{accepted: [{submission, decision}], cancelled_task_ids}`. |
 | `consolidate_deliverables` | Assigned Manager | `responsibility_id`, `expected_revision`, exact `accepted_submission_ids` and `accepted_decision_ids`, `scope_coverage` mapping each covered requirement to accepted submission IDs, `known_limitations`, `proposed_verification`. Returns `{package, handoff}` and advances to `engineering_review`. |
 | `chief_review_package` | Assigned Chief | `responsibility_id`, `expected_revision`; returns only the exact package bound to that open Chief responsibility. |
 | `review_consolidation` | Assigned Chief | `responsibility_id`, `expected_revision`, `package_id`, `package_revision`, `verdict` (`approve` / `correct`), `feedback`. Approval advances to `verification`; correction retains the package and hands a new consolidation responsibility to the prior Manager. |
+| `configure_integration` | Operator-bound `runtime_service` | `target_branch` (full `refs/heads/...`), `verification_command` (argv text parsed with `shlex`). Requires an existing V2 milestone, returns the project, and cannot change policy once the first intent exists. Does not opt into legacy or autonomous landing. |
+| `request_integration` | Exact approving Chief | `milestone_id`, `expected_revision`, `package_id`, `package_revision`, `package_decision_id`, `submission_id`, `target_tip` (exact prior target OID). Optional `source_base` explicitly binds older Git submissions without a recorded base; it may not override a submitted base. Returns the durable `v2_requested` receipt; no staging or ref writes. |
+| `run_integration` | Exact approving Chief | `integration_id`, optional `abandon_unobserved` (default `false`). Runs the local executor or reconciles a prior attempt. No `request_id`; rerun with the same intent ID after a lost reply. Terminal calls return current recorded evidence. |
+| `integration_status` | Project Chief or Product Owner | `integration_id`. Read-only snapshot of the integration and intent evidence. Does not recheck Git or accept a milestone. |
 | `chief_roadmap` / `manager_project` | Chief / Manager | Bootstrap reads return the project and, for Chief, milestones. These are not new queue authorities. |
 
 Examples (use IDs and revisions from the preceding responses):
@@ -106,6 +112,67 @@ Examples (use IDs and revisions from the preceding responses):
 {"protocol_version":1,"op":"v2_review_deliverable","params":{"project_id":"p","request_id":"review-1","responsibility_id":"resp-review","expected_revision":2,"submission_id":"sub-example","verdict":"correct","feedback":"Assert the decoded value, not merely that parsing succeeds"}}
 ```
 
+## Verified Git integration
+
+1. Configure an operator-owned local Git repository with a named delivery
+   branch **not checked out in any worktree**. Set Git committer identity and
+   use `v2_configure_integration` with an explicit project-scoped
+   `runtime_service` credential. The authority may supply a command; Chief
+   and workers cannot. A worker submits one exact local commit and its exact
+   single parent. Older Git submissions may use a Chief-attested `source_base`
+   which Git must still independently validate. Old digest-only approvals stay
+   blocked; never invent a Git reference. Reopening those submissions is a
+   future correction decision, not a migration or operator override.
+2. The approving Chief explicitly requests one intent per selected accepted
+   submission at the current verification revision. Authorization, the
+   `integrations` row, `v2_integration_intents` row, event and request receipt
+   commit together. Repository identity is read during authorization; no worktree
+   or ref is written before the intent commits. The intent captures canonical
+   root/common directory and local filesystem identity, the exact approval and
+   submission, target and old tip, source/base, policy, and exact file scope.
+3. `Organization` owns the state transitions. `verified_git.py` validates the
+   commit objects in that repository, requires the submitted base on target
+   history, and independently checks NUL-delimited source and landed diffs
+   against the assignment. It stages a two-parent merge in a detached worktree
+   and runs the existing verification command runner on that exact candidate.
+   Both before and after verification the staging HEAD and tracked checkout must
+   match. The result includes command, exit code, output tail, candidate OID
+   and actual source/landing paths. Neither model claims nor record-only Git
+   statuses qualify.
+4. Before landing, SQLite commits `v2_landing` with the candidate and passing
+   verification. A separate short write transaction rechecks authorization,
+   policy, suspension and runtime ownership; Git compares the exact authorized
+   target ref against the old OID and writes the candidate plus a unique
+   `refs/agent-bridge/verified/<integration_id>` marker in one Git ref
+   transaction. No remote operation or update to a checked-out target is
+   requested. The lock at `<db>.v2-git.lock` serializes executor calls on the
+   database and is inherited by the landing child across parent interruption.
+5. The executor observes the exact marker and exact target ref. Only a marker
+   equal to the verified candidate, with the target containing that candidate,
+   can produce V2 `merged` and `tasks.COMPLETED` in one SQLite transaction.
+   `merged_commit` is the candidate, not a later target tip. The status payload
+   includes `integration`, `package_decision_id`, `submission_id`,
+   `milestone_revision`, `repository`, `candidate_commit`, `observed_tip`,
+   `observed_marker`, and `updated_at`. Milestone state stays `verification`.
+
+### Recovery Contract
+
+| Durable state | Same-ID action after restart or lost response |
+|---|---|
+| `v2_requested` | No target write was authorized yet. Run may stage again, subject to current authorization/suspension. |
+| `v2_landing` / `v2_unknown` | Observe Git only, even during suspension. Exact marker and reachability can finalize previously executed work. Missing, mismatched, or inaccessible proof stays `v2_unknown`; no Git update is repeated. |
+| `failed`, `conflict`, `verification_failed` | Return the existing outcome. A new explicit intent may be requested, subject to all current gates. |
+| `merged` | Return immutable application-level landing evidence. This is a historical observation, not a new check of branch contents. |
+
+For an unobserved attempt, the approving Chief can explicitly pass
+`abandon_unobserved: true` while unsuspended. This retires the attempt only
+if the recorded repository is still present, the target is exactly the old
+tip, and there is no marker. A fresh request is separate. If the marker and
+target disagree or the target moved without proof, investigate; do not create
+a marker by hand, reset the target, or clear DB evidence to retry. Direct Git
+and SQLite operators remain trusted; do not externally rewrite the marker
+namespace, rebind repositories, or check out the target during integration.
+
 ## Verification and limitations
 
 In the isolated runtime worktree, install the development dependencies into a
@@ -121,25 +188,56 @@ HTTP and a real daemon, with an isolated Git repository and a fresh database.
 It covers credential and owner isolation, rollback after a decision write but
 before handoff, multi-connection concurrent review, migration/restart behavior,
 correction/resubmission, exact consolidation inputs, package rollback and
-Chief correction/review. Lifecycle concurrency
+Chief correction/review, and two real reviewed commits integrated through the
+daemon. It also covers wrong repositories/objects/bases, scope boundaries,
+conflicts, dirty or failing verification, checked-out targets, CAS races,
+suspension, unauthorized and legacy attempts, replay, injected lost outcomes,
+and abrupt executor process exit immediately before and after the ref update.
+Lifecycle concurrency
 and migration are independently exercised in `test_milestone_v2.py` and
-`test_migration.py`. The fixture repository and submitted digests do not prove
-artifact existence; implementation work was intentionally simulated without a
-worker adapter or model invocation.
-The focused command passed 61 tests after Assignment B; the final full
-hermetic suite passed 649 tests for the current candidate.
+`test_migration.py`. Fixtures use disposable repositories, staging worktrees,
+isolated SQLite databases and no model or worker adapter. Assignment C focused:
+79 passed. Full hermetic runtime suite: 667 passed.
 
-Known limits: digest syntax is checked but contents, repository provenance,
-file boundaries on disk, and test claims are not yet verified. Assignment B
-does not add Git integration, artifact verification, or milestone acceptance.
-There is no V2 job launcher, outbox/notification delivery, integration
-authorization or verified landing, milestone acceptance, or automatic
-progression. Legacy credential holders remain trusted operators of the legacy
+Known limits: SHA-1 Git, a single-parent source, an operator-managed repository
+and an unchecked-out target only. Local object availability and validated
+lineage are not a cryptographic identity attestation for the worker. The
+verification worktree is not a sandbox: the operator must trust the command,
+repository configuration and any reviewed code it executes. The short final
+Git gate holds the SQLite writer lock; this is not a distributed transaction
+or a guarantee against external ref rewrites, filesystem substitution races,
+or split Git/DB backups. An abrupt exit may leave a detached staging worktree;
+inspect it before removing it. Use a local filesystem with working advisory
+locks; do not unlink the lock file while the runtime may be active. There is no
+V2 job launcher, outbox, background integration retry, milestone acceptance,
+or automatic progression. Legacy credential holders remain trusted operators of the legacy
 API; unscoped freeform jobs are not a V2 isolation sandbox or evidence source.
 Keep legacy credentials out of role sessions. An operator with direct SQLite
 file/DDL access is outside the application authorization boundary. V2 events
 are not activated by the old manager dispatcher. No production migration or
 configuration change is implied by the implementation.
+
+### Assignment D Start Here
+
+1. Add a forward migration and immutable milestone evidence referencing the
+   current milestone revision, approved package and decision, each exact
+   accepted submission and its joined V2 `merged` intent. Reject legacy
+   merges, unknown outcomes, and incomplete or cancelled required scope.
+2. Independently recheck repository identity, exact target and marker refs,
+   and reachability for every referenced candidate at the chosen target
+   snapshot. Bind required automated checks and manual test results to that
+   snapshot and package. A previously completed task is not evidence that a
+   later ref still contains its changes, and a per-merge verifier is not a
+   substitute for a required milestone-level check.
+3. Add a named Product Owner responsibility and authenticated revision-checked
+   manual accept/correct mutation. Commit evidence binding, decision,
+   transition, audit and request receipt together. Block stale, suspended,
+   incomplete and mismatched evidence; preserve history on corrections and
+   define how to reopen only authorized work without replaying landed intents.
+4. Extend the real-daemon workflow through manual acceptance and dependency
+   eligibility; add stale ref/check, cancellation, suspension, replay and
+   correction tests. Re-run the focused and full hermetic commands above.
+   Do not enable automatic acceptance or production integration.
 
 ## Dependency-ordered assignments
 
@@ -171,7 +269,7 @@ split package state, review, and transition into independent writing agents.
 
 ## Cost-first evidence
 
-Statuses apply to this foundational increment, not the whole product.
+Statuses apply through Assignment C, not the whole product.
 
 | Principle | Status | Evidence or follow-up |
 |---|---|---|
@@ -183,10 +281,10 @@ Statuses apply to this foundational increment, not the whole product.
 | 6 | Architecturally supported but not implemented | Durable audit and responsibilities; E/I add event-triggered activation. |
 | 7 | Partially implemented | Single bounded plan batch; A/B consolidate decisions before Chief review. |
 | 8 | Partially implemented | Bounded assignment/queue fields with no transcripts; F adds token-aware context. |
-| 9 | Implemented and verified | Request receipts, unique active slots, exact revisions and concurrent/replay tests. |
+| 9 | Implemented and verified | Request receipts, unique active slots, exact revisions, serialized V2 execution, and read-only ambiguous-landing recovery tested. |
 | 10 | Architecturally supported but not implemented | RPCs do not encode providers; only configured principals. |
 | 11 | Deferred to a specific future phase | I must choose lowest-cost capable configured model. |
-| 12 | Partially implemented | Revision/decision and rework evidence persisted; no V2 invocation or verified Git-output metrics yet. |
+| 12 | Partially implemented | Revision, rework and exact local landing/verification evidence persisted; no V2 invocation accounting, verification duration metrics or aggregated verified-output/cost metrics. |
 | 13 | Deferred to a specific future phase | I must bind activation to existing budget policy; no V2 invoker now. |
 | 14 | Implemented and verified | No model escalation path exists in the deterministic workflow or fixtures. |
 | 15 | Implemented and verified | Regression suite plus persisted rollback, restart, authorization and concurrency evidence; does not prove production readiness. |

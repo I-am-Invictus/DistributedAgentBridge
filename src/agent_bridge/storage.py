@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -456,6 +456,23 @@ _V9_DDL = (
             BEGIN SELECT RAISE(ABORT, 'consolidated evidence is immutable'); END"""
         for table in ("consolidated_packages", "package_review_decisions") for op in ("update", "delete")
     ),
+)
+
+
+_V10_DDL = (
+    """CREATE TABLE IF NOT EXISTS v2_integration_intents (
+        integration_id TEXT PRIMARY KEY NOT NULL REFERENCES integrations,
+        project_id TEXT NOT NULL REFERENCES projects,
+        task_id TEXT NOT NULL REFERENCES tasks,
+        package_decision_id TEXT NOT NULL REFERENCES package_review_decisions,
+        submission_id TEXT NOT NULL REFERENCES deliverable_submissions,
+        milestone_revision INTEGER NOT NULL,
+        repository TEXT NOT NULL, verification_command TEXT NOT NULL,
+        candidate_commit TEXT, observed_tip TEXT, observed_marker TEXT,
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_integration_submission ON v2_integration_intents(submission_id)",
+    "CREATE INDEX IF NOT EXISTS v2_integration_task ON v2_integration_intents(task_id)",
 )
 
 
@@ -612,6 +629,19 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 9")
         version = max(current, 9)
+    if version < 10:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 10:
+                if not _column_exists(conn, "deliverable_submissions", "git_base"):
+                    conn.execute("ALTER TABLE deliverable_submissions ADD COLUMN git_base TEXT")
+                for ddl in _V10_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 10")
+        version = max(current, 10)
     return version
 
 
@@ -653,6 +683,10 @@ class JobStore:
     def schema_version(self) -> int:
         """The schema version this database is at after initialization."""
         return self._schema_version
+
+    @property
+    def db_path(self) -> str:
+        return self._db_path
 
     @property
     def connection(self) -> sqlite3.Connection:

@@ -507,7 +507,7 @@ class IntegrationExecutor:
 
             # --- verification (fail-closed for autonomous; DD-2) -----------
             verification = self._run_verification(
-                project_metadata, staging, merge_commit
+                project_metadata, staging, merge_commit, timeout=self._verification_timeout
             )
             blocked = self._verification_gate(
                 verification, autonomous=autonomous, merge_commit=merge_commit
@@ -641,11 +641,14 @@ class IntegrationExecutor:
             )
         return None
 
+    @staticmethod
     def _run_verification(
-        self,
         project_metadata: dict[str, Any],
         staging: str,
         merge_commit: str,
+        *,
+        timeout: float = DEFAULT_VERIFICATION_TIMEOUT_SECONDS,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run the project verification command in the staging worktree.
 
@@ -665,7 +668,9 @@ class IntegrationExecutor:
                 cwd=staging,
                 capture_output=True,
                 text=True,
-                timeout=self._verification_timeout,
+                timeout=timeout,
+                env=env,
+                errors="replace",
             )
         except subprocess.TimeoutExpired:
             return {

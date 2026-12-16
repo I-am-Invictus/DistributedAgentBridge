@@ -79,6 +79,7 @@ def test_registry_mirrors_mcp_tool_surface():
         "v2_cancel_responsibility", "v2_start_execution", "v2_submit_deliverable",
         "v2_review_deliverable", "v2_responsibility_queue", "v2_accepted_deliverables",
         "v2_consolidate_deliverables", "v2_chief_review_package", "v2_review_consolidation",
+        "v2_configure_integration", "v2_request_integration", "v2_run_integration", "v2_integration_status",
     }
     assert PROTOCOL_VERSION == 1
     assert RUNTIME_NAME == "agent-bridge-runtime"
