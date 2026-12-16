@@ -1,13 +1,17 @@
-"""Phase 4B/4D/4E: versioned SQLite migration tests.
+"""Phase 4B/4D/4E/A: versioned SQLite migration tests.
 
 Covers the v0 -> v1 migration (table creation, additive ``jobs`` columns,
 replay safety, the forward-only guard against newer schemas, and migration of
 a pre-existing v0 database with live rows), the Phase 4D v1 -> v2 migration
 (the engineering-manager layer: ``escalations``, ``manager_batches``,
-``manager_decisions``, ``metrics_counters``), and the Phase 4E v2 -> v3
+``manager_decisions``, ``metrics_counters``), the Phase 4E v2 -> v3
 migration (the principal-engineer interface and cost-first controls:
 ``principal_packets``, ``principal_responses``, ``cost_policy``,
-``cost_usage``), including migration of pre-existing databases with live rows.
+``cost_usage``), and the Phase A v4 -> v5 migration (the additive
+milestone-domain columns: ``objective``, ``scope``, ``exclusions``, ``owner``,
+``acceptance_policy``, ``priority``, ``required_deliverables``,
+``verification_requirements``), including migration of pre-existing databases
+with live rows.
 """
 
 import sqlite3
@@ -347,3 +351,128 @@ def test_v2_database_migrates_to_v3_with_live_rows(tmp_path):
         store.connection.commit()
     finally:
         store.close()
+
+
+# ------------------------------------------------------- Phase A: v4 -> v5
+
+
+def _v5_milestone_columns():
+    return {column for column, _ in storage._V5_MILESTONE_COLUMNS}
+
+
+def _build_v4_database(db_path):
+    """Create a database shaped exactly like pre-Phase-A (v4): base schema +
+    v1/v2/v3 tables + v4 integration columns, pinned at ``user_version = 4``,
+    with one live legacy-shaped ``milestones`` row (original columns only)."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(storage._SCHEMA)
+        conn.executescript(storage._SCHEMA_V1_TABLES)
+        conn.executescript(storage._SCHEMA_V2_TABLES)
+        conn.executescript(storage._SCHEMA_V3_TABLES)
+        with conn:
+            for column, coltype in storage._V4_INTEGRATION_COLUMNS:
+                if not _column_exists(conn, "integrations", column):
+                    conn.execute(
+                        f"ALTER TABLE integrations ADD COLUMN {column} {coltype}"
+                    )
+            conn.execute("PRAGMA user_version = 4")
+        # A live project + legacy milestone row (pre-migration column set).
+        conn.execute(
+            "INSERT INTO projects (project_id, name, repo_path, metadata, created_at) "
+            "VALUES ('proj-legacy', 'Legacy', '/repo/legacy', '{}', "
+            "'2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO milestones (milestone_id, project_id, title, plan_ref, "
+            "status, created_at) VALUES ('ms-legacy', 'proj-legacy', "
+            "'Legacy milestone', NULL, 'approved', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.commit()
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 4
+    finally:
+        conn.close()
+
+
+def test_fresh_database_has_v5_milestone_columns(tmp_path):
+    """A database created by current code is at the current schema version and
+    carries every additive Phase A milestone column."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        cols = {
+            row[1]
+            for row in store.connection.execute("PRAGMA table_info(milestones)")
+        }
+        assert _v5_milestone_columns() <= cols
+        # Existing milestone columns are unchanged.
+        for name in ("milestone_id", "project_id", "title", "plan_ref",
+                     "status", "created_at"):
+            assert name in cols
+    finally:
+        store.close()
+
+
+def test_v4_database_migrates_to_v5_with_live_rows(tmp_path):
+    """A database written by pre-Phase-A code (v4: no milestone-domain columns)
+    migrates in place; the existing milestone row survives untouched and gains
+    NULL new columns (safe defaults are applied at the model layer, not
+    fabricated into stored data)."""
+    db_path = tmp_path / "jobs.db"
+    _build_v4_database(db_path)
+
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+        cols = {
+            row[1]
+            for row in store.connection.execute("PRAGMA table_info(milestones)")
+        }
+        assert _v5_milestone_columns() <= cols
+        # The pre-existing v4 milestone row survived the migration.
+        row = store.connection.execute(
+            "SELECT title, status FROM milestones WHERE milestone_id = 'ms-legacy'"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "Legacy milestone" and row[1] == "approved"
+        # New columns are NULL for the legacy row (not fabricated).
+        legacy = store.connection.execute(
+            "SELECT objective, scope, exclusions, owner, acceptance_policy, "
+            "priority, required_deliverables, verification_requirements "
+            "FROM milestones WHERE milestone_id = 'ms-legacy'"
+        ).fetchone()
+        assert all(value is None for value in legacy)
+        # Reading it through the store yields the safe legacy defaults.
+        from agent_bridge.taskstore import TaskStore
+
+        milestone = TaskStore(store).get_milestone("ms-legacy")
+        assert milestone is not None
+        assert milestone.objective is None
+        assert milestone.scope == []
+        assert milestone.exclusions == []
+        assert milestone.owner is None
+        assert milestone.acceptance_policy == "manual"
+        assert milestone.priority is None
+        assert milestone.required_deliverables == []
+        assert milestone.verification_requirements == []
+    finally:
+        store.close()
+
+
+def test_v5_migration_is_replay_safe(tmp_path):
+    """Re-applying the migration to an already-current database is a no-op:
+    the version is unchanged and no milestone column is duplicated."""
+    db_path = tmp_path / "jobs.db"
+    store = JobStore(db_path)
+    store.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        before = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        version = _migrate(conn)
+        assert version == before == SCHEMA_VERSION
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(milestones)")]
+        for column in _v5_milestone_columns():
+            assert cols.count(column) == 1
+    finally:
+        conn.close()

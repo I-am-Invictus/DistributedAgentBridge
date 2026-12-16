@@ -320,10 +320,33 @@ _V4_INTEGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("rollback_ref", "TEXT"),
 )
 
+#: Phase A milestone-domain migration (user_version 5): additive columns on
+#: ``milestones`` for the extended domain (``docs/milestone-organization-
+#: design.md`` §Target domain): objective, scope, exclusions, owner,
+#: acceptance policy, priority, required deliverables, and verification
+#: requirements. All statements are additive — no existing table or column is
+#: altered or dropped. Columns are nullable and added only when missing, so
+#: a crash mid-migration re-applies idempotently on the next startup and
+#: pre-existing rows are never rewritten: their new columns stay NULL and the
+#: safe legacy defaults (``objective=None``, empty scope/exclusions/
+#: deliverables/verification lists, ``owner=None``, ``acceptance_policy=
+#: "manual"``, ``priority=None``) are applied by the model and the store's
+#: row->model conversion rather than fabricated into stored data.
+_V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("objective", "TEXT"),
+    ("scope", "TEXT"),
+    ("exclusions", "TEXT"),
+    ("owner", "TEXT"),
+    ("acceptance_policy", "TEXT"),
+    ("priority", "INTEGER"),
+    ("required_deliverables", "TEXT"),
+    ("verification_requirements", "TEXT"),
+)
+
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class SchemaVersionError(Exception):
@@ -404,6 +427,20 @@ def _migrate(conn: sqlite3.Connection) -> int:
             )
             conn.execute("PRAGMA user_version = 4")
         version = 4
+    if version < 5:
+        # Phase A: additive milestone-domain columns on ``milestones``. All
+        # nullable; safe legacy defaults are applied at the model/conversion
+        # layer (never fabricated into stored rows), so pre-existing records
+        # are preserved untouched. Columns are added only when missing so a
+        # crash mid-migration re-applies idempotently on the next start.
+        with conn:
+            for column, coltype in _V5_MILESTONE_COLUMNS:
+                if not _column_exists(conn, "milestones", column):
+                    conn.execute(
+                        f"ALTER TABLE milestones ADD COLUMN {column} {coltype}"
+                    )
+            conn.execute("PRAGMA user_version = 5")
+        version = 5
     return version
 
 

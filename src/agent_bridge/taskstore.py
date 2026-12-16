@@ -166,8 +166,11 @@ class TaskStore:
             self._conn.execute(
                 """
                 INSERT INTO milestones (
-                    milestone_id, project_id, title, plan_ref, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    milestone_id, project_id, title, plan_ref, status,
+                    objective, scope, exclusions, owner, acceptance_policy,
+                    priority, required_deliverables,
+                    verification_requirements, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     milestone.milestone_id,
@@ -175,6 +178,18 @@ class TaskStore:
                     milestone.title,
                     milestone.plan_ref,
                     milestone.status,
+                    milestone.objective,
+                    json.dumps(milestone.scope) if milestone.scope else None,
+                    json.dumps(milestone.exclusions) if milestone.exclusions else None,
+                    milestone.owner,
+                    milestone.acceptance_policy,
+                    milestone.priority,
+                    json.dumps(milestone.required_deliverables)
+                    if milestone.required_deliverables
+                    else None,
+                    json.dumps(milestone.verification_requirements)
+                    if milestone.verification_requirements
+                    else None,
                     milestone.created_at,
                 ),
             )
@@ -185,16 +200,7 @@ class TaskStore:
             row = self._conn.execute(
                 "SELECT * FROM milestones WHERE milestone_id = ?", (milestone_id,)
             ).fetchone()
-        if row is None:
-            return None
-        return Milestone(
-            milestone_id=row["milestone_id"],
-            project_id=row["project_id"],
-            title=row["title"],
-            plan_ref=row["plan_ref"],
-            status=row["status"],
-            created_at=row["created_at"],
-        )
+        return self._row_to_milestone(row) if row is not None else None
 
     def list_milestones(self, project_id: Optional[str] = None) -> list[Milestone]:
         """Milestones for a project (or all projects), oldest first."""
@@ -206,17 +212,7 @@ class TaskStore:
         query += " ORDER BY created_at ASC"
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
-        return [
-            Milestone(
-                milestone_id=row["milestone_id"],
-                project_id=row["project_id"],
-                title=row["title"],
-                plan_ref=row["plan_ref"],
-                status=row["status"],
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        return [self._row_to_milestone(row) for row in rows]
 
     def update_milestone_status(self, milestone_id: str, status: str) -> Milestone:
         """Set a milestone's lifecycle status (Phase 4E acceptance gate).
@@ -233,14 +229,7 @@ class TaskStore:
                 "SELECT * FROM milestones WHERE milestone_id = ?",
                 (milestone_id,),
             ).fetchone()
-        return Milestone(
-            milestone_id=row["milestone_id"],
-            project_id=row["project_id"],
-            title=row["title"],
-            plan_ref=row["plan_ref"],
-            status=row["status"],
-            created_at=row["created_at"],
-        )
+        return self._row_to_milestone(row)
 
     # ----------------------------------------------------------------- tasks
 
@@ -688,6 +677,37 @@ class TaskStore:
             name=row["name"],
             repo_path=row["repo_path"],
             metadata=json.loads(row["metadata"] or "{}"),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_milestone(row) -> Milestone:
+        """Build a :class:`Milestone` from a ``milestones`` row.
+
+        Phase A additive columns are nullable; pre-migration rows carry NULL
+        and read the safe legacy defaults (``objective=None``, empty lists,
+        ``owner=None``, ``acceptance_policy="manual"``, ``priority=None``).
+        The migration guarantees the columns exist, so they are read directly
+        (matching :meth:`_row_to_task`).
+        """
+        return Milestone(
+            milestone_id=row["milestone_id"],
+            project_id=row["project_id"],
+            title=row["title"],
+            plan_ref=row["plan_ref"],
+            status=row["status"],
+            objective=row["objective"],
+            scope=json.loads(row["scope"]) if row["scope"] else [],
+            exclusions=json.loads(row["exclusions"]) if row["exclusions"] else [],
+            owner=row["owner"],
+            acceptance_policy=row["acceptance_policy"] or "manual",
+            priority=row["priority"],
+            required_deliverables=json.loads(row["required_deliverables"])
+            if row["required_deliverables"]
+            else [],
+            verification_requirements=json.loads(row["verification_requirements"])
+            if row["verification_requirements"]
+            else [],
             created_at=row["created_at"],
         )
 

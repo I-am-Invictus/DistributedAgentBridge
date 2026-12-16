@@ -441,11 +441,45 @@ class Project(BaseModel):
 
 
 class Milestone(BaseModel):
+    """A project milestone (Phase 4B; Phase A domain extension).
+
+    Phase A (``docs/milestone-organization-design.md`` §Target domain) extends
+    the record with objective, scope, exclusions, owner, acceptance policy,
+    priority, required deliverables and verification requirements. The
+    extension is strictly additive: every new field has a safe default, so
+    pre-migration records and existing callers read objective/scope/etc. as
+    ``None``/empty/``"manual"`` and no existing field or behavior changes.
+    The defaults deliberately fabricate nothing — an unspecified policy is
+    the behavior-preserving ``"manual"`` (explicit acceptance), an unspecified
+    priority is ``None`` (no implicit ranking), and text/list fields are empty
+    rather than invented content.
+    """
+
     milestone_id: str
     project_id: str
     title: str
     plan_ref: Optional[str] = None
     status: str = "draft"
+    #: What the milestone is meant to achieve (free text). ``None`` = not
+    #: stated (legacy records never fabricated one).
+    objective: Optional[str] = None
+    #: In-scope items. Empty list = not stated.
+    scope: list[str] = Field(default_factory=list)
+    #: Explicitly out-of-scope items. Empty list = not stated.
+    exclusions: list[str] = Field(default_factory=list)
+    #: Responsible owner identity. ``None`` = unassigned/not stated.
+    owner: Optional[str] = None
+    #: Acceptance mode. ``"manual"`` (the default) preserves the existing
+    #: explicit-acceptance behavior; automatic or other modes are later-phase
+    #: concerns and are never implied for legacy records.
+    acceptance_policy: str = "manual"
+    #: Ordering priority. ``None`` = unspecified (no implicit ranking of
+    #: legacy records in either direction).
+    priority: Optional[int] = None
+    #: Deliverables required for acceptance. Empty list = not stated.
+    required_deliverables: list[str] = Field(default_factory=list)
+    #: Verification requirements for acceptance. Empty list = not stated.
+    verification_requirements: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now)
 
 

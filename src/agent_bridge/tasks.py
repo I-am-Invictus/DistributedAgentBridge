@@ -93,7 +93,24 @@ class TaskManager:
         title: str,
         milestone_id: Optional[str] = None,
         plan_ref: Optional[str] = None,
+        *,
+        objective: Optional[str] = None,
+        scope: Optional[list[str]] = None,
+        exclusions: Optional[list[str]] = None,
+        owner: Optional[str] = None,
+        acceptance_policy: Optional[str] = None,
+        priority: Optional[int] = None,
+        required_deliverables: Optional[list[str]] = None,
+        verification_requirements: Optional[list[str]] = None,
     ) -> Milestone:
+        """Create a milestone (Phase A domain extension is additive).
+
+        The new keyword parameters are optional; omitted values receive the
+        safe legacy defaults (``objective=None``, empty lists,
+        ``owner=None``, ``acceptance_policy="manual"``, ``priority=None``),
+        so existing callers and records are unaffected. List fields are
+        coerced defensively (``None`` -> ``[]``) before persistence.
+        """
         if self._store.get_project(project_id) is None:
             raise KeyError(f"unknown project: {project_id}")
         milestone = Milestone(
@@ -101,6 +118,14 @@ class TaskManager:
             project_id=project_id,
             title=title,
             plan_ref=plan_ref,
+            objective=objective,
+            scope=list(scope or []),
+            exclusions=list(exclusions or []),
+            owner=owner,
+            acceptance_policy=acceptance_policy or "manual",
+            priority=priority,
+            required_deliverables=list(required_deliverables or []),
+            verification_requirements=list(verification_requirements or []),
         )
         self._store.insert_milestone(milestone)
         return milestone
