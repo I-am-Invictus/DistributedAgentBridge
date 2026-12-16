@@ -53,6 +53,7 @@ from ..models import (
 )
 from ..service import OwnershipLostError
 from .. import organization as org
+from ..organization_projection import ProjectionQuery, ProjectionResult
 from ..storage import InvalidTransitionError
 from ..taskstore import InvalidTaskTransitionError, TaskConflictError, TaskNotFoundError
 from ..tasks import DependencyCycleError
@@ -877,6 +878,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("acknowledge_communication", org.AcknowledgeCommunication, org.Communication),
     _organization_operation("communication_list", org.CommunicationListQuery, org.CommunicationListResult),
     _organization_operation("role_context", org.ContextQuery, org.RoleContext),
+    _organization_operation("project_projection", ProjectionQuery, ProjectionResult),
     _organization_operation("request_integration", org.RequestIntegration, org.VerifiedIntegrationResult),
     _organization_operation("configure_integration", org.ConfigureIntegration, Project),
     _organization_operation("integration_status", org.IntegrationQuery, org.VerifiedIntegrationResult),

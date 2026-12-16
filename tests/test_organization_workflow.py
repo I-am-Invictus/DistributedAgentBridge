@@ -146,6 +146,15 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     await call(daemon, "alice", "v2_acknowledge_responsibility", 403, **key(bob, "steal"))
     await call(daemon, "alice", "v2_transfer_responsibility", 403, **key(alice, "move"), owner_id="bob", reason="no authority")
     await call(daemon, "outsider", "v2_responsibility_queue", 403)
+    await call(daemon, "outsider", "v2_project_projection", 403)
+    await call(daemon, "worker", "v2_project_projection", 401)
+    await call(daemon, "alice", "v2_project_projection", 403)
+    roadmap = await call(daemon, "owner", "v2_project_projection", section="roadmap")
+    assert roadmap["active_milestone"]["milestone"]["milestone_id"] == milestone_id
+    page = await call(daemon, "owner", "v2_project_projection", section="tasks", limit=1)
+    page2 = await call(daemon, "owner", "v2_project_projection", section="tasks", limit=1, after=page["next_cursor"])
+    assert {page["items"][0]["task"]["task_id"], page2["items"][0]["task"]["task_id"]} == {alice["task_id"], bob["task_id"]}
+    assert page2["next_cursor"] is None
     assert (await call(daemon, "alice", "v2_responsibility_queue"))["items"][0]["task"]["task_id"] == alice["task_id"]
     assert await call(daemon, "manager", "v2_responsibility_queue") == {"items": [], "next_cursor": None}
 
@@ -163,6 +172,8 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
 
     a = await submit("alice", alice, "alice-one")
     b = await submit("bob", bob, "bob-one")
+    tasks = (await call(daemon, "owner", "v2_project_projection", section="tasks"))["items"]
+    assert {item["submissions"][0]["summary"] for item in tasks} == {"alice-one", "bob-one"}
     assert a["submission"]["revision"] == b["submission"]["revision"] == 1
     await call(daemon, "manager", "v2_accepted_deliverables", 409, milestone_id=milestone_id)
     page = await call(daemon, "manager", "v2_responsibility_queue", limit=1)
@@ -412,6 +423,9 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     )
     acceptance = evidence["responsibility"]
     assert evidence["milestone"]["status"] == "awaiting_operator_acceptance"
+    projected = (await call(daemon, "owner", "v2_project_projection", section="evidence", milestone_id=milestone_id))["items"][0]
+    assert projected["evidence"] == evidence["evidence"]
+    assert projected["responsibility"] == acceptance
     await call(daemon, "chief", "v2_accept_milestone", 403, **key(acceptance, "not-owner"),
                evidence_id=evidence["evidence"]["evidence_id"],
                evidence_revision=evidence["evidence"]["evidence_revision"], verdict="accept", feedback="no")
@@ -485,6 +499,10 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
                               request_id="ack-communication", communication_id=communication["communication_id"])
     assert acknowledged["receipt_acknowledged_by"] == "manager"
     assert (await call(daemon, "manager", "v2_communication_list"))["communications"][0]["communication_id"] == communication["communication_id"]
+    projected = (await call(daemon, "owner", "v2_project_projection", section="communications"))["items"][0]
+    assert projected["content"] == "The dependent milestone is ready for planning."
+    assert projected["delivery_state"] == "delivered"
+    assert projected["receipt_acknowledged_by"] == "manager"
 
 
 async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD"):

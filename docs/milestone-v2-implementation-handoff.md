@@ -1,5 +1,10 @@
 # Milestone V2 implementation handoff
 
+**Current continuation:** [V2 local-model continuation](v2-local-continuation.md)
+records the partial Assignment G/H preview, empirical browser and local model
+results, exact isolated startup commands, and dependency-ordered local tasks.
+The historical checkpoints below do not describe the deployed preview.
+
 ## Verified starting point
 
 `feature/milestone-v2`: lifecycle in `e7cb233`; responsibilities and review in

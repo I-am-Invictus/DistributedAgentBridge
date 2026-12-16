@@ -457,6 +457,11 @@ class Organization:
         self._conn = store.connection
         self._principals = {p.principal_id: p for p in principals}
 
+    def project_projection(self, principal, params):
+        from .organization_projection import project_projection
+
+        return project_projection(self, principal, params)
+
     def _authorize(self, principal, role, project_id, owner=None):
         from .runtime.identity import EngineeringPrincipal, authorize
 

@@ -81,7 +81,7 @@ def test_registry_mirrors_mcp_tool_surface():
             "v2_consolidate_deliverables", "v2_chief_review_package", "v2_review_consolidation",
             "v2_verify_milestone", "v2_accept_milestone", "v2_correct_milestone",
             "v2_send_communication", "v2_deliver_communication", "v2_acknowledge_communication",
-            "v2_communication_list", "v2_role_context",
+            "v2_communication_list", "v2_role_context", "v2_project_projection",
             "v2_configure_integration", "v2_request_integration", "v2_run_integration", "v2_integration_status",
     }
     assert PROTOCOL_VERSION == 1
