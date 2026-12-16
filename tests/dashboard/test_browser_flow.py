@@ -336,6 +336,11 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         assert page.locator("#project-conversation").bounding_box()["width"] > 400
         assert page.locator(".evidence-panel").bounding_box()["x"] > page.locator("#project-conversation").bounding_box()["x"]
         assert page.locator(".project-composer").is_visible()
+        page.locator("#project-conversation").hover()
+        page.mouse.wheel(0, -700)
+        historical_top = page.locator("#project-conversation").evaluate("el => el.scrollTop")
+        assert historical_top > 0
+        page.mouse.wheel(0, 900)
         long_prompt = "\n\n".join(
             f"## Engineering section {index}\nDesign and verify the constraint solver behavior in this paragraph. "
             + ("Preserve evidence, failure handling, and deterministic tests. " * 5)
@@ -343,6 +348,9 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         )
         assert len(long_prompt) >= 10_000
         page.locator("[data-project-prompt]").fill(long_prompt)
+        page.locator("[data-project-prompt]").hover()
+        page.mouse.wheel(0, -500)
+        assert page.locator("[data-project-prompt]").evaluate("el => el.scrollTop") > 0
         page.locator("[data-project-prompt]").focus()
         page.locator("[data-project-prompt]").press("End")
         page.evaluate("window.__projectConversation=document.querySelector('#project-conversation'); window.__projectComposer=document.querySelector('[data-project-prompt]'); window.__projectSelection=[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]")

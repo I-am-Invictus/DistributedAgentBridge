@@ -19,3 +19,14 @@
 .project-conversation .session-message{min-width:0;max-width:none;overflow-wrap:anywhere}
 .project-conversation pre{max-width:100%;overflow:auto;white-space:pre-wrap}
 .evidence-panel{min-width:0;overflow:auto}
+
+/* The workspace owns one bounded conversation viewport; the page never does. */
+html,body{height:100%;overflow-x:hidden}
+.main{min-height:100vh;min-width:0}
+#content{min-height:0;min-width:0}
+.project-session-workspace{min-height:0;max-width:100%;overflow:hidden}
+.session-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,230px);min-height:0;height:min(58vh,680px);max-height:680px;overflow:hidden}
+.project-conversation{height:100%;min-height:0;max-height:none;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;overflow-anchor:none;scroll-behavior:auto}
+.evidence-panel{height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.project-composer{flex:0 0 auto;min-width:0}
+.project-composer textarea{display:block;min-height:120px;max-height:36vh;overflow:auto;overscroll-behavior:contain;overflow-anchor:none}
