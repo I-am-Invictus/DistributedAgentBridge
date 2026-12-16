@@ -306,7 +306,10 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         page = browser.new_page()
         messages = [{"id": f"project-{i}", "role": "assistant", "created_at": None,
                      "parts": [{"type": "text", "text": f"Project message {i} " + ("stable content " * 12)}]}
-                    for i in range(30)]
+                     for i in range(30)]
+        messages[8]["parts"].append({"type": "tool", "tool": "shell", "status": "completed", "output": "cargo test: 42 passed"})
+        messages[15]["parts"].append({"type": "patch", "files": [{"path": "src/solver.rs", "status": "M"}]})
+        messages[22]["parts"].append({"type": "tool", "tool": "git_diff", "status": "completed", "output": "diff --git a/src/solver.rs"})
         overview = {"source": "test", "agents": [{"role": "chief_engineer", "display_name": "Chief Engineer", "status": "running",
                     "models": [{"id": "openai/gpt-5.6-luna", "name": "Luna"}], "default_model": "openai/gpt-5.6-luna",
                     "sessions": [{"id": "project-session", "title": "ForgeCAD investigation", "updated_at": None, "project_id": "proj-forgecad"}],
@@ -329,13 +332,17 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         page.wait_for_timeout(100)
         page.locator("[data-session-select]").evaluate("(el) => { el.value = 'project-session'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
         page.locator("#project-conversation").wait_for()
+        assert page.locator("#project-conversation [data-message-id]").count() == 30
+        assert page.locator("#project-conversation").bounding_box()["width"] > 400
+        assert page.locator(".evidence-panel").bounding_box()["x"] > page.locator("#project-conversation").bounding_box()["x"]
+        assert page.locator(".project-composer").is_visible()
         page.locator("[data-project-prompt]").fill("typing draft that must survive every polling cycle")
         page.locator("[data-project-prompt]").focus()
         page.locator("[data-project-prompt]").press("End")
         page.evaluate("window.__projectConversation=document.querySelector('#project-conversation'); window.__projectComposer=document.querySelector('[data-project-prompt]'); window.__projectSelection=[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]")
         page.evaluate("document.querySelector('#project-conversation').scrollTop=document.querySelector('#project-conversation').scrollHeight")
         page.evaluate("window.__projectBottom=document.querySelector('#project-conversation').scrollTop")
-        for _ in range(60):
+        for _ in range(120):
             page.keyboard.press("End")
             page.wait_for_timeout(1000)
         assert page.evaluate("document.activeElement === window.__projectComposer")
@@ -343,6 +350,8 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         assert page.evaluate("[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]") == page.evaluate("window.__projectSelection")
         assert page.evaluate("window.__projectComposer === document.querySelector('[data-project-prompt]')")
         assert page.evaluate("window.__projectConversation === document.querySelector('#project-conversation')")
+        assert page.locator("#project-conversation [data-message-id]").count() == 30
+        assert page.locator("#project-conversation").bounding_box()["width"] > 400
         assert page.locator("[data-session-select]").input_value() == "project-session"
         assert page.evaluate("document.querySelector('#project-conversation').scrollTop >= window.__projectBottom - 2")
 
@@ -352,11 +361,15 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         assert page.locator("[data-project-new-activity]").is_visible()
         page.locator("[data-project-new-activity]").click()
         assert page.evaluate("document.querySelector('#project-conversation').scrollTop >= document.querySelector('#project-conversation').scrollHeight - document.querySelector('#project-conversation').clientHeight - 2")
+        assert page.locator("#project-conversation").bounding_box()["width"] > 400
 
         page.evaluate("document.querySelector('#project-conversation').scrollTop=0")
         historical_top = page.evaluate("document.querySelector('#project-conversation').scrollTop")
         for _ in range(60):
             page.wait_for_timeout(1000)
         assert page.evaluate("top => Math.abs(document.querySelector('#project-conversation').scrollTop - top) < 2", historical_top)
+        assert page.locator("[data-project-new-activity]").is_hidden()
+        assert page.locator("[data-project-session-loading]").count() == 0
+        assert page.locator("#project-conversation").bounding_box()["width"] > 400
         assert page.locator("[data-session-select]").input_value() == "project-session"
         browser.close()
