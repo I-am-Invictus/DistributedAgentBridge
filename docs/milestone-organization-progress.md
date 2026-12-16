@@ -57,3 +57,36 @@ Production migration and coordinated deployment require separate approval.
 An isolated communications prototype was reviewed and not integrated: it
 does not yet implement delivery/acknowledgment or role authorization. Passing
 its 27 isolated tests is not evidence of the required complete handoff workflow.
+
+## Independent Review: Required Corrections
+
+The review of `7db6c26` identified three unresolved architectural boundaries.
+They are implementation requirements, not claims about current protection:
+
+1. Introduce an explicit durable distinction between historical legacy
+   milestones and newly managed V2 milestones. New V2 milestones must fail
+   closed even when no deliverable or verification requirements were supplied:
+   lifecycle, review, actual integration evidence, and policy-specific
+   acceptance must all be verified. Retain legacy records and compatibility
+   without allowing callers to select legacy mode to bypass V2 guards.
+2. Replace the unconditional `TaskStore.update_milestone_status` write with
+   one authoritative transactional transition boundary. It must enforce
+   source and target state, authenticated actor/project/role authorization,
+   current evidence revision and all transition-specific guards, recording
+   the transition and audit event atomically. All internal and external paths
+   must use the same boundary; caller-provided identity strings are not
+   authentication. Test concurrent transitions, stale evidence, direct internal
+   calls, unauthorized roles, restart and legacy compatibility.
+3. Add durable role responsibilities with explicit assignment, ownership,
+   acknowledgment, handoff and completion history. The milestone `owner`
+   field is descriptive metadata, not proof of a role assignment or receipt.
+   Role queues must project those authoritative records, not infer assignments
+   from task state or the milestone owner.
+
+The Phase B worker's read-only projection (`agent-bridge/job-3d3900c0f7c6`)
+was independently reviewed and its 21 focused tests passed, but it was not
+integrated. It infers responsibility from task states and milestone metadata,
+can disclose cross-project dependency IDs, has no stable bounded pagination or
+consistent snapshot, and is not exposed through an authorized runtime API.
+Implement assignments and isolation first, then derive queues from them; do
+not present the prototype as an authoritative work queue.
