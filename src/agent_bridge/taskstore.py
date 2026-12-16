@@ -141,7 +141,12 @@ class TaskStore:
         """Merge ``updates`` into a project's metadata JSON. Returns the
         updated project, or None if the project does not exist (Phase 4D:
         orchestration mode lives in ``metadata.orchestration_mode``)."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._conn.execute(
+                "SELECT 1 FROM milestones WHERE project_id = ? AND lifecycle = 'v2' LIMIT 1", (project_id,),
+            ).fetchone():
+                raise PermissionError("project settings for V2 require the authenticated workflow")
             row = self._conn.execute(
                 "SELECT * FROM projects WHERE project_id = ?", (project_id,)
             ).fetchone()
@@ -162,38 +167,7 @@ class TaskStore:
     # ----------------------------------------------------------- milestones
 
     def insert_milestone(self, milestone: Milestone) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO milestones (
-                    milestone_id, project_id, title, plan_ref, status,
-                    objective, scope, exclusions, owner, acceptance_policy,
-                    priority, required_deliverables,
-                    verification_requirements, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    milestone.milestone_id,
-                    milestone.project_id,
-                    milestone.title,
-                    milestone.plan_ref,
-                    milestone.status,
-                    milestone.objective,
-                    json.dumps(milestone.scope) if milestone.scope else None,
-                    json.dumps(milestone.exclusions) if milestone.exclusions else None,
-                    milestone.owner,
-                    milestone.acceptance_policy,
-                    milestone.priority,
-                    json.dumps(milestone.required_deliverables)
-                    if milestone.required_deliverables
-                    else None,
-                    json.dumps(milestone.verification_requirements)
-                    if milestone.verification_requirements
-                    else None,
-                    milestone.created_at,
-                ),
-            )
-            self._conn.commit()
+        raise PermissionError("new milestones require the authenticated V2 workflow")
 
     def get_milestone(self, milestone_id: str) -> Optional[Milestone]:
         with self._lock:
@@ -217,9 +191,11 @@ class TaskStore:
     def update_milestone_status(self, milestone_id: str, status: str) -> Milestone:
         """Set a milestone's lifecycle status (Phase 4E acceptance gate).
         Raises :class:`KeyError` for an unknown milestone."""
+        if status not in {"draft", "approved", "active", "done"}:
+            raise ValueError("invalid legacy milestone status")
         with self._lock, self._conn:
             cur = self._conn.execute(
-                """UPDATE milestones SET status = ? WHERE milestone_id = ?
+                """UPDATE milestones SET status = ? WHERE milestone_id = ? AND lifecycle = 'legacy'
                    AND (? != 'done' OR (
                        (required_deliverables IS NULL OR required_deliverables = '[]')
                        AND (verification_requirements IS NULL OR verification_requirements = '[]')
@@ -228,10 +204,13 @@ class TaskStore:
                 (status, milestone_id, status),
             )
             if cur.rowcount == 0:
-                if self._conn.execute(
-                    "SELECT 1 FROM milestones WHERE milestone_id = ?", (milestone_id,)
-                ).fetchone() is None:
+                existing = self._conn.execute(
+                    "SELECT lifecycle FROM milestones WHERE milestone_id = ?", (milestone_id,)
+                ).fetchone()
+                if existing is None:
                     raise KeyError(f"unknown milestone: {milestone_id}")
+                if existing["lifecycle"] != "legacy":
+                    raise PermissionError("V2 milestone requires the authenticated workflow")
                 raise ValueError("milestone evidence gates are not yet implemented")
             row = self._conn.execute(
                 "SELECT * FROM milestones WHERE milestone_id = ?",
@@ -243,7 +222,13 @@ class TaskStore:
 
     def insert_task(self, task: Task, depends_on: Optional[list[str]] = None) -> None:
         """Insert a task row plus its dependency edges (one transaction)."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if task.milestone_id is not None or self._conn.execute(
+                "SELECT 1 FROM milestones WHERE project_id = ? AND lifecycle = 'v2' LIMIT 1",
+                (task.project_id,),
+            ).fetchone():
+                raise PermissionError("new milestone work requires the authenticated V2 workflow")
             self._conn.execute(
                 """
                 INSERT INTO tasks (
@@ -288,7 +273,6 @@ class TaskStore:
                 },
                 project_id=task.project_id,
             )
-            self._conn.commit()
 
     def get_task(self, task_id: str) -> Optional[Task]:
         with self._lock:
@@ -704,6 +688,9 @@ class TaskStore:
             title=row["title"],
             plan_ref=row["plan_ref"],
             status=row["status"],
+            lifecycle=row["lifecycle"],
+            revision=row["revision"],
+            updated_at=row["updated_at"],
             objective=row["objective"],
             scope=json.loads(row["scope"]) if row["scope"] else [],
             exclusions=json.loads(row["exclusions"]) if row["exclusions"] else [],

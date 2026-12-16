@@ -138,6 +138,7 @@ class RuntimeDaemon:
             recovery_retry_interval_seconds=recovery_retry_interval_seconds,
             lease_role="daemon",
             on_ownership_lost=self._on_service_ownership_lost,
+            engineering_principals=tuple((principal_tokens or {}).values()),
         )
         self._server = RuntimeHttpServer(
             self._service,

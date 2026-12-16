@@ -346,7 +346,22 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+
+_V6_DDL = (
+    """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
+       WHERE lifecycle = 'v2' AND status NOT IN ('planned', 'ready', 'accepted', 'cancelled')""",
+    """CREATE TABLE IF NOT EXISTS milestone_dependencies (
+        milestone_id TEXT NOT NULL REFERENCES milestones,
+        depends_on TEXT NOT NULL REFERENCES milestones,
+        PRIMARY KEY (milestone_id, depends_on), CHECK (milestone_id != depends_on)
+    )""",
+    """CREATE TABLE IF NOT EXISTS organization_requests (
+        principal_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects,
+        request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+        PRIMARY KEY (principal_id, project_id, request_id)
+    )""",
+)
 
 
 class SchemaVersionError(Exception):
@@ -438,13 +453,30 @@ def _migrate(conn: sqlite3.Connection) -> int:
             current = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if current > SCHEMA_VERSION:
                 raise SchemaVersionError(f"database schema version {current} is newer than this code")
-            for column, coltype in _V5_MILESTONE_COLUMNS:
-                if not _column_exists(conn, "milestones", column):
-                    conn.execute(
-                        f"ALTER TABLE milestones ADD COLUMN {column} {coltype}"
-                    )
-            conn.execute("PRAGMA user_version = 5")
-        version = 5
+            if current < 5:
+                for column, coltype in _V5_MILESTONE_COLUMNS:
+                    if not _column_exists(conn, "milestones", column):
+                        conn.execute(f"ALTER TABLE milestones ADD COLUMN {column} {coltype}")
+                conn.execute("PRAGMA user_version = 5")
+        version = max(current, 5)
+    if version < 6:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 6:
+                for column, definition in (
+                    ("lifecycle", "TEXT NOT NULL DEFAULT 'legacy' CHECK (lifecycle IN ('legacy', 'v2'))"),
+                    ("revision", "INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)"),
+                    ("updated_at", "TEXT"),
+                ):
+                    if not _column_exists(conn, "milestones", column):
+                        conn.execute(f"ALTER TABLE milestones ADD COLUMN {column} {definition}")
+                for ddl in _V6_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 6")
+        version = max(current, 6)
     return version
 
 

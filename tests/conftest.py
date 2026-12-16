@@ -1,10 +1,31 @@
+import json
+import uuid
+
 import pytest
 
 from agent_bridge.jobs import JobManager
-from agent_bridge.models import WorkerConfig
+from agent_bridge.models import Milestone, WorkerConfig
 from agent_bridge.scheduler import Scheduler
 from agent_bridge.storage import JobStore
 from agent_bridge.worker import MockWorker
+
+
+@pytest.fixture
+def legacy_milestone():
+    """Seed a historical row without reopening a production legacy creator."""
+    def seed(task_store, project_id, title, **fields):
+        m = Milestone(milestone_id=f"legacy-{uuid.uuid4().hex}", project_id=project_id, title=title, **fields)
+        values = m.model_dump(exclude={"lifecycle", "revision", "updated_at"})
+        for key, value in values.items():
+            if isinstance(value, list):
+                values[key] = json.dumps(value) if value else None
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        with task_store._conn:
+            task_store._conn.execute(f"INSERT INTO milestones ({columns}) VALUES ({placeholders})", tuple(values.values()))
+        return m
+
+    return seed
 
 
 @pytest.fixture()

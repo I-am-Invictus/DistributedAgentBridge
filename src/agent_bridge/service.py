@@ -156,9 +156,12 @@ class BridgeService:
         ),
         lease_role: str = LEASE_ROLE_BRIDGE,
         on_ownership_lost: Optional[Callable[[], None]] = None,
+        engineering_principals: tuple = (),
     ) -> None:
         self._db_path = str(db_path)
         self._store = JobStore(db_path)
+        from .organization import Organization
+        self.organization = Organization(self._store, engineering_principals)
         self._manager = JobManager(self._store)
         #: Phase 4B durable task layer (additive; direct-mode jobs without a
         #: task_id are unaffected).

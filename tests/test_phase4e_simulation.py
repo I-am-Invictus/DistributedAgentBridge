@@ -80,7 +80,7 @@ def _state(service, task_id):
     return service.tasks.get_task(task_id).state
 
 
-async def test_cost_first_principal_loop(service):
+async def test_cost_first_principal_loop(service, legacy_milestone):
     # ---------------------------------------------------------- 1. init
     project = service.create_project("sim", "/repo")
     pid = project.project_id
@@ -113,8 +113,9 @@ async def test_cost_first_principal_loop(service):
         },
     )
     assert sub["accepted"], sub["reason"]
-    milestone_id = sub["applied"]["milestones_created"][0]
-    task_id = sub["applied"]["tasks_created"][0]
+    assert "authenticated V2" in sub["failures"][0]["reason"]
+    milestone_id = legacy_milestone(service.task_store, pid, "M1", status="approved").milestone_id
+    task_id = service.create_task(title="slice", spec="build the slice", repo_path="/repo", project_id=pid).task_id
     assert service.task_store.get_milestone(milestone_id).status == "approved"
     assert _state(service, task_id) == TaskState.READY
 
@@ -275,12 +276,12 @@ async def test_cost_first_principal_loop(service):
         assert kind in kinds, kind
 
 
-async def test_rejected_acceptance_returns_milestone_to_active(service):
+async def test_rejected_acceptance_returns_milestone_to_active(service, legacy_milestone):
     """The acceptance gate is two-sided: a rejected acceptance returns the
     milestone to ``active`` for rework instead of completing it."""
     project = service.create_project("sim2", "/repo")
     pid = project.project_id
-    milestone = service.tasks.create_milestone(pid, "M-rework")
+    milestone = legacy_milestone(service.task_store, pid, "M-rework")
     service.tasks.set_milestone_status(milestone.milestone_id, "approved")
 
     exp = service.principal_export(

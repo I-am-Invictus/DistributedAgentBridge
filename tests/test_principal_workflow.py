@@ -82,8 +82,8 @@ def project(stack):
 
 
 @pytest.fixture()
-def milestone(stack, project):
-    return stack["task_manager"].create_milestone(project.project_id, "M1")
+def milestone(stack, project, legacy_milestone):
+    return legacy_milestone(stack["task_store"], project.project_id, "M1")
 
 
 @pytest.fixture()
@@ -175,9 +175,9 @@ def _export_milestone_plan(stack, project):
     )
 
 
-def test_principal_cannot_accept_unverified_milestone_requirements(stack, project):
-    milestone = stack["tasks"].create_milestone(
-        project.project_id, "guarded", verification_requirements=["tests pass"]
+def test_principal_cannot_accept_unverified_milestone_requirements(stack, project, legacy_milestone):
+    milestone = legacy_milestone(
+        stack["task_store"], project.project_id, "guarded", verification_requirements=["tests pass"]
     )
     workflow = stack["workflow"]
     packet = workflow.export_packet(
@@ -193,7 +193,7 @@ def test_principal_cannot_accept_unverified_milestone_requirements(stack, projec
     assert stack["task_store"].get_milestone(milestone.milestone_id).status == "draft"
 
 
-def test_submit_valid_plan_response(stack, project):
+def test_submit_legacy_plan_records_refused_creation(stack, project):
     exp = _export_milestone_plan(stack, project)
     sub = stack["workflow"].submit_response(
         exp.packet.packet_id,
@@ -209,10 +209,8 @@ def test_submit_valid_plan_response(stack, project):
     )
     assert sub.accepted
     assert sub.response_id
-    created = sub.applied["milestones_created"]
-    assert len(created) == 1
-    milestone = stack["task_store"].get_milestone(created[0])
-    assert milestone.status == "approved"
+    assert "authenticated V2" in sub.failures[0]["reason"]
+    assert stack["task_store"].list_milestones(project.project_id) == []
     # The packet is answered and the response persisted as accepted.
     record = stack["principal_store"].get_packet(exp.packet.packet_id)
     assert record.status == "answered"
@@ -220,7 +218,7 @@ def test_submit_valid_plan_response(stack, project):
     assert response["validation"] == "accepted"
 
 
-def test_submit_plan_materializes_tasks(stack, project):
+def test_submit_legacy_plan_cannot_materialize_tasks(stack, project):
     exp = _export_milestone_plan(stack, project)
     sub = stack["workflow"].submit_response(
         exp.packet.packet_id,
@@ -238,10 +236,8 @@ def test_submit_plan_materializes_tasks(stack, project):
         },
     )
     assert sub.accepted
-    assert sub.applied["tasks_created"]
-    created = stack["task_store"].list_tasks(project_id=project.project_id)
-    titles = {t.title for t in created}
-    assert "sub-1" in titles
+    assert "authenticated V2" in sub.failures[0]["reason"]
+    assert stack["task_store"].list_tasks(project_id=project.project_id) == []
 
 
 def test_submit_unknown_packet_rejected_without_row(stack):
@@ -329,14 +325,13 @@ def test_submit_element_failure_does_not_abort_rest(stack, project, task):
     exp = stack["workflow"].export_packet(
         "milestone_plan", project.project_id, objective="Approve."
     )
-    # milestone_plan packets permit corrective_action; pair a valid plan with
-    # a review-verdict-bearing response is unauthorized, so instead exercise
-    # element failures through a task-bearing plan with a bad milestone ref.
+    # Direction is still recorded when legacy milestone creation is refused.
     sub = stack["workflow"].submit_response(
         exp.packet.packet_id,
         {
             "packet_id": exp.packet.packet_id,
             "fingerprint": exp.packet.fingerprint,
+            "corrective_actions": ["Keep the scope bounded"],
             "milestone_plans": [
                 {
                     "milestone_title": "M",
@@ -350,10 +345,8 @@ def test_submit_element_failure_does_not_abort_rest(stack, project, task):
         },
     )
     assert sub.accepted
-    assert sub.applied["tasks_created"]
-    assert sub.failures, "expected an element failure for the bad milestone ref"
-    assert any("ms-doesnotexist" in f["reason"] or "milestone" in f["reason"]
-               for f in sub.failures)
+    assert sub.applied["corrective_actions"] == ["Keep the scope bounded"]
+    assert "authenticated V2" in sub.failures[0]["reason"]
 
 
 # --------------------------------------------------------------- escalation

@@ -58,10 +58,10 @@ def test_create_task_unknown_project_raises(tasks):
         tasks.create_task(title="t", spec="s", repo_path="/r", project_id="proj-nope")
 
 
-def test_milestone_task_requires_matching_project(tasks):
+def test_legacy_task_creation_cannot_attach_to_milestones(tasks, legacy_milestone):
     first = tasks.create_project("first", "/r")
     second = tasks.create_project("second", "/r")
-    milestone = tasks.create_milestone(first.project_id, "milestone")
+    milestone = legacy_milestone(tasks.store, first.project_id, "milestone")
     for project_id in (None, second.project_id):
         with pytest.raises(ValueError, match="milestone.*project"):
             tasks.create_task(title="t", spec="s", repo_path="/r",
@@ -69,9 +69,9 @@ def test_milestone_task_requires_matching_project(tasks):
     with pytest.raises(KeyError, match="milestone"):
         tasks.create_task(title="t", spec="s", repo_path="/r",
                           project_id=first.project_id, milestone_id="missing")
-    task = tasks.create_task(title="t", spec="s", repo_path="/r",
-                             project_id=first.project_id, milestone_id=milestone.milestone_id)
-    assert task.milestone_id == milestone.milestone_id
+    with pytest.raises(PermissionError, match="authenticated V2"):
+        tasks.create_task(title="t", spec="s", repo_path="/r",
+                          project_id=first.project_id, milestone_id=milestone.milestone_id)
     assert _ready_task(tasks).milestone_id is None
 
 

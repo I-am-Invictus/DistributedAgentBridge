@@ -51,6 +51,7 @@ from ..models import (
     WorkerListResponse,
 )
 from ..service import OwnershipLostError
+from ..organization import AdvanceMilestone, CreateMilestone, MilestoneResult, OrganizationConflict, SetSuspension
 from ..storage import InvalidTransitionError
 from ..taskstore import InvalidTaskTransitionError, TaskConflictError, TaskNotFoundError
 from ..tasks import DependencyCycleError
@@ -835,7 +836,17 @@ async def _op_v2_manager_project(service: Any, params: V2ChiefRoadmapParams, pri
     return V2ChiefRoadmapResponse(project=project)
 
 
+def _organization_operation(name, params_model, result_model):
+    async def handler(service, params, principal):
+        return result_model.model_validate(getattr(service.organization, name)(principal, params))
+
+    return OperationSpec(f"v2_{name}", params_model, result_model, handler, principal_bound=True)
+
+
 _OPERATION_SPECS: tuple[OperationSpec, ...] = (
+    _organization_operation("create_milestone", CreateMilestone, MilestoneResult),
+    _organization_operation("advance_milestone", AdvanceMilestone, MilestoneResult),
+    _organization_operation("set_suspension", SetSuspension, Project),
     OperationSpec("v2_chief_roadmap", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_chief_roadmap, principal_bound=True),
     OperationSpec("v2_manager_project", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_manager_project, principal_bound=True),
     OperationSpec("worker_list", WorkerListParams, WorkerListResponse, _op_worker_list),
@@ -997,6 +1008,7 @@ def map_operation_exception(exc: BaseException) -> tuple[str, str]:
             InvalidTaskTransitionError,
             DependencyCycleError,
             IntegrationPrecheckError,
+            OrganizationConflict,
         ),
     ):
         return ERROR_CONFLICT, str(exc)

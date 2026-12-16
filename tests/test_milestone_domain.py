@@ -62,8 +62,8 @@ def test_milestone_list_defaults_are_independent():
     assert b.scope == []
 
 
-def test_milestone_requirements_fail_closed_until_gates_exist(tasks, project):
-    milestone = tasks.create_milestone(project.project_id, "guarded", required_deliverables=["code"])
+def test_milestone_requirements_fail_closed_until_gates_exist(tasks, project, legacy_milestone):
+    milestone = legacy_milestone(tasks.store, project.project_id, "guarded", required_deliverables=["code"])
     with pytest.raises(ValueError, match="evidence gates"):
         tasks.set_milestone_status(milestone.milestone_id, "done")
     assert tasks.store.get_milestone(milestone.milestone_id).status == "draft"
@@ -76,9 +76,9 @@ def test_milestone_rejects_string_as_list(tasks, project):
         tasks.create_milestone(project.project_id, "invalid", scope="schema")
 
 
-def test_direct_status_write_cannot_bypass_evidence_guard(tasks, project, task_store, tmp_path):
-    milestone = tasks.create_milestone(
-        project.project_id, "guarded", verification_requirements=["tests pass"]
+def test_direct_status_write_cannot_bypass_evidence_guard(project, task_store, tmp_path, legacy_milestone):
+    milestone = legacy_milestone(
+        task_store, project.project_id, "guarded", verification_requirements=["tests pass"]
     )
     with pytest.raises(ValueError, match="evidence gates"):
         task_store.update_milestone_status(milestone.milestone_id, "done")
@@ -90,8 +90,9 @@ def test_direct_status_write_cannot_bypass_evidence_guard(tasks, project, task_s
 # ------------------------------------------------------- create + round-trip
 
 
-def test_create_milestone_minimal_gets_safe_defaults(tasks, project):
-    m = tasks.create_milestone(project.project_id, "M1")
+def test_legacy_milestone_minimal_gets_safe_defaults(task_store, project, legacy_milestone):
+    row = legacy_milestone(task_store, project.project_id, "M1")
+    m = task_store.get_milestone(row.milestone_id)
     assert m.objective is None
     assert m.scope == []
     assert m.exclusions == []
@@ -105,9 +106,9 @@ def test_create_milestone_minimal_gets_safe_defaults(tasks, project):
     assert m.plan_ref is None
 
 
-def test_create_milestone_full_fields_roundtrip(tasks, project, task_store):
-    m = tasks.create_milestone(
-        project.project_id,
+def test_legacy_milestone_full_fields_roundtrip(project, task_store, legacy_milestone):
+    m = legacy_milestone(
+        task_store, project.project_id,
         "M-full",
         objective="ship the milestone domain",
         scope=["schema", "store", "tests"],
@@ -134,11 +135,11 @@ def test_create_milestone_full_fields_roundtrip(tasks, project, task_store):
 
 
 def test_empty_lists_are_stored_as_null_and_read_back_empty(
-    tasks, project, store, task_store
+    project, store, task_store, legacy_milestone
 ):
     """An omitted (empty) list is persisted as NULL — never fabricated — and
     reads back as an empty list."""
-    m = tasks.create_milestone(project.project_id, "M-empty")
+    m = legacy_milestone(task_store, project.project_id, "M-empty")
     raw = store.connection.execute(
         "SELECT scope, exclusions, required_deliverables, "
         "verification_requirements FROM milestones WHERE milestone_id = ?",
@@ -152,15 +153,15 @@ def test_empty_lists_are_stored_as_null_and_read_back_empty(
     assert got.verification_requirements == []
 
 
-def test_list_milestones_preserves_domain_fields(tasks, project, task_store):
-    tasks.create_milestone(
-        project.project_id,
+def test_list_milestones_preserves_domain_fields(project, task_store, legacy_milestone):
+    legacy_milestone(
+        task_store, project.project_id,
         "M-list",
         objective="listed",
         scope=["a"],
         priority=5,
     )
-    tasks.create_milestone(project.project_id, "M-list2")
+    legacy_milestone(task_store, project.project_id, "M-list2")
     listed = {m.milestone_id: m for m in task_store.list_milestones(project.project_id)}
     assert len(listed) == 2
     first = next(m for m in listed.values() if m.title == "M-list")
@@ -173,9 +174,9 @@ def test_list_milestones_preserves_domain_fields(tasks, project, task_store):
     assert second.priority is None
 
 
-def test_update_milestone_status_preserves_domain_fields(tasks, project, task_store):
-    m = tasks.create_milestone(
-        project.project_id,
+def test_update_milestone_status_preserves_domain_fields(project, task_store, legacy_milestone):
+    m = legacy_milestone(
+        task_store, project.project_id,
         "M-status",
         objective="status gate",
         scope=["x"],

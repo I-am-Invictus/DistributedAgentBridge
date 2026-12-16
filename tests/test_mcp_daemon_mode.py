@@ -270,7 +270,7 @@ async def test_principal_and_cost_tools_over_daemon(daemon_server):
     )
     assert submitted["accepted"] is True
     assert submitted["response_id"]
-    assert submitted["applied"]["milestones_created"]
+    assert "authenticated V2" in submitted["failures"][0]["reason"]
 
     # A duplicate submission is a clean boundary rejection.
     duplicate = await call(

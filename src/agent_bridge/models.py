@@ -460,6 +460,9 @@ class Milestone(BaseModel):
     title: str
     plan_ref: Optional[str] = None
     status: str = "draft"
+    lifecycle: str = "legacy"
+    revision: int = 0
+    updated_at: Optional[str] = None
     #: What the milestone is meant to achieve (free text). ``None`` = not
     #: stated (legacy records never fabricated one).
     objective: Optional[str] = None

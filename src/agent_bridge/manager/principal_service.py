@@ -46,7 +46,7 @@ from ..tasks import TaskManager
 from .decisions import DecisionApplier
 from .escalation import EscalationTracker
 from .metrics import MetricsStore
-from .models import ManagerDecision, ReviewItem, TaskSubmission
+from .models import ManagerDecision, ReviewItem
 from .principal_models import (
     KIND_DEFAULT_ACTIONS,
     PrincipalPacket,
@@ -617,48 +617,10 @@ class PrincipalWorkflow:
         failures: list[dict[str, str]] = []
         batch_id = f"principal-{record.packet_id}"
 
-        # 1. Milestone plans: create the milestone(s), then materialize any
-        #    principal-supplied tasks through the manager applier.
-        created_milestones: list[str] = []
-        created_tasks: list[str] = []
+        # Legacy packets can carry direction but cannot create milestone work.
         for plan in response.milestone_plans:
-            milestone = self._task_manager.create_milestone(
-                project_id, plan.milestone_title, plan_ref=record.packet_id
-            )
-            self._task_manager.set_milestone_status(
-                milestone.milestone_id, "approved"
-            )
-            created_milestones.append(milestone.milestone_id)
-            if plan.tasks:
-                submissions: list[TaskSubmission] = []
-                for sub in plan.tasks:
-                    if sub.milestone_id is None:
-                        sub.milestone_id = milestone.milestone_id
-                    else:
-                        owner = self._task_store.get_milestone(sub.milestone_id)
-                        if owner is None or owner.project_id != project_id:
-                            failures.append(
-                                {
-                                    "element": f"task:{sub.title}",
-                                    "reason": "milestone_id does not belong to this project",
-                                }
-                            )
-                            continue
-                    submissions.append(sub)
-                if submissions:
-                    decision = ManagerDecision(
-                        batch_id=batch_id, task_submissions=submissions
-                    )
-                    outcome = self._applier.apply(decision, project_id)
-                    created_tasks.extend(outcome.created_tasks)
-                    for skip in outcome.skipped:
-                        failures.append(
-                            {"element": skip["element"], "reason": skip["reason"]}
-                        )
-        if created_milestones:
-            applied["milestones_created"] = created_milestones
-        if created_tasks:
-            applied["tasks_created"] = created_tasks
+            failures.append({"element": f"milestone:{plan.milestone_title}",
+                             "reason": "new milestones require the authenticated V2 workflow"})
 
         # 2. Review verdicts + integration directives through the applier
         #    (which enforces the Phase 4E integration authorization policy).
@@ -727,6 +689,10 @@ class PrincipalWorkflow:
                         "reason": "milestone does not belong to this project",
                     }
                 )
+                continue
+            if milestone.lifecycle != "legacy":
+                failures.append({"element": f"milestone:{acceptance.milestone_id}",
+                                 "reason": "V2 milestones cannot be decided by legacy packets"})
                 continue
             if acceptance.verdict == "accept":
                 if (milestone.required_deliverables or milestone.verification_requirements

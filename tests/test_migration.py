@@ -489,7 +489,7 @@ def test_v5_migration_recovers_partially_added_columns(tmp_path):
     conn.close()
     store = JobStore(db_path)
     try:
-        assert store.schema_version == 5
+        assert store.schema_version == SCHEMA_VERSION
         assert _v5_milestone_columns() <= {
             row[1] for row in store.connection.execute("PRAGMA table_info(milestones)")
         }
@@ -512,4 +512,4 @@ def test_concurrent_v5_migration_from_v4(tmp_path):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: migrate(), range(2)))
-    assert results == [5, 5]
+    assert results == [SCHEMA_VERSION, SCHEMA_VERSION]
