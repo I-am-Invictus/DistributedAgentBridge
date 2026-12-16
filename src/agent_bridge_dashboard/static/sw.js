@@ -1,5 +1,5 @@
-const CACHE = "dab-shell-network-first-2";
-const SHELL = ["/", "/static/app.css?v=p0-controls-1", "/static/app.js?v=p0-controls-1", "/static/p0-session.js?v=p0-controls-1", "/static/project-workspace.js?v=p0-controls-1", "/static/icon.svg", "/manifest.webmanifest"];
+const CACHE = "dab-shell-network-first-cc-1";
+const SHELL = ["/", "/static/app.css?v=workspace-p0-20261215-02", "/static/organization.css?v=cc-1", "/static/app.js?v=cc-1", "/static/p0-session.js?v=workspace-p0-20261216-01", "/static/document-viewer.js?v=cc-1", "/static/organization.js?v=cc-1", "/static/control-center.js?v=cc-1", "/static/project-workspace.js?v=cc-1", "/static/icon.svg", "/manifest.webmanifest"];
 self.addEventListener("install", event => event.waitUntil(
   caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting())
 ));

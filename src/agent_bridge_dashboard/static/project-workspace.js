@@ -33,13 +33,6 @@
   const roleSession = role => { const agent = agentFor(role); return agent.sessions?.find(item => item.id === workspace?.sessionId) || agent.sessions?.[0] || null; };
   const selectedSessionId = role => roleSession(role)?.id || "";
 
-  window.fetch = ((nativeFetch) => async function (input, init) {
-    const response = await nativeFetch(input, init);
-    const url = String(input);
-    if (response.ok && url.includes("/api/snapshot")) snapshot = await response.clone().json().catch(() => snapshot);
-    return response;
-  })(window.fetch.bind(window));
-
   function projectLanding() {
     const projects = snapshot?.projects || [];
     return `<div class="workspace-heading"><div><p class="eyebrow">ENGINEERING PORTFOLIO</p><h2>Projects</h2><p class="muted">Productive engineering work, organized by authoritative runtime project.</p></div><button class="primary" style="width:auto!important;max-width:max-content;padding:9px 14px;font-size:13px;white-space:nowrap" data-register-project>Register Project</button></div><div class="project-grid">${projects.map(project => {
@@ -161,6 +154,7 @@
 
   function renderProject() {
     const project = currentProject(); if (!project) { document.querySelector("#content").innerHTML = `<div class="empty-state"><strong>Project unavailable</strong><span>This project is not currently registered by the runtime.</span></div>`; return; }
+    if (organizationEnabled(project) && window.controlCenter) { window.controlCenter.mount(project, route()); return; }
     const view = route().view; document.querySelector("#page-title").textContent = `${project.name} Workspace`;
     if (!overview && !overviewRequest) { const request = {}; overviewRequest = request; fetch(`/api/session-overview?project_id=${encodeURIComponent(project.project_id)}`, {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : null).then(value => { if (overviewRequest !== request || route()?.id !== project.project_id) return; overviewRequest = null; if (!value) return; overview = value; if (workspace) workspace.overview = value; syncSessionChrome(project); renderProject(); }).catch(() => { if (overviewRequest === request) overviewRequest = null; }); }
     if (organizationEnabled(project) && window.organizationView?.supports(view)) {
@@ -209,8 +203,8 @@
 
   function renderCustom() { const hash = location.hash.slice(1); window.__renderNav?.(); customPage = hash === "projects" || hash.startsWith("project/") || hash === "jobs-events" || hash === "metrics"; if (hash === "projects") { document.querySelector("#page-title").textContent = "Projects"; document.querySelector("#content").innerHTML = projectLanding(); return; } if (route()) { renderProject(); return; } if (hash === "jobs-events") { document.querySelector("#page-title").textContent = "Jobs & Events"; document.querySelector("#content").innerHTML = jobsEventsPage(history || {}); if (!history) fetch("/api/jobs-events", {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : {}).then(value => { history = value; if (location.hash === "#jobs-events") renderCustom(); }); return; } if (hash === "metrics") { document.querySelector("#page-title").textContent = "Cost & Performance"; document.querySelector("#content").innerHTML = usagePage(usageData || {}); if (!usageData) fetch("/api/usage", {credentials: "same-origin", cache: "no-store"}).then(response => response.ok ? response.json() : {}).then(value => { usageData = value; if (location.hash === "#metrics") renderCustom(); }); } }
   const baseRender = window.render;
-  window.render = function () { const hash = location.hash.slice(1); if (hash === "projects" || hash.startsWith("project/") || hash === "jobs-events" || hash === "metrics") { renderCustom(); return; } customPage = false; baseRender(); };
-  window.addEventListener("hashchange", () => { invalidateSessionRequests(); overview = null; overviewRequest = null; history = null; workspace = null; initialFollowPending = false; conversationSignature = ""; if (location.hash !== "#metrics") usageData = null; renderCustom(); });
+  window.render = function () { if (!data) return; snapshot = data; window.controlCenter?.updateChrome(data); const hash = location.hash.slice(1); if (hash === "projects" || hash.startsWith("project/") || hash === "jobs-events" || hash === "metrics") { renderCustom(); return; } customPage = false; baseRender(); };
+  window.addEventListener("hashchange", () => { invalidateSessionRequests(); overview = null; overviewRequest = null; history = null; workspace = null; initialFollowPending = false; conversationSignature = ""; if (location.hash !== "#metrics") usageData = null; if (data) renderCustom(); });
 
   function messageSignature(messages) { return (messages || []).map(item => `${item.id}:${JSON.stringify(item.parts || [])}`).join("|"); }
   function refreshConversation() { const box = document.querySelector("#project-conversation"); if (!box || !history) return; const following = projectFollowing && box.scrollHeight - box.scrollTop - box.clientHeight < 24; const old = new Map([...box.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node])); let changed = false, newMessage = false; for (const [index, message] of (history.messages || []).entries()) { const current = old.get(message.id), html = sessionMessage(message); if (current) { if (current.outerHTML !== html) { const template = document.createElement("template"); template.innerHTML = html; const next = template.content.firstElementChild; [...current.querySelectorAll("details")].forEach((item, detailIndex) => { if (item.open) next.querySelectorAll("details")[detailIndex]?.setAttribute("open", ""); }); current.replaceWith(next); changed = true; } old.delete(message.id); continue; } const template = document.createElement("template"); template.innerHTML = html; const next = template.content.firstElementChild; const later = (history.messages || []).slice(index + 1).map(item => old.get(item.id)).find(Boolean); box.insertBefore(next, later || null); changed = true; newMessage = true; } const indicator = document.querySelector("[data-project-new-activity]"); if (newMessage && !following && indicator) indicator.hidden = false; if (changed && following) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; if (indicator) indicator.hidden = true; }); }

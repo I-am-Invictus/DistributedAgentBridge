@@ -819,15 +819,20 @@ class DashboardState:
                     else:
                         sessions = [session for session in sessions if session["id"] in bound or session.get("project_id") == project_id]
                 item["sessions"] = sessions
-                if role == "chief_engineer":
-                    item["models"] = client.available_models()
-                    item["default_model"] = "openai/gpt-5.6-luna" if any(model["id"] == "openai/gpt-5.6-luna" for model in item["models"]) else (item["models"][0]["id"] if item["models"] else None)
+                item["endpoint_reachable"] = True
                 item["status"] = "available"
                 if item["current_session_id"] and not any(s["id"] == item["current_session_id"] for s in item["sessions"]):
                     item["current_session_id"] = None
             except RuntimeErrorState as exc:
                 item["status"] = "disconnected"
+                item["endpoint_reachable"] = False
                 item["error"] = str(exc)
+            if role == "chief_engineer" and item.get("endpoint_reachable"):
+                try:
+                    item["models"] = client.available_models()
+                    item["default_model"] = "openai/gpt-5.6-luna" if any(model["id"] == "openai/gpt-5.6-luna" for model in item["models"]) else (item["models"][0]["id"] if item["models"] else None)
+                except RuntimeErrorState as exc:
+                    item["model_inventory_error"] = str(exc)
             agents.append(item)
         return {"agents": agents, "projects": self.authorized_projects(), "observed_at": now(), "source": "authorized OpenCode session APIs"}
 
@@ -1357,7 +1362,7 @@ def make_config() -> dict[str, Any]:
     ):
         url = os.getenv(f"DASHBOARD_{prefix}_URL", "")
         credentials_file = os.getenv(f"DASHBOARD_{prefix}_CREDENTIALS_FILE", "")
-        if url or credentials_file:
+        if url or credentials_file or os.getenv(f"DASHBOARD_{prefix}_MODEL"):
             session_config[role] = {"display_name": label, "url": url, "credentials_file": credentials_file,
                                     "model": os.getenv(f"DASHBOARD_{prefix}_MODEL") or None,
                                     "pin_model": os.getenv(f"DASHBOARD_{prefix}_PIN_MODEL") == "1",
