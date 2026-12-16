@@ -336,7 +336,13 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         assert page.locator("#project-conversation").bounding_box()["width"] > 400
         assert page.locator(".evidence-panel").bounding_box()["x"] > page.locator("#project-conversation").bounding_box()["x"]
         assert page.locator(".project-composer").is_visible()
-        page.locator("[data-project-prompt]").fill("typing draft that must survive every polling cycle")
+        long_prompt = "\n\n".join(
+            f"## Engineering section {index}\nDesign and verify the constraint solver behavior in this paragraph. "
+            + ("Preserve evidence, failure handling, and deterministic tests. " * 5)
+            for index in range(40)
+        )
+        assert len(long_prompt) >= 10_000
+        page.locator("[data-project-prompt]").fill(long_prompt)
         page.locator("[data-project-prompt]").focus()
         page.locator("[data-project-prompt]").press("End")
         page.evaluate("window.__projectConversation=document.querySelector('#project-conversation'); window.__projectComposer=document.querySelector('[data-project-prompt]'); window.__projectSelection=[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]")
@@ -346,9 +352,10 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
             page.keyboard.press("End")
             page.wait_for_timeout(1000)
         assert page.evaluate("document.activeElement === window.__projectComposer")
-        assert page.locator("[data-project-prompt]").input_value() == "typing draft that must survive every polling cycle"
+        assert page.locator("[data-project-prompt]").input_value() == long_prompt
         assert page.evaluate("[document.querySelector('[data-project-prompt]').selectionStart, document.querySelector('[data-project-prompt]').selectionEnd]") == page.evaluate("window.__projectSelection")
         assert page.evaluate("window.__projectComposer === document.querySelector('[data-project-prompt]')")
+        assert page.evaluate("document.activeElement.selectionDirection") in ("forward", "backward", "none")
         assert page.evaluate("window.__projectConversation === document.querySelector('#project-conversation')")
         assert page.locator("#project-conversation [data-message-id]").count() == 30
         assert page.locator("#project-conversation").bounding_box()["width"] > 400
@@ -372,4 +379,50 @@ def test_project_sessions_preserve_focus_selection_dom_and_scroll_for_sixty_seco
         assert page.locator("[data-project-session-loading]").count() == 0
         assert page.locator("#project-conversation").bounding_box()["width"] > 400
         assert page.locator("[data-session-select]").input_value() == "project-session"
+        browser.close()
+
+
+def test_project_session_roles_and_route_restoration_load_authorized_conversations(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        roles = ("chief_engineer", "engineering_manager", "worker_a", "worker_b")
+        overview = {"source": "test", "agents": [
+            {"role": role, "display_name": role.replace("_", " ").title(), "status": "idle",
+             "configured_model": "test/model", "sessions": [{"id": f"{role}-session", "title": f"{role} history", "updated_at": None, "project_id": "proj-forgecad"}],
+             "current_session_id": f"{role}-session"} for role in roles
+        ]}
+        calls = []
+        page.route("**/api/session-overview*", lambda route: route.fulfill(json=overview))
+
+        def monitor(route):
+            session_id = route.request.url.split("session_id=", 1)[1].split("&", 1)[0]
+            calls.append(session_id)
+            route.fulfill(json={"role": session_id.removesuffix("-session"), "session": {"id": session_id, "title": session_id, "model": "test/model", "directory": "/authorized"}, "messages": [{"id": f"message-{session_id}", "role": "assistant", "created_at": None, "parts": [{"type": "text", "text": f"Conversation for {session_id}"}]}], "history": {"has_older": False, "before": 1, "loaded": 1, "total": 1}, "git": {"status": "unavailable", "reason": "test"}})
+
+        page.route("**/api/session-monitor*", monitor)
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator("#login").wait_for(state="hidden")
+        page.locator('[data-page="projects"]').click()
+        page.locator("[data-project-open]").first.click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator("[data-project-session-loading]").wait_for(state="hidden")
+        page.wait_for_function("document.querySelector('[data-session-select] option[value=\"chief_engineer-session\"]') !== null")
+        for role in roles:
+            page.locator(f'[data-session-role="{role}"]').click()
+            page.locator(f'[data-session-role="{role}"].active').wait_for()
+            page.locator(f"#project-conversation").wait_for()
+            assert f"Conversation for {role}-session" in page.locator("#project-conversation").inner_text()
+        assert not page.locator("[data-project-composer]").count() or page.locator("[data-project-composer]").is_visible()
+        page.locator('[data-session-role="worker_b"]').click()
+        page.locator("[data-project-tab=overview]").click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.locator('[data-session-role="worker_b"].active').wait_for()
+        page.locator("#project-conversation").wait_for()
+        assert page.locator("[data-session-select]").input_value() == "worker_b-session"
+        assert "Conversation for worker_b-session" in page.locator("#project-conversation").inner_text()
+        assert calls.count("worker_b-session") >= 1
         browser.close()
