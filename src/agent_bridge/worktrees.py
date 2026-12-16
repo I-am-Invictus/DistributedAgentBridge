@@ -113,6 +113,35 @@ class WorktreeManager:
             self._store.insert_worktree(info)
         return info
 
+    def create_for_assignment(self, repo_path: str, assignment_id: str, base: str) -> WorktreeInfo:
+        """Create a detached worker worktree at an exact authorized commit.
+
+        Unlike the legacy job helper this deliberately does not inspect or
+        alter the project's checkout, so operator-owned dirty changes do not
+        prevent isolated worker provisioning.  The caller must validate the
+        assignment and file scope before granting the returned path.
+        """
+        toplevel = self._toplevel(repo_path)
+        self._validate_job_id(assignment_id)
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise WorktreeError("assignment base must be an exact commit")
+        existing = self._store.get_worktree(assignment_id) if self._store is not None else None
+        if existing is not None and existing.removed_at is None:
+            if os.path.isdir(existing.path) and existing.base == base and existing.repo_path == toplevel:
+                return existing
+            raise WorktreeError("assignment worktree binding conflicts with the recorded worktree")
+        path = os.path.join(self._repo_dir(toplevel), assignment_id)
+        if os.path.exists(path):
+            raise WorktreeError(f"unrecorded assignment worktree path exists: {path}")
+        self._git(toplevel, "cat-file", "-e", f"{base}^{{commit}}")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._git(toplevel, "worktree", "add", "--detach", path, base)
+        info = WorktreeInfo(job_id=assignment_id, repo_path=toplevel, branch="(detached)",
+                            path=path, base=base)
+        if self._store is not None:
+            self._store.insert_worktree(info)
+        return info
+
     # ------------------------------------------------------------------ remove
 
     def remove(self, job_id: str, *, force: bool = False) -> WorktreeInfo:
