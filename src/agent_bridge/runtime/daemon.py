@@ -125,6 +125,7 @@ class RuntimeDaemon:
         integration_stop_grace_seconds: float = (
             DEFAULT_INTEGRATION_STOP_GRACE_SECONDS
         ),
+        principal_tokens: Optional[dict[str, Any]] = None,
     ) -> None:
         # Startup steps 1-2: configuration validation and persistence
         # initialization/migration happen here (BridgeService constructor).
@@ -146,6 +147,7 @@ class RuntimeDaemon:
             ready_getter=lambda: self._ready,
             request_timeout=request_timeout,
             max_body_bytes=max_body_bytes,
+            principal_tokens=principal_tokens,
         )
         self._ready = False
         self._started = False

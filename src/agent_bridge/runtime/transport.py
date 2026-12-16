@@ -101,6 +101,7 @@ class RuntimeHttpServer:
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         operations: Optional[dict[str, OperationSpec]] = None,
         protocol_version: int = PROTOCOL_VERSION,
+        principal_tokens: Optional[dict[str, Any]] = None,
     ) -> None:
         if not isinstance(token, str) or not token.strip():
             raise ValueError(
@@ -115,6 +116,15 @@ class RuntimeHttpServer:
         self._host = host.strip()
         self._port = int(port)
         self._token = token
+        from .identity import EngineeringPrincipal
+        self._principal_tokens = dict(principal_tokens or {})
+        if any(not isinstance(key, str) or not key.isascii() or not key.strip() or key != key.strip()
+               or not isinstance(value, EngineeringPrincipal)
+               or hmac.compare_digest(key, token)
+               for key, value in self._principal_tokens.items()):
+            raise ValueError("invalid or conflicting principal credential binding")
+        if len({value.principal_id for value in self._principal_tokens.values()}) != len(self._principal_tokens):
+            raise ValueError("principal identifiers must be unique")
         self._ready_getter = ready_getter
         self._request_timeout = float(request_timeout)
         self._max_body_bytes = int(max_body_bytes)
@@ -306,7 +316,8 @@ class RuntimeHttpServer:
     async def _dispatch(
         self, method: str, path: str, headers: dict[str, str], body: bytes
     ) -> tuple[int, dict[str, Any]]:
-        if not self._authorized(headers):
+        authenticated = self._authenticate(headers)
+        if authenticated is None:
             return (
                 HTTP_STATUS_BY_ERROR_CODE[ERROR_UNAUTHORIZED],
                 self._error_payload(
@@ -322,7 +333,7 @@ class RuntimeHttpServer:
                 {"ready": ready, "protocol_version": self._protocol_version},
             )
         if method == "POST" and path == "/v1/rpc":
-            return await self._handle_rpc(body)
+            return await self._handle_rpc(body, authenticated)
         if path in ("/health", "/ready", "/v1/rpc"):
             return (
                 HTTP_STATUS_BY_ERROR_CODE[ERROR_METHOD_NOT_ALLOWED],
@@ -336,7 +347,7 @@ class RuntimeHttpServer:
             self._error_payload(ERROR_UNKNOWN_OPERATION, f"unknown endpoint: {path}"),
         )
 
-    async def _handle_rpc(self, body: bytes) -> tuple[int, dict[str, Any]]:
+    async def _handle_rpc(self, body: bytes, authenticated: Any) -> tuple[int, dict[str, Any]]:
         if not body:
             return (
                 HTTP_STATUS_BY_ERROR_CODE[ERROR_MALFORMED_REQUEST],
@@ -391,6 +402,8 @@ class RuntimeHttpServer:
                     ERROR_UNKNOWN_OPERATION, f"unknown operation: {request.op}"
                 ),
             )
+        if spec.principal_bound == (authenticated == "legacy"):
+            return 403, self._error_payload(ERROR_UNAUTHORIZED, "credential not authorized for this operation")
         try:
             params = spec.params_model.model_validate(
                 request.params if isinstance(request.params, dict) else {}
@@ -406,7 +419,8 @@ class RuntimeHttpServer:
         async with self._semaphore:
             try:
                 result = await asyncio.wait_for(
-                    spec.handler(self._service, params),
+                    (spec.handler(self._service, params, authenticated) if spec.principal_bound
+                     else spec.handler(self._service, params)),
                     timeout=self._request_timeout,
                 )
             except asyncio.TimeoutError:
@@ -422,6 +436,8 @@ class RuntimeHttpServer:
                         f"operation {request.op} exceeded the runtime request timeout",
                     ),
                 )
+            except PermissionError:
+                return 403, self._error_payload(ERROR_UNAUTHORIZED, "principal not authorized for this operation")
             except Exception as exc:
                 code, message = map_operation_exception(exc)
                 if code == ERROR_INTERNAL_ERROR:
@@ -449,12 +465,19 @@ class RuntimeHttpServer:
 
     # --------------------------------------------------------------- helpers
 
-    def _authorized(self, headers: dict[str, str]) -> bool:
+    def _authenticate(self, headers: dict[str, str]) -> Any:
         auth = headers.get("authorization", "")
         if not auth.lower().startswith("bearer "):
-            return False
+            return None
         presented = auth[7:].strip()
-        return hmac.compare_digest(presented, self._token)
+        if not presented.isascii():
+            return None
+        if hmac.compare_digest(presented, self._token):
+            return "legacy"
+        for credential, principal in self._principal_tokens.items():
+            if hmac.compare_digest(presented, credential):
+                return principal
+        return None
 
     def _health_payload(self) -> HealthResponse:
         now = time.monotonic()

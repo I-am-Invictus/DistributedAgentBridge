@@ -118,6 +118,48 @@ async def test_server_requires_token(service):
         RuntimeHttpServer(service, token="   ", ready_getter=lambda: True)
 
 
+async def test_principal_bound_project_operation(service):
+    from agent_bridge.runtime.identity import EngineeringPrincipal
+
+    project = service.create_project("authorized", "/tmp")
+    other = service.create_project("other", "/tmp")
+    bindings = {
+        "chief-secret": EngineeringPrincipal("chief-1", "chief_engineer", frozenset({project.project_id})),
+        "manager-secret": EngineeringPrincipal("manager-1", "engineering_manager", frozenset({project.project_id})),
+        "worker-secret": EngineeringPrincipal("worker-1", "worker", frozenset({project.project_id})),
+    }
+    server = await make_server(service, principal_tokens=bindings)
+    base = f"http://127.0.0.1:{server.bound_port}"
+    try:
+        async with httpx2.AsyncClient(base_url=base) as client:
+            async def call(token, op, params):
+                return await client.post("/v1/rpc", content=rpc_body(op, params), headers={"Authorization": f"Bearer {token}"} if token else {})
+
+            response = await call("chief-secret", "v2_chief_roadmap", {"project_id": project.project_id})
+            assert response.status_code == 200
+            assert response.json()["result"]["project"]["project_id"] == project.project_id
+            for token in ("manager-secret", "worker-secret", TOKEN, "invalid", ""):
+                response = await call(token, "v2_chief_roadmap", {"project_id": project.project_id})
+                assert response.status_code in (401, 403)
+            assert (await call("chief-secret", "v2_chief_roadmap", {"project_id": other.project_id})).status_code == 403
+            assert (await call("manager-secret", "v2_chief_roadmap", {"project_id": project.project_id, "role": "chief_engineer"})).status_code != 200
+            assert (await call("manager-secret", "v2_manager_project", {"project_id": project.project_id})).status_code == 200
+            assert (await call("worker-secret", "v2_manager_project", {"project_id": project.project_id, "role": "engineering_manager"})).status_code != 200
+            assert (await call("worker-secret", "v2_manager_project", {"project_id": project.project_id})).status_code == 403
+            assert (await call("worker-secret", "project_list", {})).status_code == 403
+            assert (await call(TOKEN, "project_list", {})).status_code == 200
+    finally:
+        await server.stop()
+
+
+async def test_principal_credential_cannot_equal_legacy_token(service):
+    from agent_bridge.runtime.identity import EngineeringPrincipal
+
+    with pytest.raises(ValueError, match="conflicting"):
+        RuntimeHttpServer(service, token=TOKEN, ready_getter=lambda: True,
+                          principal_tokens={TOKEN: EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))})
+
+
 async def test_health_reports_identity_and_protocol(client_and_server):
     client, _ = client_and_server
     response = await client.get("/health")

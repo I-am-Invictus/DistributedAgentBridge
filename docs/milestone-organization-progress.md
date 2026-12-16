@@ -107,3 +107,35 @@ hermetic suite passed after this change. The existing runtime transport
 authenticates a shared bearer token (`runtime/transport.py`); it does not
 establish distinct authenticated engineering-role identities. A trustworthy
 identity binding must precede role-specific authorization.
+
+## Principal Authentication Increment
+
+The isolated runtime now accepts optional server-owned credential bindings via
+`--principal-credentials` or `AGENT_BRIDGE_PRINCIPAL_CREDENTIALS`. The JSON
+file must be a regular file owned by the runtime user with no group/other
+permissions; symlinks are rejected. It contains a list of objects with exactly
+`token`, `principal_id`, `role`, and `projects` (an explicit list of project
+IDs). Provision unique high-entropy tokens out of band, never commit them;
+changes require a runtime restart. Supported roles are `product_owner`,
+`chief_engineer`, `engineering_manager`, `worker`, and `runtime_service`.
+An empty project list grants no project access. Identity and grants are bound
+by the server, independent of model names or caller-supplied role labels.
+
+The transport carries the bound principal into principal-only RPC handlers.
+`v2_chief_roadmap` authorizes a Chief Engineer and project; `v2_manager_project`
+authorizes an Engineering Manager and project. These are read-only bootstrap
+operations, not the V2 milestone workflow. Principal credentials cannot call
+legacy operations and the legacy shared token cannot call principal-bound
+operations. `runtime.identity.authorize` also supports an explicit assignment
+owner check, but there are no authoritative assignments to apply it to yet.
+Session binding, credential rotation without restart, responsibility lifecycle,
+and enforcement of V2 invariants across legacy mutation paths remain undone.
+The existing legacy token remains powerful within the legacy API; do not
+interpret this increment as V2 mutation isolation or deploy it as such.
+
+The full hermetic suite and focused runtime identity, transport, protocol and
+daemon tests passed in the isolated worktree. No production credentials or
+services were modified. Cost-first principles 1 and 15 are evidenced by the
+deterministic code and regression tests; this increment does not change or
+independently establish compliance with principles 2-14. Per-principle phase
+reporting remains required when a phase is completed.

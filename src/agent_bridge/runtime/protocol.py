@@ -397,6 +397,15 @@ class ProjectListParams(_StrictParams):
     pass
 
 
+class V2ChiefRoadmapParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+
+
+class V2ChiefRoadmapResponse(BaseModel):
+    project: Project
+    milestones: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ProjectListResponse(BaseModel):
     """All projects with their metadata (orchestration mode, autonomous
     integration opt-in, verification command) — operator discovery."""
@@ -803,10 +812,32 @@ class OperationSpec:
     name: str
     params_model: type[BaseModel]
     result_model: type[BaseModel]
-    handler: Callable[[Any, BaseModel], Awaitable[Any]]
+    handler: Callable[..., Awaitable[Any]]
+    principal_bound: bool = False
+
+
+async def _op_v2_chief_roadmap(service: Any, params: V2ChiefRoadmapParams, principal: Any) -> V2ChiefRoadmapResponse:
+    from .identity import authorize
+    authorize(principal, roles=frozenset({"chief_engineer"}), project_id=params.project_id)
+    project = service.task_store.get_project(params.project_id)
+    if project is None:
+        raise KeyError("unknown project")
+    milestones = service.task_store.list_milestones(params.project_id)
+    return V2ChiefRoadmapResponse(project=project, milestones=[m.model_dump(mode="json") for m in milestones])
+
+
+async def _op_v2_manager_project(service: Any, params: V2ChiefRoadmapParams, principal: Any) -> V2ChiefRoadmapResponse:
+    from .identity import authorize
+    authorize(principal, roles=frozenset({"engineering_manager"}), project_id=params.project_id)
+    project = service.task_store.get_project(params.project_id)
+    if project is None:
+        raise KeyError("unknown project")
+    return V2ChiefRoadmapResponse(project=project)
 
 
 _OPERATION_SPECS: tuple[OperationSpec, ...] = (
+    OperationSpec("v2_chief_roadmap", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_chief_roadmap, principal_bound=True),
+    OperationSpec("v2_manager_project", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_manager_project, principal_bound=True),
     OperationSpec("worker_list", WorkerListParams, WorkerListResponse, _op_worker_list),
     OperationSpec("worker_start", WorkerStartParams, JobStartedResponse, _op_worker_start),
     OperationSpec("worker_status", JobIdParams, JobStatusResponse, _op_worker_status),

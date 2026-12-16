@@ -94,6 +94,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--principal-credentials",
+        default=os.environ.get("AGENT_BRIDGE_PRINCIPAL_CREDENTIALS"),
+        help="owner-only JSON credential binding file for V2 operations",
+    )
+    parser.add_argument(
         "--request-timeout",
         type=float,
         default=DEFAULT_REQUEST_TIMEOUT,
@@ -170,12 +175,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     try:
+        from .identity import load_principal_tokens
+        principal_tokens = load_principal_tokens(args.principal_credentials) if args.principal_credentials else {}
+    except (OSError, ValueError) as exc:
+        print(f"error: invalid principal credentials: {exc}", file=sys.stderr)
+        return 1
+
+    try:
         daemon = RuntimeDaemon(
             db_path=args.db,
             config_path=args.config,
             host=args.host,
             port=args.port,
             token=token,
+            principal_tokens=principal_tokens,
             lease_heartbeat_seconds=args.lease_heartbeat_seconds,
             lease_ttl_seconds=args.lease_ttl_seconds,
             recovery_max_attempts=args.recovery_max_attempts,
