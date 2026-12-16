@@ -153,6 +153,8 @@ class TaskStore:
             if row is None:
                 return None
             metadata = json.loads(row["metadata"] or "{}")
+            if "execution_revision" in metadata and any(key.startswith("execution_") for key in updates):
+                raise PermissionError("project execution requires the authenticated workflow")
             metadata.update(updates)
             self._conn.execute(
                 "UPDATE projects SET metadata = ? WHERE project_id = ?",
@@ -220,6 +222,17 @@ class TaskStore:
 
     # ----------------------------------------------------------------- tasks
 
+    def is_v2_task(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM tasks t JOIN milestones m ON t.milestone_id = m.milestone_id "
+                "WHERE t.task_id = ? AND m.lifecycle = 'v2'", (task_id,),
+            ).fetchone() is not None
+
+    def require_legacy_task(self, *task_ids: str) -> None:
+        if any(self.is_v2_task(task_id) for task_id in task_ids):
+            raise PermissionError("V2 task requires the authenticated workflow")
+
     def insert_task(self, task: Task, depends_on: Optional[list[str]] = None) -> None:
         """Insert a task row plus its dependency edges (one transaction)."""
         with self._lock, self._conn:
@@ -229,6 +242,7 @@ class TaskStore:
                 (task.project_id,),
             ).fetchone():
                 raise PermissionError("new milestone work requires the authenticated V2 workflow")
+            self.require_legacy_task(*(depends_on or []))
             self._conn.execute(
                 """
                 INSERT INTO tasks (
@@ -328,6 +342,7 @@ class TaskStore:
         :data:`~agent_bridge.models.ALLOWED_TASK_TRANSITIONS`.
         """
         with self._lock:
+            self.require_legacy_task(task_id)
             row = self._conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -368,6 +383,7 @@ class TaskStore:
 
     def add_dependency(self, task_id: str, depends_on: str) -> None:
         with self._lock:
+            self.require_legacy_task(task_id, depends_on)
             self._conn.execute(
                 """
                 INSERT INTO task_deps (task_id, depends_on, on_event)
@@ -404,6 +420,7 @@ class TaskStore:
 
     def insert_attempt(self, attempt: TaskAttempt) -> None:
         with self._lock:
+            self.require_legacy_task(attempt.task_id)
             self._conn.execute(
                 """
                 INSERT INTO task_attempts (
@@ -446,6 +463,9 @@ class TaskStore:
 
     def attach_job(self, attempt_id: str, job_id: str) -> None:
         with self._lock:
+            attempt = self.get_attempt(attempt_id)
+            if attempt is not None:
+                self.require_legacy_task(attempt.task_id)
             cur = self._conn.execute(
                 "UPDATE task_attempts SET job_id = ? WHERE attempt_id = ?",
                 (job_id, attempt_id),
@@ -463,6 +483,9 @@ class TaskStore:
         notes: Optional[str] = None,
     ) -> None:
         with self._lock:
+            attempt = self.get_attempt(attempt_id)
+            if attempt is not None:
+                self.require_legacy_task(attempt.task_id)
             cur = self._conn.execute(
                 """
                 UPDATE task_attempts
@@ -479,6 +502,7 @@ class TaskStore:
 
     def insert_review(self, review: Review) -> None:
         with self._lock:
+            self.require_legacy_task(review.task_id)
             self._conn.execute(
                 """
                 INSERT INTO reviews (
@@ -521,6 +545,7 @@ class TaskStore:
 
     def insert_integration(self, integration: Integration) -> None:
         with self._lock:
+            self.require_legacy_task(integration.task_id)
             self._conn.execute(
                 """
                 INSERT INTO integrations (
@@ -654,6 +679,9 @@ class TaskStore:
             for value in updates.values()
         ]
         with self._lock:
+            integration = self.get_integration_by_id(integration_id)
+            if integration is not None:
+                self.require_legacy_task(integration.task_id)
             self._conn.execute(
                 f"UPDATE integrations SET {assignments} WHERE integration_id = ?",
                 (*values, integration_id),

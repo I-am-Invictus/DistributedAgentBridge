@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -361,6 +361,47 @@ _V6_DDL = (
         request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
         PRIMARY KEY (principal_id, project_id, request_id)
     )""",
+)
+
+_V7_DDL = (
+    """CREATE TABLE IF NOT EXISTS engineering_responsibilities (
+        responsibility_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects,
+        milestone_id TEXT NOT NULL REFERENCES milestones,
+        task_id TEXT REFERENCES tasks,
+        owner_id TEXT NOT NULL, owner_role TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('planning', 'work', 'review', 'consolidation')),
+        state TEXT NOT NULL CHECK (state IN ('assigned', 'acknowledged', 'completed', 'cancelled')),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        submission_id TEXT REFERENCES deliverable_submissions,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        CHECK ((task_id IS NOT NULL) = (kind IN ('work', 'review'))),
+        CHECK ((submission_id IS NOT NULL) = (kind = 'review'))
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS v2_open_task_responsibility
+       ON engineering_responsibilities(task_id) WHERE state IN ('assigned', 'acknowledged')""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS v2_milestone_responsibility
+       ON engineering_responsibilities(milestone_id, kind) WHERE task_id IS NULL""",
+    """CREATE INDEX IF NOT EXISTS v2_responsibility_owner
+       ON engineering_responsibilities(project_id, owner_id, owner_role, responsibility_id)""",
+    """CREATE TABLE IF NOT EXISTS deliverable_submissions (
+        submission_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks,
+        revision INTEGER NOT NULL CHECK (revision >= 1), worker_id TEXT NOT NULL,
+        artifact_ref TEXT NOT NULL, summary TEXT NOT NULL,
+        supersedes TEXT REFERENCES deliverable_submissions, created_at TEXT NOT NULL,
+        UNIQUE (task_id, revision)
+    )""",
+    """CREATE TABLE IF NOT EXISTS deliverable_decisions (
+        submission_id TEXT PRIMARY KEY NOT NULL REFERENCES deliverable_submissions,
+        responsibility_id TEXT NOT NULL UNIQUE REFERENCES engineering_responsibilities,
+        reviewer_id TEXT NOT NULL, verdict TEXT NOT NULL CHECK (verdict IN ('accept', 'correct')),
+        feedback TEXT NOT NULL, created_at TEXT NOT NULL
+    )""",
+    *(
+        f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{op} BEFORE {op.upper()} ON {table}
+            BEGIN SELECT RAISE(ABORT, 'deliverable evidence is immutable'); END"""
+        for table in ("deliverable_submissions", "deliverable_decisions") for op in ("update", "delete")
+    ),
 )
 
 
@@ -477,6 +518,17 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 6")
         version = max(current, 6)
+    if version < 7:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 7:
+                for ddl in _V7_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 7")
+        version = max(current, 7)
     return version
 
 
@@ -537,8 +589,16 @@ class JobStore:
 
     # ------------------------------------------------------------------ jobs
 
+    def _require_legacy_job_task(self, task_id):
+        if task_id and self._conn.execute(
+            "SELECT 1 FROM tasks t JOIN milestones m ON t.milestone_id = m.milestone_id "
+            "WHERE t.task_id = ? AND m.lifecycle = 'v2'", (task_id,),
+        ).fetchone():
+            raise PermissionError("V2 task jobs require an authenticated execution contract")
+
     def insert_job(self, job: Job) -> None:
         with self._lock:
+            self._require_legacy_job_task(job.task_id)
             self._conn.execute(
                 """
                 INSERT INTO jobs (
@@ -688,6 +748,7 @@ class JobStore:
     def set_task_id(self, job_id: str, task_id: str) -> None:
         """Link a job to its durable engineering task (additive)."""
         with self._lock:
+            self._require_legacy_job_task(task_id)
             cur = self._conn.execute(
                 "UPDATE jobs SET task_id = ? WHERE job_id = ?",
                 (task_id, job_id),

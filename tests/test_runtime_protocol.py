@@ -73,7 +73,12 @@ EXPECTED_OPERATIONS = {
 
 
 def test_registry_mirrors_mcp_tool_surface():
-    assert set(OPERATIONS) == EXPECTED_OPERATIONS | {"v2_chief_roadmap", "v2_manager_project"}
+    assert set(OPERATIONS) == EXPECTED_OPERATIONS | {
+        "v2_chief_roadmap", "v2_manager_project", "v2_create_milestone", "v2_advance_milestone", "v2_recover_planning",
+        "v2_set_suspension", "v2_acknowledge_responsibility", "v2_transfer_responsibility",
+        "v2_cancel_responsibility", "v2_start_execution", "v2_submit_deliverable",
+        "v2_review_deliverable", "v2_responsibility_queue", "v2_accepted_deliverables",
+    }
     assert PROTOCOL_VERSION == 1
     assert RUNTIME_NAME == "agent-bridge-runtime"
 

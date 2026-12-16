@@ -156,6 +156,7 @@ class IntegrationExecutor:
 
     def _prepare(self, task_id: str, *, decided_by: str) -> Integration:
         """Validate the gate and ensure a durable request row exists."""
+        self._store.require_legacy_task(task_id)
         task = self._store.get_task_or_raise(task_id)
         if task.state is not TaskState.AWAITING_INTEGRATION:
             raise InvalidTaskTransitionError(
@@ -221,6 +222,7 @@ class IntegrationExecutor:
             )
         if row.status != "requested":
             return row
+        self._store.require_legacy_task(row.task_id)
         task = self._store.get_task_or_raise(row.task_id)
         if task.state is not TaskState.AWAITING_INTEGRATION:
             # The task left the gate while the request was open; leave the

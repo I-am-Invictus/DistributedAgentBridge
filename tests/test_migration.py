@@ -450,6 +450,9 @@ def test_v4_database_migrates_to_v5_with_live_rows(tmp_path):
         milestone = TaskStore(store).get_milestone("ms-legacy")
         assert milestone is not None
         assert milestone.objective is None
+        assert (milestone.lifecycle, milestone.status, milestone.revision, milestone.updated_at) == (
+            "legacy", "approved", 0, None,
+        )
         assert milestone.scope == []
         assert milestone.exclusions == []
         assert milestone.owner is None

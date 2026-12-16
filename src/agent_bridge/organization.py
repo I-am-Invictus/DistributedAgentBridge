@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .models import Milestone, Project, utc_now
+from .models import Milestone, Task, TaskState, utc_now
 from .taskstore import TaskStore
 
 
@@ -52,6 +52,12 @@ class MilestoneMutation(Mutation):
 class AdvanceMilestone(MilestoneMutation):
     target: Literal["ready", "planning"]
     reason: Text
+    manager_id: Identifier | None = None
+
+
+class RecoverPlanning(MilestoneMutation):
+    manager_id: Identifier
+    reason: Text
 
 
 class SetSuspension(Mutation):
@@ -63,6 +69,129 @@ class SetSuspension(Mutation):
 class MilestoneResult(BaseModel):
     milestone: Milestone
     depends_on: list[str]
+    planning: Responsibility | None = None
+
+
+class Responsibility(BaseModel):
+    responsibility_id: str
+    project_id: str
+    milestone_id: str
+    task_id: str | None
+    owner_id: str
+    owner_role: str
+    kind: Literal["planning", "work", "review", "consolidation"]
+    state: Literal["assigned", "acknowledged", "completed", "cancelled"]
+    revision: int
+    submission_id: str | None
+    created_at: str
+    updated_at: str
+
+
+class ResponsibilityMutation(Mutation):
+    responsibility_id: Identifier
+    expected_revision: Revision
+
+
+class TransferResponsibility(ResponsibilityMutation):
+    owner_id: Identifier
+    reason: Text
+
+
+class CancelResponsibility(ResponsibilityMutation):
+    reason: Text
+
+
+class Assignment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    worker_id: Identifier
+    title: Identifier
+    spec: Text
+    acceptance_criteria: list[Text] = Field(min_length=1, max_length=16)
+    authorized_files: list[Identifier] = Field(min_length=1, max_length=32)
+    max_revisions: int = Field(default=3, ge=1, le=10)
+
+
+class StartExecution(ResponsibilityMutation):
+    expected_milestone_revision: Revision
+    assignments: list[Assignment] = Field(min_length=1, max_length=16)
+
+
+class ExecutionResult(BaseModel):
+    milestone: Milestone
+    planning: Responsibility
+    assignments: list[Responsibility]
+
+
+class SubmitDeliverable(ResponsibilityMutation):
+    artifact_ref: Annotated[str, StringConstraints(pattern=r"^(git:[0-9a-f]{40}|sha256:[0-9a-f]{64})$")]
+    summary: Text
+
+
+class Submission(BaseModel):
+    submission_id: str
+    task_id: str
+    revision: int
+    worker_id: str
+    artifact_ref: str
+    summary: str
+    supersedes: str | None
+    created_at: str
+
+
+class SubmissionResult(BaseModel):
+    submission: Submission
+    review: Responsibility
+
+
+class ReviewDeliverable(ResponsibilityMutation):
+    submission_id: Identifier
+    verdict: Literal["accept", "correct"]
+    feedback: Text
+
+
+class Decision(BaseModel):
+    submission_id: str
+    responsibility_id: str
+    reviewer_id: str
+    verdict: Literal["accept", "correct"]
+    feedback: str
+    created_at: str
+
+
+class ReviewResult(BaseModel):
+    decision: Decision
+    next_responsibility: Responsibility | None
+
+
+class QueueQuery(ProjectQuery):
+    after: Identifier | None = None
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class QueueItem(BaseModel):
+    responsibility: Responsibility
+    task: Task | None = None
+    submission: Submission | None = None
+    feedback: Decision | None = None
+
+
+class QueueResult(BaseModel):
+    items: list[QueueItem]
+    next_cursor: str | None
+
+
+class ConsolidationQuery(ProjectQuery):
+    milestone_id: Identifier
+
+
+class AcceptedDeliverable(BaseModel):
+    submission: Submission
+    decision: Decision
+
+
+class ConsolidationResult(BaseModel):
+    accepted: list[AcceptedDeliverable]
+    cancelled_task_ids: list[str]
 
 
 class Organization:
@@ -77,7 +206,13 @@ class Organization:
         if (not isinstance(principal, EngineeringPrincipal)
                 or self._principals.get(principal.principal_id) is not principal):
             raise PermissionError("unbound engineering principal")
-        authorize(principal, roles=frozenset({role}), project_id=project_id, assignment_owner=owner)
+        roles = {role} if isinstance(role, str) else role
+        authorize(principal, roles=frozenset(roles), project_id=project_id, assignment_owner=owner)
+
+    def _assignee(self, principal_id, role, project_id):
+        principal = self._principals.get(principal_id)
+        self._authorize(principal, role, project_id)
+        return principal
 
     @contextmanager
     def _transaction(self, *, write):
@@ -89,9 +224,12 @@ class Organization:
     def _mutate(self, op, principal, role, params, effect, *, allow_suspended=False):
         self._authorize(principal, role, params.project_id)
         key = (principal.principal_id, params.project_id, params.request_id)
-        fingerprint = hashlib.sha256(json.dumps(
-            [op, params.model_dump(mode="json")], sort_keys=True, separators=(",", ":")
-        ).encode()).hexdigest()
+        payload = params.model_dump(mode="json")
+
+        def digest(parts):
+            return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        fingerprint = digest([op, principal.role, payload])
         with self._transaction(write=True):
             project = self._project(params.project_id)
             previous = self._conn.execute(
@@ -99,7 +237,11 @@ class Organization:
                 "WHERE principal_id = ? AND project_id = ? AND request_id = ?", key,
             ).fetchone()
             if previous is not None:
-                if fingerprint != previous["fingerprint"]:
+                valid = {fingerprint}
+                # V6 had three fixed-role mutations and no planning assignee.
+                if op in {"create_milestone", "advance_milestone", "set_suspension"} and payload.get("manager_id") is None:
+                    valid.add(digest([op, {k: v for k, v in payload.items() if k != "manager_id"}]))
+                if previous["fingerprint"] not in valid:
                     raise OrganizationConflict("request_id already used for a different mutation")
                 return json.loads(previous["result"])
             if not allow_suspended and project.metadata.get("execution_suspended"):
@@ -176,6 +318,7 @@ class Organization:
             if (milestone.status, params.target) not in {("planned", "ready"), ("ready", "planning")}:
                 raise OrganizationConflict("unsupported milestone transition")
             dependencies = self._dependencies(milestone.milestone_id)
+            planning = None
             if params.target == "planning":
                 if any(self._milestone(project.project_id, dep).status != "accepted" for dep in dependencies):
                     raise OrganizationConflict("milestone dependencies are not accepted")
@@ -185,6 +328,10 @@ class Organization:
                     (project.project_id,),
                 ).fetchone():
                     raise OrganizationConflict("project already has an active V2 milestone")
+                manager = self._assignee(params.manager_id, "engineering_manager", project.project_id)
+                planning = self._assign(principal, params, milestone.milestone_id, "planning", manager.principal_id)
+            elif params.manager_id is not None:
+                raise ValueError("manager_id is only valid on initiation")
             self._conn.execute(
                 "UPDATE milestones SET status = ?, revision = revision + 1, updated_at = ? WHERE milestone_id = ?",
                 (params.target, utc_now(), milestone.milestone_id),
@@ -192,7 +339,7 @@ class Organization:
             self._audit(principal, params, "milestone.transitioned", "milestone", milestone.milestone_id,
                         source=milestone.status, to=params.target, revision=milestone.revision + 1, reason=params.reason)
             return MilestoneResult(milestone=self._milestone(project.project_id, milestone.milestone_id),
-                                   depends_on=dependencies)
+                                   depends_on=dependencies, planning=planning)
 
         return self._mutate("advance_milestone", principal, "chief_engineer", params, effect)
 
@@ -210,3 +357,291 @@ class Organization:
             return project
 
         return self._mutate("set_suspension", principal, "product_owner", params, effect, allow_suspended=True)
+
+    def recover_planning(self, principal, params: RecoverPlanning):
+        """Explicit recovery of a schema-6 initiation that predates assignments."""
+        def effect(project):
+            m = self._milestone(project.project_id, params.milestone_id)
+            if m.status != "planning" or m.revision != params.expected_revision:
+                raise OrganizationConflict("expected current planning milestone revision")
+            if self._conn.execute("SELECT 1 FROM engineering_responsibilities WHERE milestone_id = ? AND kind = 'planning'",
+                                  (m.milestone_id,)).fetchone():
+                raise OrganizationConflict("planning responsibility already exists; transfer it instead")
+            manager = self._assignee(params.manager_id, "engineering_manager", project.project_id)
+            planning = self._assign(principal, params, m.milestone_id, "planning", manager.principal_id)
+            self._conn.execute("UPDATE milestones SET revision = revision + 1, updated_at = ? WHERE milestone_id = ?",
+                               (utc_now(), m.milestone_id))
+            self._audit(principal, params, "milestone.planning_recovered", "milestone", m.milestone_id,
+                        revision=m.revision + 1, reason=params.reason, responsibility_id=planning.responsibility_id)
+            return MilestoneResult(milestone=self._milestone(project.project_id, m.milestone_id),
+                                   depends_on=self._dependencies(m.milestone_id), planning=planning)
+
+        return self._mutate("recover_planning", principal, "chief_engineer", params, effect)
+
+    def _responsibility(self, project_id, responsibility_id):
+        row = self._conn.execute(
+            "SELECT * FROM engineering_responsibilities WHERE project_id = ? AND responsibility_id = ?",
+            (project_id, responsibility_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError("unknown responsibility in project")
+        return Responsibility(**dict(row))
+
+    def _current(self, principal, params, *, owner=True, state=None, kind=None):
+        item = self._responsibility(params.project_id, params.responsibility_id)
+        if owner:
+            self._authorize(principal, item.owner_role, params.project_id, item.owner_id)
+        if item.revision != params.expected_revision:
+            raise OrganizationConflict("stale responsibility revision")
+        if item.state not in {"assigned", "acknowledged"} or (state and item.state != state) or (kind and item.kind != kind):
+            raise OrganizationConflict("responsibility is not in the required state or kind")
+        milestone = self._milestone(item.project_id, item.milestone_id)
+        if milestone.status != ("planning" if item.kind == "planning" else "executing"):
+            raise OrganizationConflict("milestone is not in the required state")
+        return item
+
+    def _assign(self, principal, params, milestone_id, kind, owner_id, *, task_id=None, submission_id=None):
+        role = "worker" if kind == "work" else "engineering_manager"
+        rid = f"resp-{uuid.uuid4().hex}"
+        now = utc_now()
+        self._conn.execute(
+            """INSERT INTO engineering_responsibilities (responsibility_id, project_id, milestone_id,
+               task_id, owner_id, owner_role, kind, state, revision, submission_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', 1, ?, ?, ?)""",
+            (rid, params.project_id, milestone_id, task_id, owner_id, role, kind, submission_id, now, now),
+        )
+        self._audit(principal, params, "responsibility.assigned", "responsibility", rid, kind_name=kind,
+                    milestone_id=milestone_id, task_id=task_id, owner_id=owner_id, owner_role=role,
+                    submission_id=submission_id, revision=1)
+        return self._responsibility(params.project_id, rid)
+
+    def _change_responsibility(self, principal, params, item, state, *, new_owner=None, reason=None):
+        owner_id = new_owner or item.owner_id
+        self._conn.execute(
+            "UPDATE engineering_responsibilities SET state = ?, owner_id = ?, revision = revision + 1, "
+            "updated_at = ? WHERE responsibility_id = ?", (state, owner_id, utc_now(), item.responsibility_id),
+        )
+        self._audit(principal, params, "responsibility.changed", "responsibility", item.responsibility_id,
+                    milestone_id=item.milestone_id, task_id=item.task_id, source=item.state, to=state,
+                    previous_owner=item.owner_id, owner_id=owner_id, revision=item.revision + 1, reason=reason)
+        return self._responsibility(params.project_id, item.responsibility_id)
+
+    def _task(self, item):
+        row = self._conn.execute("SELECT * FROM tasks WHERE task_id = ? AND project_id = ? AND milestone_id = ?",
+                                 (item.task_id, item.project_id, item.milestone_id)).fetchone()
+        if row is None:
+            raise OrganizationConflict("responsibility has no matching task")
+        return TaskStore._row_to_task(row)
+
+    def _set_task(self, principal, params, item, source, target):
+        task = self._task(item)
+        if task.state not in source:
+            raise OrganizationConflict("task is not in the required state")
+        self._conn.execute("UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ?",
+                           (target.value, utc_now(), task.task_id))
+        self._audit(principal, params, "task.transitioned", "task", task.task_id,
+                    source=task.state.value, to=target.value, milestone_id=item.milestone_id,
+                    responsibility_id=item.responsibility_id)
+
+    def acknowledge_responsibility(self, principal, params: ResponsibilityMutation):
+        def effect(_):
+            item = self._current(principal, params, state="assigned")
+            if item.kind == "work":
+                self._set_task(principal, params, item, {TaskState.READY, TaskState.CHANGES_REQUESTED}, TaskState.RUNNING)
+            return self._change_responsibility(principal, params, item, "acknowledged")
+
+        return self._mutate("acknowledge_responsibility", principal, {"worker", "engineering_manager"}, params, effect)
+
+    def transfer_responsibility(self, principal, params: TransferResponsibility):
+        def effect(_):
+            item = self._current(principal, params, owner=False)
+            target = self._assignee(params.owner_id, item.owner_role, params.project_id)
+            if target.principal_id == item.owner_id:
+                raise OrganizationConflict("new owner must differ from the current owner")
+            if item.kind == "work" and item.state == "acknowledged":
+                waiting = TaskState.CHANGES_REQUESTED if self._latest_submission(item.task_id) else TaskState.READY
+                self._set_task(principal, params, item, {TaskState.RUNNING}, waiting)
+            return self._change_responsibility(principal, params, item, "assigned",
+                                               new_owner=target.principal_id, reason=params.reason)
+
+        return self._mutate("transfer_responsibility", principal, "chief_engineer", params, effect)
+
+    def cancel_responsibility(self, principal, params: CancelResponsibility):
+        def effect(_):
+            item = self._current(principal, params, owner=False)
+            if item.kind not in {"work", "review"}:
+                raise OrganizationConflict("cancelling milestone-level responsibilities requires a milestone cancellation gate")
+            self._set_task(principal, params, item, {TaskState.READY, TaskState.RUNNING,
+                           TaskState.CHANGES_REQUESTED, TaskState.AWAITING_REVIEW}, TaskState.CANCELLED)
+            cancelled = self._change_responsibility(principal, params, item, "cancelled", reason=params.reason)
+            self._maybe_assign_consolidation(principal, params, item.milestone_id)
+            return cancelled
+
+        return self._mutate("cancel_responsibility", principal, "chief_engineer", params, effect)
+
+    def start_execution(self, principal, params: StartExecution):
+        def effect(project):
+            planning = self._current(principal, params, state="acknowledged", kind="planning")
+            milestone = self._milestone(project.project_id, planning.milestone_id)
+            if milestone.status != "planning" or milestone.revision != params.expected_milestone_revision:
+                raise OrganizationConflict("expected current planning milestone revision")
+            assignments = []
+            for assignment in params.assignments:
+                worker = self._assignee(assignment.worker_id, "worker", project.project_id)
+                files = assignment.authorized_files
+                if len(set(files)) != len(files) or any(
+                    any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+                    or any(char in path for char in "\\:\x00") for path in files
+                ):
+                    raise ValueError("authorized_files must be unique repository-relative paths")
+                task_id = f"task-{uuid.uuid4().hex}"
+                now = utc_now()
+                self._conn.execute(
+                    """INSERT INTO tasks (task_id, project_id, milestone_id, title, spec, repo_path,
+                       acceptance_criteria, state, max_attempts, attempts_used, authorized_files,
+                       metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'READY', 1, 0, ?, ?, ?, ?)""",
+                    (task_id, project.project_id, milestone.milestone_id, assignment.title, assignment.spec,
+                     project.repo_path, json.dumps(assignment.acceptance_criteria), json.dumps(files),
+                     json.dumps({"max_deliverable_revisions": assignment.max_revisions}), now, now),
+                )
+                self._audit(principal, params, "task.created", "task", task_id, milestone_id=milestone.milestone_id)
+                assignments.append(self._assign(principal, params, milestone.milestone_id, "work",
+                                                worker.principal_id, task_id=task_id))
+            planning = self._change_responsibility(principal, params, planning, "completed")
+            self._conn.execute("UPDATE milestones SET status = 'executing', revision = revision + 1, updated_at = ? "
+                               "WHERE milestone_id = ?", (utc_now(), milestone.milestone_id))
+            self._audit(principal, params, "milestone.transitioned", "milestone", milestone.milestone_id,
+                        source="planning", to="executing", revision=milestone.revision + 1,
+                        reason="acknowledged plan materialized", responsibility_id=planning.responsibility_id)
+            return ExecutionResult(milestone=self._milestone(project.project_id, milestone.milestone_id),
+                                   planning=planning, assignments=assignments)
+
+        return self._mutate("start_execution", principal, "engineering_manager", params, effect)
+
+    def _latest_submission(self, task_id):
+        row = self._conn.execute("SELECT * FROM deliverable_submissions WHERE task_id = ? ORDER BY revision DESC LIMIT 1",
+                                 (task_id,)).fetchone()
+        return Submission(**dict(row)) if row else None
+
+    def _decision(self, submission_id):
+        row = self._conn.execute("SELECT * FROM deliverable_decisions WHERE submission_id = ?", (submission_id,)).fetchone()
+        return Decision(**dict(row)) if row else None
+
+    def _planning_owner(self, milestone_id):
+        row = self._conn.execute("SELECT owner_id FROM engineering_responsibilities WHERE milestone_id = ? "
+                                 "AND kind = 'planning' AND state = 'completed'", (milestone_id,)).fetchone()
+        if row is None:
+            raise OrganizationConflict("completed planning responsibility is missing")
+        return row[0]
+
+    def submit_deliverable(self, principal, params: SubmitDeliverable):
+        def effect(_):
+            item = self._current(principal, params, state="acknowledged", kind="work")
+            task = self._task(item)
+            previous = self._latest_submission(task.task_id)
+            manager_id = self._planning_owner(item.milestone_id)
+            if previous:
+                decision = self._decision(previous.submission_id)
+                if decision is None or decision.verdict != "correct":
+                    raise OrganizationConflict("previous submission has no correction decision")
+                manager_id = decision.reviewer_id
+            revision = previous.revision + 1 if previous else 1
+            if revision > task.metadata["max_deliverable_revisions"]:
+                raise OrganizationConflict("deliverable revision budget exhausted")
+            submission = Submission(submission_id=f"sub-{uuid.uuid4().hex}", task_id=task.task_id,
+                                    revision=revision, worker_id=principal.principal_id,
+                                    artifact_ref=params.artifact_ref, summary=params.summary,
+                                    supersedes=previous.submission_id if previous else None, created_at=utc_now())
+            self._conn.execute(
+                """INSERT INTO deliverable_submissions (submission_id, task_id, revision, worker_id, artifact_ref,
+                   summary, supersedes, created_at) VALUES (:submission_id, :task_id, :revision, :worker_id,
+                   :artifact_ref, :summary, :supersedes, :created_at)""", submission.model_dump(),
+            )
+            self._audit(principal, params, "deliverable.submitted", "submission", submission.submission_id,
+                        task_id=task.task_id, revision=revision, supersedes=submission.supersedes)
+            self._set_task(principal, params, item, {TaskState.RUNNING}, TaskState.AWAITING_REVIEW)
+            self._change_responsibility(principal, params, item, "completed")
+            review = self._assign(principal, params, item.milestone_id, "review", manager_id,
+                                  task_id=task.task_id, submission_id=submission.submission_id)
+            return SubmissionResult(submission=submission, review=review)
+
+        return self._mutate("submit_deliverable", principal, "worker", params, effect)
+
+    def _maybe_assign_consolidation(self, principal, params, milestone_id):
+        if self._conn.execute("SELECT 1 FROM tasks WHERE project_id = ? AND milestone_id = ? "
+                              "AND state NOT IN ('AWAITING_INTEGRATION', 'CANCELLED') LIMIT 1",
+                              (params.project_id, milestone_id)).fetchone():
+            return None
+        return self._assign(principal, params, milestone_id, "consolidation", self._planning_owner(milestone_id))
+
+    def review_deliverable(self, principal, params: ReviewDeliverable):
+        def effect(_):
+            item = self._current(principal, params, state="acknowledged", kind="review")
+            submission = self._latest_submission(item.task_id)
+            if not submission or item.submission_id != params.submission_id or submission.submission_id != params.submission_id:
+                raise OrganizationConflict("review must reference its exact current submission")
+            if principal.principal_id == submission.worker_id:
+                raise PermissionError("workers cannot review their own submissions")
+            target = TaskState.AWAITING_INTEGRATION if params.verdict == "accept" else TaskState.CHANGES_REQUESTED
+            if params.verdict == "correct" and submission.revision >= self._task(item).metadata["max_deliverable_revisions"]:
+                raise OrganizationConflict("correction budget exhausted; accept or escalate to the Chief Engineer")
+            decision = Decision(submission_id=submission.submission_id, responsibility_id=item.responsibility_id,
+                                reviewer_id=principal.principal_id, verdict=params.verdict,
+                                feedback=params.feedback, created_at=utc_now())
+            self._conn.execute(
+                """INSERT INTO deliverable_decisions (submission_id, responsibility_id, reviewer_id, verdict, feedback,
+                   created_at) VALUES (:submission_id, :responsibility_id, :reviewer_id, :verdict, :feedback, :created_at)""",
+                decision.model_dump(),
+            )
+            self._audit(principal, params, "deliverable.reviewed", "submission", submission.submission_id,
+                        task_id=item.task_id, revision=submission.revision, verdict=params.verdict, feedback=params.feedback)
+            self._set_task(principal, params, item, {TaskState.AWAITING_REVIEW}, target)
+            self._change_responsibility(principal, params, item, "completed")
+            if params.verdict == "correct":
+                pending = self._assign(principal, params, item.milestone_id, "work", submission.worker_id, task_id=item.task_id)
+            else:
+                pending = self._maybe_assign_consolidation(principal, params, item.milestone_id)
+            return ReviewResult(decision=decision, next_responsibility=pending)
+
+        return self._mutate("review_deliverable", principal, "engineering_manager", params, effect)
+
+    def responsibility_queue(self, principal, params: QueueQuery):
+        self._authorize(principal, {"worker", "engineering_manager"}, params.project_id)
+        with self._transaction(write=False):
+            rows = self._conn.execute(
+                "SELECT * FROM engineering_responsibilities WHERE project_id = ? AND owner_id = ? AND owner_role = ? "
+                "AND state IN ('assigned', 'acknowledged') AND responsibility_id > ? ORDER BY responsibility_id LIMIT ?",
+                (params.project_id, principal.principal_id, principal.role, params.after or "", params.limit + 1),
+            ).fetchall()
+            items = []
+            for row in rows[:params.limit]:
+                item = Responsibility(**dict(row))
+                task = self._task(item) if item.task_id else None
+                submission = self._latest_submission(item.task_id) if task else None
+                feedback = self._decision(submission.submission_id) if submission and item.kind == "work" else None
+                items.append(QueueItem(responsibility=item, task=task, submission=submission, feedback=feedback))
+            return QueueResult(items=items, next_cursor=rows[params.limit - 1]["responsibility_id"]
+                               if len(rows) > params.limit else None)
+
+    def accepted_deliverables(self, principal, params: ConsolidationQuery):
+        self._authorize(principal, "engineering_manager", params.project_id)
+        with self._transaction(write=False):
+            self._milestone(params.project_id, params.milestone_id)
+            row = self._conn.execute("SELECT owner_id FROM engineering_responsibilities WHERE project_id = ? "
+                                     "AND milestone_id = ? AND kind = 'consolidation'",
+                                     (params.project_id, params.milestone_id)).fetchone()
+            if row is None:
+                raise OrganizationConflict("consolidation is not assigned")
+            self._authorize(principal, "engineering_manager", params.project_id, row[0])
+            accepted, cancelled = [], []
+            for task in self._conn.execute("SELECT task_id, state FROM tasks WHERE project_id = ? AND milestone_id = ? ORDER BY task_id",
+                                           (params.project_id, params.milestone_id)):
+                if task["state"] == "CANCELLED":
+                    cancelled.append(task["task_id"])
+                    continue
+                submission = self._latest_submission(task["task_id"])
+                decision = self._decision(submission.submission_id) if submission else None
+                if not decision or decision.verdict != "accept":
+                    raise OrganizationConflict("non-cancelled task lacks accepted deliverable")
+                accepted.append(AcceptedDeliverable(submission=submission, decision=decision))
+            return ConsolidationResult(accepted=accepted, cancelled_task_ids=cancelled)

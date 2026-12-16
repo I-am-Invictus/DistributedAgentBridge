@@ -220,6 +220,7 @@ class ManagerDispatcher:
             for t in self._task_store.list_tasks(
                 project_id=project_id, state=TaskState.READY
             )
+            if not self._task_store.is_v2_task(t.task_id)
         ]
         workers = self._available_workers() if self._available_workers else []
 
@@ -245,6 +246,8 @@ class ManagerDispatcher:
         for task in self._task_store.list_tasks(
             project_id=project_id, state=TaskState.AWAITING_REVIEW
         ):
+            if self._task_store.is_v2_task(task.task_id):
+                continue
             attempt = self._task_store.latest_attempt(task.task_id)
             job = None
             if attempt is not None and attempt.job_id:
