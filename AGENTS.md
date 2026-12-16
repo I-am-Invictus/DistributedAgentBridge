@@ -65,3 +65,20 @@ local models for routine management/implementation, external frontier models
 only for high-value decisions, automatic paid API invocation disabled by
 default, and local-only operation fully supported. Phase 4C compliance is
 mapped in `docs/phase-4c-results.md` §3.
+
+## Milestone synchronization
+
+For every completed implementation milestone, keep these states distinct:
+
+1. Implement the scoped change and its regression coverage.
+2. Run the applicable automated verification and record failures or limitations.
+3. Commit only the independently verified, completed work to its development branch.
+4. Push that branch to its configured remote branch; do not wait for deployment.
+5. Deploy only after the separately required deployment authorization and checks.
+6. Obtain manual operator acceptance against the deployed revision and record the evidence.
+
+An implementation is complete after verification and commit; it is not deployed until the
+approved deployment has landed, and it is not accepted until the operator has completed the
+manual acceptance checks. Keep active or incomplete work uncommitted, preserve deployment-only
+checkouts, and never use deployment status as a substitute for keeping the development branch
+current.
