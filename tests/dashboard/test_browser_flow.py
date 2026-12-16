@@ -464,3 +464,69 @@ def test_project_session_roles_and_route_restoration_load_authorized_conversatio
         assert "Conversation for worker_b-session" in page.locator("#project-conversation").inner_text()
         assert calls.count("worker_b-session") >= 1
         browser.close()
+
+
+def test_project_session_navigation_ignores_late_history(dashboard_url):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script("""(() => {
+          const original = window.fetch;
+          window.pendingHistory = [];
+          window.fetch = (url, options) => String(url).includes('/api/session-monitor?')
+            ? new Promise(resolve => window.pendingHistory.push({url: String(url), resolve}))
+            : original(url, options);
+          window.resolveHistory = (index, message, hasOlder = false) => {
+            const request = window.pendingHistory[index];
+            const params = new URL(request.url, location.href).searchParams;
+            request.resolve(new Response(JSON.stringify({role: params.get('role'), session: {id: params.get('session_id')},
+              messages: [{id: message, role: 'assistant', parts: [{type: 'text', text: message}]}],
+              history: {has_older: hasOlder, before: 1}, git: {}}), {status: 200, headers: {'Content-Type': 'application/json'}}));
+          };
+        })()""")
+        overview = {"agents": [{"role": role, "status": "idle", "sessions": [{"id": "shared", "title": role}]} for role in ("chief_engineer", "worker_a")]}
+        page.route("**/api/session-overview*", lambda route: route.fulfill(json=overview))
+        page.goto(dashboard_url)
+        page.locator("input[name=username]").fill("operator")
+        page.locator("input[name=password]").fill("change-me")
+        page.locator("#login-form button").click()
+        page.locator('[data-page="projects"]').click()
+        page.locator("[data-project-open]").first.click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.wait_for_function("document.querySelector('[data-session-select] option[value=shared]')")
+        page.wait_for_function("document.querySelector('[data-session-role=worker_a] small').textContent === 'idle'")
+        page.wait_for_function("pendingHistory.length >= 1")
+        first = page.evaluate("pendingHistory.length - 1")
+        page.locator('[data-session-role="worker_a"]').click()
+        page.wait_for_function("n => pendingHistory.length > n + 1", arg=first, timeout=3000)
+        latest = page.evaluate("pendingHistory.length - 1")
+        page.evaluate("n => resolveHistory(n, 'worker history', true)", latest)
+        page.locator("#project-conversation").get_by_text("worker history").wait_for()
+        page.evaluate("n => resolveHistory(n, 'stale chief history')", first)
+        page.wait_for_timeout(200)
+        assert "worker history" in page.locator("#project-conversation").inner_text()
+        assert "stale chief history" not in page.locator("#project-conversation").inner_text()
+        page.locator("[data-project-older]").click()
+        page.wait_for_function("pendingHistory.some(x => x.url.includes('before='))")
+        older = page.evaluate("pendingHistory.length - 1")
+        page.locator('[data-session-role="chief_engineer"]').click()
+        page.wait_for_function("n => pendingHistory.length > n + 1", arg=older)
+        current = page.evaluate("pendingHistory.length - 1")
+        page.evaluate("n => resolveHistory(n, 'current chief history')", current)
+        page.locator("#project-conversation").get_by_text("current chief history").wait_for()
+        page.evaluate("n => resolveHistory(n, 'stale older history')", older)
+        page.wait_for_timeout(200)
+        assert "stale older history" not in page.locator("#project-conversation").inner_text()
+        page.locator('[data-session-role="worker_a"]').click()
+        page.wait_for_function("n => pendingHistory.length > n + 1", arg=current)
+        abandoned = page.evaluate("pendingHistory.length - 1")
+        page.locator("[data-project-tab=overview]").click()
+        page.locator("[data-project-tab=sessions]").click()
+        page.wait_for_function("n => pendingHistory.length > n + 1", arg=abandoned)
+        restored = page.evaluate("pendingHistory.length - 1")
+        page.evaluate("n => resolveHistory(n, 'restored history')", restored)
+        page.locator("#project-conversation").get_by_text("restored history").wait_for()
+        page.evaluate("n => resolveHistory(n, 'abandoned history')", abandoned)
+        page.wait_for_timeout(200)
+        assert "abandoned history" not in page.locator("#project-conversation").inner_text()
+        browser.close()
