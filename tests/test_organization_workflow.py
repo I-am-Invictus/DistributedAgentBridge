@@ -184,11 +184,38 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     consolidation = last["next_responsibility"]
     consolidation = await call(daemon, "manager", "v2_acknowledge_responsibility",
                                **key(consolidation, "ack-consolidation"))
+    accepted_submission_ids = [item["submission"]["submission_id"] for item in output["accepted"]]
     await call(daemon, "manager", "v2_consolidate_deliverables", 409,
-               **key(consolidation, "missing-scope"), scope_coverage=[])
+               **key(consolidation, "missing-scope"), accepted_submission_ids=accepted_submission_ids,
+               accepted_decision_ids=accepted_submission_ids, scope_coverage={})
+    await call(daemon, "manager", "v2_consolidate_deliverables", 409,
+               **key(consolidation, "duplicate-set"), accepted_submission_ids=accepted_submission_ids + [accepted_submission_ids[0]],
+               accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids})
+    await call(daemon, "manager", "v2_consolidate_deliverables", 409,
+               **key(consolidation, "foreign-set"), accepted_submission_ids=accepted_submission_ids + ["sub-foreign"],
+               accepted_decision_ids=accepted_submission_ids + ["sub-foreign"],
+               scope_coverage={"fixtures": accepted_submission_ids + ["sub-foreign"]})
+    stale_submission_ids = [b["submission"]["submission_id"], a["submission"]["submission_id"]]
+    await call(daemon, "manager", "v2_consolidate_deliverables", 409,
+               **key(consolidation, "stale-set"), accepted_submission_ids=stale_submission_ids,
+               accepted_decision_ids=stale_submission_ids, scope_coverage={"fixtures": stale_submission_ids})
+    conn = daemon.service.store.connection
+    conn.execute("""CREATE TRIGGER fail_consolidation_handoff BEFORE INSERT ON engineering_responsibilities
+                    WHEN NEW.owner_role = 'chief_engineer' AND NEW.kind = 'consolidation'
+                    BEGIN SELECT RAISE(ABORT, 'fixture consolidation rollback'); END""")
+    await call(
+        daemon, "manager", "v2_consolidate_deliverables", 500,
+        **key(consolidation, "rollback-package"), accepted_submission_ids=accepted_submission_ids,
+        accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
+    )
+    assert conn.execute("SELECT count(*) FROM consolidated_packages").fetchone()[0] == 0
+    assert daemon.service.task_store.get_milestone(milestone_id).status == "executing"
+    assert (await call(daemon, "manager", "v2_responsibility_queue"))["items"][0]["responsibility"] == consolidation
+    conn.execute("DROP TRIGGER fail_consolidation_handoff")
     committed = await call(
         daemon, "manager", "v2_consolidate_deliverables",
-        **key(consolidation, "commit-package"), scope_coverage=["fixtures"],
+        **key(consolidation, "commit-package"), accepted_submission_ids=accepted_submission_ids,
+        accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
         known_limitations=["fixture artifact provenance is not checked"],
         proposed_verification=["run fixture regression suite"],
     )
@@ -198,15 +225,72 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     assert committed["handoff"]["owner_role"] == "chief_engineer"
     assert committed["handoff"]["state"] == "assigned"
     assert committed["package"]["cancelled_task_ids"] == []
+    package_read = await call(daemon, "chief", "v2_chief_review_package",
+                              responsibility_id=committed["handoff"]["responsibility_id"],
+                              expected_revision=committed["handoff"]["revision"])
+    assert package_read["package"] == committed["package"]
+    chief_review = await call(daemon, "chief", "v2_acknowledge_responsibility",
+                              **key(committed["handoff"], "ack-chief-package"))
+    await call(daemon, "chief", "v2_review_consolidation", 409,
+               **key(chief_review, "stale-package"), package_id=committed["package"]["package_id"],
+               package_revision=999,
+               verdict="approve", feedback="stale package")
     assert committed == await call(
         daemon, "manager", "v2_consolidate_deliverables",
-        **key(consolidation, "commit-package"), scope_coverage=["fixtures"],
+        **key(consolidation, "commit-package"), accepted_submission_ids=accepted_submission_ids,
+        accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
         known_limitations=["fixture artifact provenance is not checked"],
         proposed_verification=["run fixture regression suite"],
     )
-    chief_ack = await call(daemon, "chief", "v2_acknowledge_responsibility",
-                           **key(committed["handoff"], "ack-chief-package"))
-    assert chief_ack["state"] == "acknowledged"
+    assert chief_review["state"] == "acknowledged"
+    conn.execute("""CREATE TRIGGER fail_chief_correction BEFORE INSERT ON engineering_responsibilities
+                    WHEN NEW.owner_role = 'engineering_manager' AND NEW.kind = 'consolidation'
+                    BEGIN SELECT RAISE(ABORT, 'fixture Chief correction rollback'); END""")
+    await call(
+        daemon, "chief", "v2_review_consolidation", 500,
+        **key(chief_review, "rollback-correction"), package_id=committed["package"]["package_id"],
+        package_revision=committed["package"]["package_revision"], verdict="correct",
+        feedback="Bind each required scope item to an accepted submission",
+    )
+    assert conn.execute("SELECT count(*) FROM package_review_decisions").fetchone()[0] == 0
+    assert daemon.service.task_store.get_milestone(milestone_id).status == "engineering_review"
+    conn.execute("DROP TRIGGER fail_chief_correction")
+    corrected = await call(
+        daemon, "chief", "v2_review_consolidation",
+        **key(chief_review, "correct-package"), package_id=committed["package"]["package_id"],
+        package_revision=committed["package"]["package_revision"], verdict="correct",
+        feedback="Bind each required scope item to an accepted submission",
+    )
+    assert corrected["milestone"]["status"] == "executing"
+    manager_revision = corrected["next_responsibility"]
+    manager_revision = await call(daemon, "manager", "v2_acknowledge_responsibility",
+                                  **key(manager_revision, "ack-reconsolidation"))
+    revised = await call(
+        daemon, "manager", "v2_consolidate_deliverables",
+        **key(manager_revision, "reconsolidate"), accepted_submission_ids=accepted_submission_ids,
+        accepted_decision_ids=accepted_submission_ids, scope_coverage={"fixtures": accepted_submission_ids},
+        known_limitations=["fixture artifact provenance is not checked", "revised package"],
+        proposed_verification=["run fixture regression suite"],
+    )
+    assert revised["package"]["package_revision"] == 2
+    assert revised["package"]["package_id"] != committed["package"]["package_id"]
+    assert daemon.service.store.connection.execute(
+        "SELECT count(*) FROM consolidated_packages WHERE milestone_id = ?", (milestone_id,)
+    ).fetchone()[0] == 2
+    chief_revision = await call(daemon, "chief", "v2_acknowledge_responsibility",
+                                **key(revised["handoff"], "ack-revised-package"))
+    approved = await call(
+        daemon, "chief", "v2_review_consolidation",
+        **key(chief_revision, "approve-package"), package_id=revised["package"]["package_id"],
+        package_revision=2, verdict="approve", feedback="package meets the revised review contract",
+    )
+    assert approved["decision"]["verdict"] == "approve"
+    assert approved["milestone"]["status"] == "verification"
+    assert approved == await call(
+        daemon, "chief", "v2_review_consolidation",
+        **key(chief_revision, "approve-package"), package_id=revised["package"]["package_id"],
+        package_revision=2, verdict="approve", feedback="package meets the revised review contract",
+    )
     store = daemon.service.store
     assert store.connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
     assert store.connection.execute("SELECT count(*) FROM deliverable_submissions").fetchone()[0] == 3
@@ -215,8 +299,15 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         store.connection.execute("UPDATE deliverable_submissions SET summary = 'rewritten'")
     with pytest.raises(sqlite3.IntegrityError, match="immutable"), store.connection:
         store.connection.execute("DELETE FROM deliverable_decisions")
+    with pytest.raises(sqlite3.IntegrityError, match="consolidated evidence is immutable"), store.connection:
+        store.connection.execute("UPDATE consolidated_packages SET known_limitations = 'rewritten'")
+    with pytest.raises(sqlite3.IntegrityError, match="consolidated evidence is immutable"), store.connection:
+        store.connection.execute("DELETE FROM consolidated_packages")
+    assert store.connection.execute("SELECT count(*) FROM package_review_decisions").fetchone()[0] == 2
+    with pytest.raises(sqlite3.IntegrityError, match="consolidated evidence is immutable"), store.connection:
+        store.connection.execute("UPDATE package_review_decisions SET feedback = 'rewritten'")
     assert len(store.list_events(kinds=["v2.deliverable.reviewed"])) == 3
-    assert daemon.service.task_store.get_milestone(milestone_id).status == "engineering_review"
+    assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
     assert {t.state for t in daemon.service.task_store.list_tasks("p")} == {TaskState.AWAITING_INTEGRATION}
 
 
@@ -231,7 +322,8 @@ async def test_consolidation_rejects_all_cancelled_fixture(runtime):
     consolidation = await call(daemon, "manager", "v2_acknowledge_responsibility",
                                **key(queue["items"][0]["responsibility"], "ack-empty"))
     await call(daemon, "manager", "v2_consolidate_deliverables", 409,
-               **key(consolidation, "commit-empty"), scope_coverage=["fixtures"])
+               **key(consolidation, "commit-empty"), accepted_submission_ids=["missing"],
+               accepted_decision_ids=["missing"], scope_coverage={"fixtures": ["missing"]})
     assert cancelled["state"] == "cancelled"
 
 

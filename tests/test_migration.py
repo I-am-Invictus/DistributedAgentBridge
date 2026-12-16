@@ -8,10 +8,10 @@ a pre-existing v0 database with live rows), the Phase 4D v1 -> v2 migration
 migration (the principal-engineer interface and cost-first controls:
 ``principal_packets``, ``principal_responses``, ``cost_policy``,
 ``cost_usage``), and the Phase A v4 -> v5 migration (the additive
-milestone-domain columns: ``objective``, ``scope``, ``exclusions``, ``owner``,
+    milestone-domain columns: ``objective``, ``scope``, ``exclusions``, ``owner``,
 ``acceptance_policy``, ``priority``, ``required_deliverables``,
 ``verification_requirements``), including migration of pre-existing databases
-with live rows.
+with live rows, plus Assignment A/B package and review evidence migration.
 """
 
 import sqlite3
@@ -53,8 +53,15 @@ def test_fresh_database_is_at_schema_version(tmp_path):
             "integrations",
             "events",
             "manager_state",
+            "engineering_responsibilities",
+            "deliverable_submissions",
+            "deliverable_decisions",
+            "consolidated_packages",
+            "package_review_decisions",
         ):
             assert name in tables
+        assert _column_exists(store.connection, "engineering_responsibilities", "package_id")
+        assert _column_exists(store.connection, "engineering_responsibilities", "package_revision")
     finally:
         store.close()
 

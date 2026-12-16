@@ -3,10 +3,11 @@
 ## Verified starting point
 
 `feature/milestone-v2`: lifecycle in `e7cb233`; responsibilities and review in
-`f1b5398`. These are development commits, not a production deployment or
-manual acceptance. The runtime runs the two-worker workflow without invoking
-any model. Stop at Manager consolidation input: nothing is integrated,
-verified, or accepted at milestone level by this increment.
+`f1b5398`; initial Manager consolidation in `96feea6`. These are development
+commits, not a production deployment or manual acceptance. The runtime runs
+the two-worker workflow without invoking any model. The current candidate also
+contains the Assignment B Chief package review path; nothing is integrated,
+Git-verified, or accepted at milestone level by this increment.
 
 ## Source of truth
 
@@ -14,8 +15,8 @@ verified, or accepted at milestone level by this increment.
 |---|---|
 | Authentication | `runtime/identity.py`, `runtime/transport.py`, and `runtime/daemon.py`. The daemon loads an operator-owned, mode-0600 regular file with `token`, `principal_id`, `role`, and explicit `projects` per entry. Use distinct high-entropy credentials, stable principal IDs, and restart for changes. Legacy and principal-bound RPC credentials are disjoint. |
 | Authorization | `Organization._authorize` checks the server-bound principal, role, project grant, and exact owner when applicable. `owner_id` on assignment/transfer is a target, never the actor. `milestones.owner` is descriptive only. |
-| Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 `planned@1 -> ready@2 -> planning@3 -> executing@4`; only recovery can advance a planning revision without changing state. No later transition is enabled. |
-| Persistence | `storage.py` migrations 6 and 7 extend the same DB; `tasks` stores assignment intent and task state, not a new task database. `engineering_responsibilities` owns handoffs; `deliverable_submissions` and `deliverable_decisions` are append-only exact-revision evidence. Existing job/attempt/review/integration rows remain legacy evidence, not V2 substitutes. |
+| Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 planning/execution uses `planned@1 -> ready@2 -> planning@3 -> executing@4`; Assignment B adds exact-package `executing -> engineering_review -> verification` with correction returning to `executing`. |
+| Persistence | `storage.py` migrations 6 through 9 extend the same DB; `tasks` stores assignment intent and task state, not a new task database. `engineering_responsibilities` owns handoffs; `deliverable_submissions`, `deliverable_decisions`, `consolidated_packages`, and `package_review_decisions` are append-only exact-revision evidence. Existing job/attempt/review/integration rows remain legacy evidence, not V2 substitutes. |
 | Compatibility | `taskstore.py`, legacy principal packets, and `integration.py` fence old writers. No new legacy milestones or milestone-linked legacy tasks. After a project has a V2 milestone, legacy task creation and project metadata writes for that project are rejected; historical tasks and milestones retain their existing semantics. V2 dependency edges are immutable at creation, same-project and V2-only; historical `done` is never V2 `accepted`. |
 | Read models | `v2_responsibility_queue` shows only the current owner's open responsibilities and associated task/review/correction context. Cursor sorts by `responsibility_id`; each page is a SQLite snapshot, not a cross-page snapshot. `v2_accepted_deliverables` returns exact accepted revisions and separate cancelled task IDs for the assigned consolidation owner. |
 
@@ -82,6 +83,9 @@ and `409` is a current-state, stale-revision, suspension, or replay conflict.
 | `review_deliverable` | Assigned Manager | `responsibility_id`, `expected_revision`, `submission_id`, `verdict` (`accept` / `correct`), `feedback`; returns `{decision, next_responsibility}`. Correction cannot exceed the planned revision budget. |
 | `responsibility_queue` | Worker, Manager | Optional `after` and `limit` (1–50). Returns `{items, next_cursor}`, each item containing `responsibility`, optional `task`, `submission`, `feedback`. |
 | `accepted_deliverables` | Consolidation owner | `milestone_id`; returns `{accepted: [{submission, decision}], cancelled_task_ids}`. |
+| `consolidate_deliverables` | Assigned Manager | `responsibility_id`, `expected_revision`, exact `accepted_submission_ids` and `accepted_decision_ids`, `scope_coverage` mapping each covered requirement to accepted submission IDs, `known_limitations`, `proposed_verification`. Returns `{package, handoff}` and advances to `engineering_review`. |
+| `chief_review_package` | Assigned Chief | `responsibility_id`, `expected_revision`; returns only the exact package bound to that open Chief responsibility. |
+| `review_consolidation` | Assigned Chief | `responsibility_id`, `expected_revision`, `package_id`, `package_revision`, `verdict` (`approve` / `correct`), `feedback`. Approval advances to `verification`; correction retains the package and hands a new consolidation responsibility to the prior Manager. |
 | `chief_roadmap` / `manager_project` | Chief / Manager | Bootstrap reads return the project and, for Chief, milestones. These are not new queue authorities. |
 
 Examples (use IDs and revisions from the preceding responses):
@@ -116,16 +120,19 @@ PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q
 HTTP and a real daemon, with an isolated Git repository and a fresh database.
 It covers credential and owner isolation, rollback after a decision write but
 before handoff, multi-connection concurrent review, migration/restart behavior,
-correction/resubmission and exact consolidation inputs. Lifecycle concurrency
+correction/resubmission, exact consolidation inputs, package rollback and
+Chief correction/review. Lifecycle concurrency
 and migration are independently exercised in `test_milestone_v2.py` and
 `test_migration.py`. The fixture repository and submitted digests do not prove
 artifact existence; implementation work was intentionally simulated without a
 worker adapter or model invocation.
-The focused command passed 60 tests; the final full hermetic suite passed 648.
+The focused command passed 61 tests after Assignment B; the final full
+hermetic suite passed 649 tests for the current candidate.
 
 Known limits: digest syntax is checked but contents, repository provenance,
-file boundaries on disk, and test claims are not yet verified. There is no V2
-job launcher, outbox/notification delivery, consolidated package, integration
+file boundaries on disk, and test claims are not yet verified. Assignment B
+does not add Git integration, artifact verification, or milestone acceptance.
+There is no V2 job launcher, outbox/notification delivery, integration
 authorization or verified landing, milestone acceptance, or automatic
 progression. Legacy credential holders remain trusted operators of the legacy
 API; unscoped freeform jobs are not a V2 isolation sandbox or evidence source.

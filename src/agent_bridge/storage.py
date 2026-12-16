@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -427,6 +427,35 @@ _V8_DDL = (
         UNIQUE (milestone_id, package_revision)
     )""",
     "CREATE INDEX IF NOT EXISTS v2_packages_milestone ON consolidated_packages(milestone_id, package_revision)",
+)
+
+# Assignment A corrections and Assignment B package review.  Open milestone
+# responsibilities are unique; completed rows remain immutable history and do
+# not block a later correction cycle.  Package bindings make each Chief review
+# point at one exact immutable package revision.
+_V9_DDL = (
+    "DROP INDEX IF EXISTS v2_milestone_responsibility",
+    """CREATE UNIQUE INDEX IF NOT EXISTS v2_milestone_responsibility
+       ON engineering_responsibilities(milestone_id, kind, owner_role)
+       WHERE task_id IS NULL AND state IN ('assigned', 'acknowledged')""",
+    "ALTER TABLE engineering_responsibilities ADD COLUMN package_id TEXT",
+    "ALTER TABLE engineering_responsibilities ADD COLUMN package_revision INTEGER",
+    """CREATE TABLE IF NOT EXISTS package_review_decisions (
+        decision_id TEXT PRIMARY KEY NOT NULL,
+        package_id TEXT NOT NULL REFERENCES consolidated_packages(package_id),
+        package_revision INTEGER NOT NULL CHECK (package_revision >= 1),
+        responsibility_id TEXT NOT NULL UNIQUE REFERENCES engineering_responsibilities,
+        reviewer_id TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('approve', 'correct')),
+        feedback TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_package_review_package ON package_review_decisions(package_id, package_revision)",
+    *(
+        f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{op} BEFORE {op.upper()} ON {table}
+            BEGIN SELECT RAISE(ABORT, 'consolidated evidence is immutable'); END"""
+        for table in ("consolidated_packages", "package_review_decisions") for op in ("update", "delete")
+    ),
 )
 
 
@@ -565,6 +594,24 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 8")
         version = max(current, 8)
+    if version < 9:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 9:
+                # The columns are additive but SQLite has no ADD COLUMN IF
+                # NOT EXISTS, so partial migration replay checks them first.
+                for column, definition in (("package_id", "TEXT"), ("package_revision", "INTEGER")):
+                    if not _column_exists(conn, "engineering_responsibilities", column):
+                        conn.execute(f"ALTER TABLE engineering_responsibilities ADD COLUMN {column} {definition}")
+                for ddl in _V9_DDL:
+                    if ddl.startswith("ALTER TABLE"):
+                        continue
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 9")
+        version = max(current, 9)
     return version
 
 

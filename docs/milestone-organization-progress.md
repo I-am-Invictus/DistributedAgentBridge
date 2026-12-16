@@ -1,6 +1,6 @@
 # Milestone Organization Implementation Progress
 
-Status: foundational V2 runtime implemented and verified on the development
+Status: V2 Assignments A and B implemented and verified on the development
 branch. No production migration or deployment has been performed.
 
 ## V2 foundation checkpoint
@@ -66,6 +66,50 @@ tests/test_migration.py tests/test_milestone_v2.py`.
 | 13 | Deferred to a specific future phase | No new inference or spending path is enabled; progression must bind budget controls later. |
 | 14 | Implemented and verified | No escalation or paid fallback path exists in the deterministic consolidation workflow. |
 | 15 | Implemented and verified | Focused RPC, migration, lifecycle, authorization, rollback, replay, and immutable-evidence tests pass. |
+
+## Assignment B checkpoint: Chief review
+
+Assignment B is implemented on top of the corrected Assignment A contract.
+Schema 9 adds package bindings to responsibilities, state-scoped milestone
+responsibility uniqueness, and immutable `package_review_decisions`. The Chief
+can read only the exact package bound to an assigned or acknowledged Chief
+responsibility. Chief approval or correction names the exact package ID and
+revision and is applied transactionally with the decision, responsibility
+completion, lifecycle event, and next handoff. Approval advances the milestone
+to `verification`; correction preserves the prior package and decision, returns
+the milestone to `executing`, and assigns a new consolidation responsibility to
+the prior Manager. A subsequent package receives a new immutable package
+revision and a new Chief review responsibility. No Git integration or artifact
+content verification is claimed.
+
+Evidence: the real-daemon workflow in `tests/test_organization_workflow.py`
+covers exact-set duplicate/foreign rejection, rollback during consolidation
+handoff, package and review-decision immutability, Chief package access, stale
+package rejection, correction, revised consolidation, and approval to
+`verification`. Focused and full-suite command results are recorded below.
+
+Verification results: the focused command passed 61 tests and the full
+hermetic runtime suite passed 649 tests in 1m53s.
+
+### Assignment B cost-first evidence
+
+| Principle | Status | Evidence or follow-up |
+|---|---|---|
+| 1 | Implemented and verified | Chief package reads and decisions are deterministic database operations with no model invocation. |
+| 2 | Architecturally supported but not implemented | Principal-bound RPCs remain provider agnostic; local-model activation is outside B. |
+| 3 | Deferred to a specific future phase | No external inference or paid invocation is added. |
+| 4 | Implemented and verified | The real-daemon workflow runs with isolated SQLite/Git fixtures and no worker/model credentials. |
+| 5 | Implemented and verified | Chief review does not dispatch inference or change model configuration. |
+| 6 | Partially implemented | Review is triggered by durable package handoff; autonomous event activation remains future work. |
+| 7 | Partially implemented | Package-level review batches accepted deliverables; broader event batching remains future work. |
+| 8 | Implemented and verified | Chief access is bounded to exact package IDs/revisions and excludes transcripts and repository contents. |
+| 9 | Implemented and verified | Exact package references, request receipts, unique open responsibilities, immutable decisions, stale checks, and replay are tested. |
+| 10 | Architecturally supported but not implemented | No provider or model assumptions enter the Chief review contract. |
+| 11 | Deferred to a specific future phase | Cost-based model routing is not part of B. |
+| 12 | Partially implemented | Package/review/correction evidence and revision history are durable; inference and verified Git-output metrics remain deferred. |
+| 13 | Deferred to a specific future phase | No budget-consuming path is enabled. |
+| 14 | Implemented and verified | There is no slower-cheaper to expensive-model escalation path. |
+| 15 | Implemented and verified | Focused real-daemon tests cover authorization, stale revisions, rollback, immutable evidence, correction, replay, and final approval. |
 
 ## Development baselines
 

@@ -83,6 +83,8 @@ class Responsibility(BaseModel):
     state: Literal["assigned", "acknowledged", "completed", "cancelled"]
     revision: int
     submission_id: str | None
+    package_id: str | None = None
+    package_revision: int | None = None
     created_at: str
     updated_at: str
 
@@ -185,7 +187,9 @@ class ConsolidationQuery(ProjectQuery):
 
 
 class ConsolidateDeliverables(ResponsibilityMutation):
-    scope_coverage: list[Text] = Field(default_factory=list, max_length=64)
+    accepted_submission_ids: list[Identifier] = Field(min_length=1, max_length=64)
+    accepted_decision_ids: list[Identifier] = Field(min_length=1, max_length=64)
+    scope_coverage: dict[str, list[Identifier]] = Field(default_factory=dict, max_length=64)
     known_limitations: list[Text] = Field(default_factory=list, max_length=32)
     proposed_verification: list[Text] = Field(default_factory=list, max_length=32)
 
@@ -207,7 +211,7 @@ class ConsolidatedPackage(BaseModel):
     package_revision: int
     submission_ids: list[str]
     decision_ids: list[str]
-    scope_coverage: list[str]
+    scope_coverage: dict[str, list[str]]
     cancelled_task_ids: list[str]
     known_limitations: list[str]
     proposed_verification: list[str]
@@ -217,6 +221,42 @@ class ConsolidatedPackage(BaseModel):
 class ConsolidationCommitResult(BaseModel):
     package: ConsolidatedPackage
     handoff: Responsibility
+
+
+class PackageQuery(ProjectQuery):
+    """Chief read of the package bound to an assigned review responsibility."""
+
+    responsibility_id: Identifier
+    expected_revision: Revision
+
+
+class PackageReadResult(BaseModel):
+    package: ConsolidatedPackage
+    responsibility: Responsibility
+
+
+class ReviewConsolidation(ResponsibilityMutation):
+    package_id: Identifier
+    package_revision: Revision
+    verdict: Literal["approve", "correct"]
+    feedback: Text
+
+
+class PackageDecision(BaseModel):
+    decision_id: str
+    package_id: str
+    package_revision: int
+    responsibility_id: str
+    reviewer_id: str
+    verdict: Literal["approve", "correct"]
+    feedback: str
+    created_at: str
+
+
+class ChiefReviewResult(BaseModel):
+    decision: PackageDecision
+    next_responsibility: Responsibility | None
+    milestone: Milestone
 
 
 class Organization:
@@ -429,15 +469,17 @@ class Organization:
         return item
 
     def _assign(self, principal, params, milestone_id, kind, owner_id, *, task_id=None, submission_id=None,
-                owner_role=None):
+                owner_role=None, package_id=None, package_revision=None):
         role = owner_role or ("worker" if kind == "work" else "engineering_manager")
         rid = f"resp-{uuid.uuid4().hex}"
         now = utc_now()
         self._conn.execute(
             """INSERT INTO engineering_responsibilities (responsibility_id, project_id, milestone_id,
-               task_id, owner_id, owner_role, kind, state, revision, submission_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', 1, ?, ?, ?)""",
-            (rid, params.project_id, milestone_id, task_id, owner_id, role, kind, submission_id, now, now),
+               task_id, owner_id, owner_role, kind, state, revision, submission_id, package_id,
+               package_revision, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', 1, ?, ?, ?, ?, ?)""",
+            (rid, params.project_id, milestone_id, task_id, owner_id, role, kind, submission_id,
+             package_id, package_revision, now, now),
         )
         self._audit(principal, params, "responsibility.assigned", "responsibility", rid, kind_name=kind,
                     milestone_id=milestone_id, task_id=task_id, owner_id=owner_id, owner_role=role,
@@ -604,6 +646,23 @@ class Organization:
             return None
         return self._assign(principal, params, milestone_id, "consolidation", self._planning_owner(milestone_id))
 
+    def _accepted_projection(self, project_id, milestone_id):
+        """Return the authoritative current accepted set for one milestone."""
+        accepted, cancelled = [], []
+        for task in self._conn.execute(
+            "SELECT task_id, state FROM tasks WHERE project_id = ? AND milestone_id = ? ORDER BY task_id",
+            (project_id, milestone_id),
+        ):
+            if task["state"] == "CANCELLED":
+                cancelled.append(task["task_id"])
+                continue
+            submission = self._latest_submission(task["task_id"])
+            decision = self._decision(submission.submission_id) if submission else None
+            if not decision or decision.verdict != "accept":
+                raise OrganizationConflict("non-cancelled task lacks accepted deliverable")
+            accepted.append(AcceptedDeliverable(submission=submission, decision=decision))
+        return accepted, cancelled
+
     def review_deliverable(self, principal, params: ReviewDeliverable):
         def effect(_):
             item = self._current(principal, params, state="acknowledged", kind="review")
@@ -663,17 +722,7 @@ class Organization:
             if row is None:
                 raise OrganizationConflict("consolidation is not assigned")
             self._authorize(principal, "engineering_manager", params.project_id, row[0])
-            accepted, cancelled = [], []
-            for task in self._conn.execute("SELECT task_id, state FROM tasks WHERE project_id = ? AND milestone_id = ? ORDER BY task_id",
-                                           (params.project_id, params.milestone_id)):
-                if task["state"] == "CANCELLED":
-                    cancelled.append(task["task_id"])
-                    continue
-                submission = self._latest_submission(task["task_id"])
-                decision = self._decision(submission.submission_id) if submission else None
-                if not decision or decision.verdict != "accept":
-                    raise OrganizationConflict("non-cancelled task lacks accepted deliverable")
-                accepted.append(AcceptedDeliverable(submission=submission, decision=decision))
+            accepted, cancelled = self._accepted_projection(params.project_id, params.milestone_id)
             return ConsolidationResult(accepted=accepted, cancelled_task_ids=cancelled)
 
     def consolidate_deliverables(self, principal, params: ConsolidateDeliverables):
@@ -681,32 +730,33 @@ class Organization:
         def effect(_):
             item = self._current(principal, params, state="acknowledged", kind="consolidation")
             milestone = self._milestone(params.project_id, item.milestone_id)
-            if milestone.revision < 1:
-                raise OrganizationConflict("invalid milestone revision")
-            coverage = list(dict.fromkeys(params.scope_coverage))
-            if len(coverage) != len(params.scope_coverage):
-                raise ValueError("scope_coverage must be unique")
-            if not coverage:
-                raise OrganizationConflict("consolidation scope coverage is empty")
-            missing = set(milestone.required_deliverables) - set(coverage)
-            if missing:
-                raise OrganizationConflict("required deliverable scope is not covered")
-
-            accepted, cancelled = [], []
-            for task in self._conn.execute(
-                "SELECT task_id, state FROM tasks WHERE project_id = ? AND milestone_id = ? ORDER BY task_id",
-                (params.project_id, milestone.milestone_id),
-            ):
-                if task["state"] == "CANCELLED":
-                    cancelled.append(task["task_id"])
-                    continue
-                submission = self._latest_submission(task["task_id"])
-                decision = self._decision(submission.submission_id) if submission else None
-                if not decision or decision.verdict != "accept":
-                    raise OrganizationConflict("non-cancelled task lacks accepted deliverable")
-                accepted.append((submission, decision))
+            accepted, cancelled = self._accepted_projection(params.project_id, milestone.milestone_id)
             if not accepted:
                 raise OrganizationConflict("consolidation requires accepted deliverables")
+
+            submission_ids = [item.submission.submission_id for item in accepted]
+            decision_ids = [item.decision.submission_id for item in accepted]
+            if (len(set(params.accepted_submission_ids)) != len(params.accepted_submission_ids)
+                    or len(set(params.accepted_decision_ids)) != len(params.accepted_decision_ids)):
+                raise OrganizationConflict("accepted submission or decision set contains duplicates")
+            if set(params.accepted_submission_ids) != set(submission_ids):
+                raise OrganizationConflict("accepted submission set is stale or foreign")
+            if set(params.accepted_decision_ids) != set(decision_ids):
+                raise OrganizationConflict("accepted decision set is stale or foreign")
+
+            coverage = {key: list(value) for key, value in params.scope_coverage.items()}
+            if not coverage:
+                raise OrganizationConflict("consolidation scope coverage is empty")
+            covered_ids = []
+            for refs in coverage.values():
+                if len(set(refs)) != len(refs):
+                    raise OrganizationConflict("scope coverage contains duplicate references")
+                covered_ids.extend(refs)
+            if set(covered_ids) != set(submission_ids):
+                raise OrganizationConflict("scope coverage must reference the exact accepted submissions")
+            missing = [required for required in milestone.required_deliverables if not coverage.get(required)]
+            if missing:
+                raise OrganizationConflict("required deliverable scope is not covered by accepted submissions")
 
             previous = self._conn.execute(
                 "SELECT COALESCE(MAX(package_revision), 0) FROM consolidated_packages WHERE milestone_id = ?",
@@ -715,8 +765,7 @@ class Organization:
             package = ConsolidatedPackage(
                 package_id=f"pkg-{uuid.uuid4().hex}", project_id=params.project_id,
                 milestone_id=milestone.milestone_id, package_revision=previous + 1,
-                submission_ids=[submission.submission_id for submission, _ in accepted],
-                decision_ids=[decision.submission_id for _, decision in accepted],
+                submission_ids=submission_ids, decision_ids=decision_ids,
                 scope_coverage=coverage, cancelled_task_ids=cancelled,
                 known_limitations=params.known_limitations,
                 proposed_verification=params.proposed_verification, created_at=utc_now(),
@@ -735,6 +784,10 @@ class Organization:
                                 "cancelled_task_ids", "known_limitations", "proposed_verification")
                 }},
             )
+            self._conn.execute(
+                "UPDATE engineering_responsibilities SET package_id = ?, package_revision = ? "
+                "WHERE responsibility_id = ?", (package.package_id, package.package_revision, item.responsibility_id),
+            )
             completed = self._change_responsibility(principal, params, item, "completed")
             chief = self._assignee(milestone.owner, "chief_engineer", params.project_id)
             self._conn.execute(
@@ -742,7 +795,8 @@ class Organization:
                 "WHERE milestone_id = ?", (utc_now(), milestone.milestone_id),
             )
             handoff = self._assign(principal, params, milestone.milestone_id, "consolidation",
-                                   chief.principal_id, owner_role="chief_engineer")
+                                   chief.principal_id, owner_role="chief_engineer",
+                                   package_id=package.package_id, package_revision=package.package_revision)
             self._audit(principal, params, "consolidation.committed", "package", package.package_id,
                         milestone_id=milestone.milestone_id, package_revision=package.package_revision,
                         submission_ids=package.submission_ids, decision_ids=package.decision_ids,
@@ -755,3 +809,108 @@ class Organization:
             return ConsolidationCommitResult(package=package, handoff=handoff)
 
         return self._mutate("consolidate_deliverables", principal, "engineering_manager", params, effect)
+
+    def _package(self, project_id, package_id, package_revision=None):
+        row = self._conn.execute(
+            "SELECT * FROM consolidated_packages WHERE project_id = ? AND package_id = ?",
+            (project_id, package_id),
+        ).fetchone()
+        if row is None or (package_revision is not None and row["package_revision"] != package_revision):
+            raise OrganizationConflict("unknown or stale consolidation package")
+        return ConsolidatedPackage(
+            package_id=row["package_id"], project_id=row["project_id"], milestone_id=row["milestone_id"],
+            package_revision=row["package_revision"], submission_ids=json.loads(row["submission_ids"]),
+            decision_ids=json.loads(row["decision_ids"]), scope_coverage=json.loads(row["scope_coverage"]),
+            cancelled_task_ids=json.loads(row["cancelled_task_ids"]),
+            known_limitations=json.loads(row["known_limitations"]),
+            proposed_verification=json.loads(row["proposed_verification"]), created_at=row["created_at"],
+        )
+
+    def chief_review_package(self, principal, params: PackageQuery):
+        self._authorize(principal, "chief_engineer", params.project_id)
+        with self._transaction(write=False):
+            item = self._responsibility(params.project_id, params.responsibility_id)
+            self._authorize(principal, "chief_engineer", params.project_id, item.owner_id)
+            if item.owner_role != "chief_engineer" or item.kind != "consolidation":
+                raise OrganizationConflict("responsibility is not a Chief package review")
+            if item.revision != params.expected_revision or item.state not in {"assigned", "acknowledged"}:
+                raise OrganizationConflict("stale or closed Chief package review")
+            if item.package_id is None or item.package_revision is None:
+                raise OrganizationConflict("Chief responsibility has no package binding")
+            milestone = self._milestone(params.project_id, item.milestone_id)
+            if milestone.status != "engineering_review":
+                raise OrganizationConflict("milestone is not in Chief review")
+            return PackageReadResult(package=self._package(params.project_id, item.package_id, item.package_revision),
+                                     responsibility=item)
+
+    def review_consolidation(self, principal, params: ReviewConsolidation):
+        def effect(_):
+            item = self._current(principal, params, state="acknowledged", kind="consolidation")
+            if item.owner_role != "chief_engineer" or item.package_id != params.package_id \
+                    or item.package_revision != params.package_revision:
+                raise OrganizationConflict("review does not reference the assigned package")
+            package = self._package(params.project_id, params.package_id, params.package_revision)
+            latest = self._conn.execute(
+                "SELECT MAX(package_revision) FROM consolidated_packages WHERE milestone_id = ?",
+                (package.milestone_id,),
+            ).fetchone()[0]
+            if latest != package.package_revision:
+                raise OrganizationConflict("package review is not for the latest revision")
+            if self._conn.execute(
+                "SELECT 1 FROM package_review_decisions WHERE responsibility_id = ?", (item.responsibility_id,)
+            ).fetchone():
+                raise OrganizationConflict("package review decision already exists")
+            decision = PackageDecision(
+                decision_id=f"pkgdec-{uuid.uuid4().hex}", package_id=package.package_id,
+                package_revision=package.package_revision, responsibility_id=item.responsibility_id,
+                reviewer_id=principal.principal_id, verdict=params.verdict,
+                feedback=params.feedback, created_at=utc_now(),
+            )
+            self._conn.execute(
+                """INSERT INTO package_review_decisions
+                   (decision_id, package_id, package_revision, responsibility_id, reviewer_id, verdict, feedback, created_at)
+                   VALUES (:decision_id, :package_id, :package_revision, :responsibility_id, :reviewer_id,
+                           :verdict, :feedback, :created_at)""", decision.model_dump(),
+            )
+            self._change_responsibility(principal, params, item, "completed")
+            if params.verdict == "approve":
+                self._conn.execute(
+                    "UPDATE milestones SET status = 'verification', revision = revision + 1, updated_at = ? "
+                    "WHERE milestone_id = ?", (utc_now(), package.milestone_id),
+                )
+                next_responsibility = None
+                target = "verification"
+            else:
+                manager_row = self._conn.execute(
+                    "SELECT owner_id FROM engineering_responsibilities WHERE milestone_id = ? "
+                    "AND package_id = ? AND owner_role = 'engineering_manager' ORDER BY updated_at DESC LIMIT 1",
+                    (package.milestone_id, package.package_id),
+                ).fetchone()
+                if manager_row is None:
+                    raise OrganizationConflict("consolidation Manager owner is missing")
+                manager = self._assignee(manager_row[0], "engineering_manager", params.project_id)
+                self._conn.execute(
+                    "UPDATE milestones SET status = 'executing', revision = revision + 1, updated_at = ? "
+                    "WHERE milestone_id = ?", (utc_now(), package.milestone_id),
+                )
+                next_responsibility = self._assign(
+                    principal, params, package.milestone_id, "consolidation", manager.principal_id,
+                    owner_role="engineering_manager", package_id=package.package_id,
+                    package_revision=package.package_revision,
+                )
+                target = "executing"
+            self._audit(principal, params, "package.reviewed", "package", package.package_id,
+                        package_revision=package.package_revision, verdict=params.verdict,
+                        decision_id=decision.decision_id, target=target,
+                        next_responsibility_id=next_responsibility.responsibility_id
+                        if next_responsibility else None)
+            self._audit(principal, params, "milestone.transitioned", "milestone", package.milestone_id,
+                        source="engineering_review", to=target,
+                        revision=self._milestone(params.project_id, package.milestone_id).revision,
+                        package_id=package.package_id, decision_id=decision.decision_id)
+            return ChiefReviewResult(
+                decision=decision, next_responsibility=next_responsibility,
+                milestone=self._milestone(params.project_id, package.milestone_id),
+            )
+
+        return self._mutate("review_consolidation", principal, "chief_engineer", params, effect)
