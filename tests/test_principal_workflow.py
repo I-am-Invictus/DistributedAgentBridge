@@ -175,6 +175,24 @@ def _export_milestone_plan(stack, project):
     )
 
 
+def test_principal_cannot_accept_unverified_milestone_requirements(stack, project):
+    milestone = stack["tasks"].create_milestone(
+        project.project_id, "guarded", verification_requirements=["tests pass"]
+    )
+    workflow = stack["workflow"]
+    packet = workflow.export_packet(
+        "milestone_acceptance", project.project_id, milestone_id=milestone.milestone_id
+    ).packet
+    result = workflow.submit_response(packet.packet_id, {
+        "packet_id": packet.packet_id,
+        "fingerprint": packet.fingerprint,
+        "milestone_acceptances": [{"milestone_id": milestone.milestone_id, "verdict": "accept"}],
+    })
+    assert result.accepted
+    assert any("evidence gates" in item["reason"] for item in result.failures)
+    assert stack["task_store"].get_milestone(milestone.milestone_id).status == "draft"
+
+
 def test_submit_valid_plan_response(stack, project):
     exp = _export_milestone_plan(stack, project)
     sub = stack["workflow"].submit_response(
