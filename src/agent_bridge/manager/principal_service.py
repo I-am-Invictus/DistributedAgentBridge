@@ -729,6 +729,13 @@ class PrincipalWorkflow:
                 )
                 continue
             if acceptance.verdict == "accept":
+                if (milestone.required_deliverables or milestone.verification_requirements
+                        or milestone.acceptance_policy != "manual"):
+                    failures.append({
+                        "element": f"milestone:{acceptance.milestone_id}",
+                        "reason": "milestone evidence gates are not yet implemented",
+                    })
+                    continue
                 self._task_manager.set_milestone_status(
                     acceptance.milestone_id, "done"
                 )

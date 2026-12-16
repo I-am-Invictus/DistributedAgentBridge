@@ -433,7 +433,11 @@ def _migrate(conn: sqlite3.Connection) -> int:
         # layer (never fabricated into stored rows), so pre-existing records
         # are preserved untouched. Columns are added only when missing so a
         # crash mid-migration re-applies idempotently on the next start.
+        conn.execute("BEGIN IMMEDIATE")
         with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
             for column, coltype in _V5_MILESTONE_COLUMNS:
                 if not _column_exists(conn, "milestones", column):
                     conn.execute(

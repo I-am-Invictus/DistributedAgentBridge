@@ -60,6 +60,20 @@ def test_milestone_list_defaults_are_independent():
     assert b.scope == []
 
 
+def test_milestone_requirements_fail_closed_until_gates_exist(tasks, project):
+    milestone = tasks.create_milestone(project.project_id, "guarded", required_deliverables=["code"])
+    with pytest.raises(ValueError, match="evidence gates"):
+        tasks.set_milestone_status(milestone.milestone_id, "done")
+    assert tasks.store.get_milestone(milestone.milestone_id).status == "draft"
+    with pytest.raises(ValueError, match="only manual"):
+        tasks.create_milestone(project.project_id, "automatic", acceptance_policy="automatic")
+
+
+def test_milestone_rejects_string_as_list(tasks, project):
+    with pytest.raises(ValueError):
+        tasks.create_milestone(project.project_id, "invalid", scope="schema")
+
+
 # ------------------------------------------------------- create + round-trip
 
 

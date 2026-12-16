@@ -19,6 +19,17 @@ Status: in progress. No production migration or deployment has been performed.
   associations and preserves legacy null associations. The task, principal
   workflow and manager lifecycle suites passed (55 tests) in the isolated
   worktree using `PYTHONPATH=src`. This is not the full Phase A domain model.
+* The isolated V2 branch contains an additive schema-v5 milestone field
+  migration and domain round-trip tests. Migration startup serializes the v5
+  column changes, and tests cover v4 data retention, partial migration replay,
+  concurrent v5 migration, and malformed list input. Existing earlier-version
+  migration locking remains a separate concern. Declared evidence requirements
+  fail closed in the existing milestone status/principal path until evidence
+  gates are implemented; unsupported acceptance policies are rejected. This
+  does not establish a new milestone lifecycle or verified acceptance.
+  The full hermetic suite passed using an isolated worktree virtual environment
+  and isolated test databases. The first run lacked the worktree `.venv` and
+  failed subprocess setup; it was rerun after fixing the test environment.
 * Dashboard `34597fc` binds Chief Engineer prompts to the selected project's
   existing session association. Dashboard backend tests passed.
 * Dashboard `5d4c9da` records an unknown outcome before external prompt

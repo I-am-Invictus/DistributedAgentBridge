@@ -15,6 +15,8 @@ with live rows.
 """
 
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -476,3 +478,38 @@ def test_v5_migration_is_replay_safe(tmp_path):
             assert cols.count(column) == 1
     finally:
         conn.close()
+
+
+def test_v5_migration_recovers_partially_added_columns(tmp_path):
+    db_path = tmp_path / "jobs.db"
+    _build_v4_database(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE milestones ADD COLUMN objective TEXT")
+    conn.commit()
+    conn.close()
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == 5
+        assert _v5_milestone_columns() <= {
+            row[1] for row in store.connection.execute("PRAGMA table_info(milestones)")
+        }
+    finally:
+        store.close()
+
+
+def test_concurrent_v5_migration_from_v4(tmp_path):
+    db_path = tmp_path / "jobs.db"
+    _build_v4_database(db_path)
+    barrier = threading.Barrier(2)
+
+    def migrate():
+        conn = sqlite3.connect(db_path, timeout=10)
+        try:
+            barrier.wait(timeout=10)
+            return _migrate(conn)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: migrate(), range(2)))
+    assert results == [5, 5]

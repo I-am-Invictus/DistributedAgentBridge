@@ -113,19 +113,21 @@ class TaskManager:
         """
         if self._store.get_project(project_id) is None:
             raise KeyError(f"unknown project: {project_id}")
+        if acceptance_policy not in (None, "manual"):
+            raise ValueError("only manual milestone acceptance is currently supported")
         milestone = Milestone(
             milestone_id=milestone_id or f"ms-{uuid.uuid4().hex[:12]}",
             project_id=project_id,
             title=title,
             plan_ref=plan_ref,
             objective=objective,
-            scope=list(scope or []),
-            exclusions=list(exclusions or []),
+            scope=scope if scope is not None else [],
+            exclusions=exclusions if exclusions is not None else [],
             owner=owner,
             acceptance_policy=acceptance_policy or "manual",
             priority=priority,
-            required_deliverables=list(required_deliverables or []),
-            verification_requirements=list(verification_requirements or []),
+            required_deliverables=required_deliverables if required_deliverables is not None else [],
+            verification_requirements=verification_requirements if verification_requirements is not None else [],
         )
         self._store.insert_milestone(milestone)
         return milestone
@@ -169,6 +171,11 @@ class TaskManager:
         milestone = self._store.get_milestone(milestone_id)
         if milestone is None:
             raise KeyError(f"unknown milestone: {milestone_id}")
+        if status == "done" and (
+            milestone.required_deliverables or milestone.verification_requirements
+            or milestone.acceptance_policy != "manual"
+        ):
+            raise ValueError("milestone evidence gates are not yet implemented")
         return self._store.update_milestone_status(milestone_id, status)
 
     def escalate_task(self, task_id: str, reason: str) -> Task:
