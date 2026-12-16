@@ -152,6 +152,47 @@ def test_chief_mutations_are_allowlisted_and_idempotent():
             state.create_chief_session("other", "openai/gpt-5.6-luna", "request-3", "now")
 
 
+def test_chief_prompt_requires_session_project_association(tmp_path):
+    class Client:
+        def __init__(self):
+            self.prompts = []
+
+        def list_sessions(self):
+            return [
+                {"id": "stored"},
+                {"id": "reported", "project_id": "project-a"},
+                {"id": "other", "project_id": "project-b"},
+                {"id": "unassociated"},
+            ]
+
+        def available_models(self):
+            return [{"id": "provider/model"}]
+
+        def prompt(self, session_id, text, model):
+            self.prompts.append((session_id, text, model))
+
+    config = {"_chief_projects": [
+        {"project_id": "project-a", "directory": str(tmp_path)},
+        {"project_id": "project-b", "directory": str(tmp_path)},
+    ]}
+    state = DashboardState("live", None, session_config=config)
+    client = Client()
+    state.session_clients["chief_engineer"] = client
+    state.operator_store.save_session("chief_engineer", "project-a", str(tmp_path), "provider/model", "stored", "now")
+
+    for session_id in ("other", "unassociated"):
+        with __import__("pytest").raises(RuntimeErrorState, match="session_project_mismatch"):
+            state.prompt_chief_session(session_id, "project-a", "provider/model", "hello", session_id, "now")
+    with __import__("pytest").raises(RuntimeErrorState, match="not authorized"):
+        state.prompt_chief_session("missing", "project-a", "provider/model", "hello", "missing", "now")
+    assert client.prompts == []
+
+    for session_id in ("stored", "reported"):
+        result = state.prompt_chief_session(session_id, "project-a", "provider/model", "hello", session_id, "now")
+        assert result["accepted"] is True
+    assert client.prompts == [("stored", "hello", "provider/model"), ("reported", "hello", "provider/model")]
+
+
 def test_runtime_project_identity_and_model_preflight_are_canonical():
     class Runtime:
         def rpc(self, operation, params=None):

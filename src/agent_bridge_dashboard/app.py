@@ -531,12 +531,7 @@ class DashboardState:
         self._authorized_project(project_id)
         if not (1 <= len(text) <= 20_000):
             raise RuntimeErrorState("invalid_request: prompt must contain 1 to 20,000 characters")
-        client = self.session_clients.get("chief_engineer")
-        if client is None:
-            raise RuntimeErrorState("chief engineer is not configured")
-        authorized = any(item["id"] == session_id for item in client.list_sessions())
-        if not authorized:
-            raise RuntimeErrorState("session is not authorized for this role")
+        client, _ = self._authorized_session("chief_engineer", project_id, session_id)
         self._authorized_model(client, model)
         client.prompt(session_id, text, model)
         response = {"accepted": True, "session_id": session_id, "project_id": project_id, "model": model, "request_id": request_id}
