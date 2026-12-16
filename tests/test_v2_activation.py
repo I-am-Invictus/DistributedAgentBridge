@@ -120,7 +120,8 @@ def _ledger(store, lease=None, **kwargs):
 
 def _claim(ledger, *, origin_id="req-1", origin_revision=0, principal_id="chief-1",
            role="chief_engineer", digest=None, slot_kind=SLOT_KIND_CHIEF_TURN,
-           responsibility_id="resp-1", expected_responsibility_revision=1, **kwargs):
+           responsibility_id="resp-1", expected_responsibility_revision=1,
+           model="thor2/qwen4-35b-a3b", **kwargs):
     return ledger.claim(
         project_id="p",
         slot_kind=slot_kind,
@@ -130,7 +131,7 @@ def _claim(ledger, *, origin_id="req-1", origin_revision=0, principal_id="chief-
         role=role,
         context_digest=digest if digest is not None else canonical_digest({"prompt": "hello"}),
         endpoint_key="chief",
-        model="thor2/qwen4-35b-a3b",
+        model=model,
         responsibility_id=responsibility_id,
         expected_responsibility_revision=expected_responsibility_revision,
         **kwargs,
@@ -230,14 +231,16 @@ def test_duplicate_claim_changed_digest_conflicts(tmp_path):
 
 def test_chief_prompt_origin_is_request_key(tmp_path):
     """A Chief prompt uses its request key as origin_id; two distinct request
-    keys are distinct activations, the same request key is one activation."""
+    keys are distinct activations, the same request key is one activation.
+    Chief-prompt activations carry no responsibility binding."""
     store = _seeded_store(str(tmp_path / "jobs.db"))
     try:
         ledger = _ledger(store)
-        a = _claim(ledger, origin_id="request-alpha")
-        b = _claim(ledger, origin_id="request-beta")
+        unbound = dict(responsibility_id=None, expected_responsibility_revision=None)
+        a = _claim(ledger, origin_id="request-alpha", **unbound)
+        b = _claim(ledger, origin_id="request-beta", **unbound)
         assert a.activation_id != b.activation_id
-        again = _claim(ledger, origin_id="request-alpha")
+        again = _claim(ledger, origin_id="request-alpha", **unbound)
         assert again.activation_id == a.activation_id
         assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 2
     finally:
@@ -268,8 +271,9 @@ def test_origin_revision_part_of_unique_key(tmp_path):
     store = _seeded_store(str(tmp_path / "jobs.db"))
     try:
         ledger = _ledger(store)
-        a = _claim(ledger, origin_id="resp-1", origin_revision=1)
-        b = _claim(ledger, origin_id="resp-1", origin_revision=2)
+        unbound = dict(responsibility_id=None, expected_responsibility_revision=None)
+        a = _claim(ledger, origin_id="resp-1", origin_revision=1, **unbound)
+        b = _claim(ledger, origin_id="resp-1", origin_revision=2, **unbound)
         assert a.activation_id != b.activation_id
         assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 2
     finally:
@@ -477,10 +481,11 @@ def test_per_project_capacity_is_finite(tmp_path):
     store = _seeded_store(str(tmp_path / "jobs.db"))
     try:
         ledger = _ledger(store, max_active_per_project=2, max_active_per_principal=10)
-        _claim(ledger, origin_id="req-1")
-        _claim(ledger, origin_id="req-2")
+        unbound = dict(responsibility_id=None, expected_responsibility_revision=None)
+        _claim(ledger, origin_id="req-1", **unbound)
+        _claim(ledger, origin_id="req-2", **unbound)
         with pytest.raises(ActivationConflict, match="project activation capacity"):
-            _claim(ledger, origin_id="req-3")
+            _claim(ledger, origin_id="req-3", **unbound)
         assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 2
     finally:
         store.close()
@@ -490,10 +495,11 @@ def test_per_principal_capacity_is_finite(tmp_path):
     store = _seeded_store(str(tmp_path / "jobs.db"))
     try:
         ledger = _ledger(store, max_active_per_project=10, max_active_per_principal=2)
-        _claim(ledger, origin_id="req-1")
-        _claim(ledger, origin_id="req-2")
+        unbound = dict(responsibility_id=None, expected_responsibility_revision=None)
+        _claim(ledger, origin_id="req-1", **unbound)
+        _claim(ledger, origin_id="req-2", **unbound)
         with pytest.raises(ActivationConflict, match="principal activation capacity"):
-            _claim(ledger, origin_id="req-3")
+            _claim(ledger, origin_id="req-3", **unbound)
     finally:
         store.close()
 
@@ -515,10 +521,11 @@ def test_ambiguous_activation_still_consumes_capacity(tmp_path):
     store = _seeded_store(str(tmp_path / "jobs.db"))
     try:
         ledger = _ledger(store, max_active_per_project=1, max_active_per_principal=10)
-        first = _claim(ledger, origin_id="req-1")
+        unbound = dict(responsibility_id=None, expected_responsibility_revision=None)
+        first = _claim(ledger, origin_id="req-1", **unbound)
         ledger.mark_ambiguous(first.activation_id, outcome="delivery interrupted")
         with pytest.raises(ActivationConflict, match="capacity"):
-            _claim(ledger, origin_id="req-2")
+            _claim(ledger, origin_id="req-2", **unbound)
     finally:
         store.close()
 
@@ -795,5 +802,322 @@ def test_claim_validates_inputs(tmp_path):
                 origin_revision=0, principal_id="chief-1", role="not_a_role",
                 context_digest="d", endpoint_key="chief", model="m",
             )
+    finally:
+        store.close()
+
+
+# ------------------------------------------- hardening: responsibility slot
+
+
+def test_claim_requires_revision_when_responsibility_bound(tmp_path):
+    """A bound claim without an expected revision cannot be fenced against a
+    revision change, so it is refused as malformed input."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        with pytest.raises(ValueError, match="expected_responsibility_revision is required"):
+            ledger.claim(
+                project_id="p", slot_kind=SLOT_KIND_CHIEF_TURN, origin_id="req-1",
+                origin_revision=0, principal_id="chief-1", role="chief_engineer",
+                context_digest=canonical_digest({"prompt": "x"}), endpoint_key="chief",
+                model="m", responsibility_id="resp-1",
+                expected_responsibility_revision=None,
+            )
+        assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_second_active_activation_same_responsibility_revision_conflicts(tmp_path):
+    """Two distinct origins bound to the same responsibility revision cannot
+    both be active: the second claim conflicts instead of fanning out into a
+    parallel inference for the same unit of work."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        _claim(ledger, origin_id="req-1")
+        with pytest.raises(ActivationConflict, match="active activation"):
+            _claim(ledger, origin_id="req-2")
+        assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_ambiguous_activation_occupies_responsibility_slot(tmp_path):
+    """An ambiguous activation keeps its responsibility slot occupied until
+    explicitly observed or retired — a second claim at the same revision is
+    blocked even though no prompt is confirmed in flight."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        first = _claim(ledger, origin_id="req-1")
+        ledger.mark_ambiguous(first.activation_id, outcome="delivery interrupted")
+        with pytest.raises(ActivationConflict, match="active activation"):
+            _claim(ledger, origin_id="req-2")
+    finally:
+        store.close()
+
+
+def test_retired_activation_releases_responsibility_slot(tmp_path):
+    """Retiring the incumbent (supersede) frees the responsibility revision
+    for an explicitly newer activation."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        first = _claim(ledger, origin_id="req-1")
+        ledger.supersede(first.activation_id, outcome="replaced by newer slot")
+        second = _claim(ledger, origin_id="req-2")
+        assert second.status == STATUS_CLAIMED
+        assert second.responsibility_id == "resp-1"
+    finally:
+        store.close()
+
+
+def test_active_responsibility_index_enforced_at_database_level(tmp_path):
+    """The partial unique index blocks a second active row per
+    (project, responsibility, revision) even for raw inserts, and excludes
+    terminal rows from the guard."""
+    db_path = str(tmp_path / "jobs.db")
+    store = _seeded_store(db_path)
+    try:
+        insert = (
+            "INSERT INTO v2_activations (activation_id, project_id, slot_kind, origin_id, "
+            "origin_revision, principal_id, role, context_digest, lease_generation, "
+            "endpoint_key, model, status, created_at, updated_at, responsibility_id, "
+            "expected_responsibility_revision) "
+            "VALUES (?, 'p', ?, ?, 0, 'chief-1', 'chief_engineer', 'digest', 'gen-1', "
+            "'chief', 'thor2/qwen4-35b-a3b', ?, ?, ?, 'resp-1', 1)"
+        )
+        store.connection.execute(
+            insert, ("act-a", SLOT_KIND_CHIEF_TURN, "req-a", STATUS_CLAIMED, _now(), _now())
+        )
+        store.connection.commit()
+        # Same responsibility revision, different origin, still active: blocked.
+        with pytest.raises(sqlite3.IntegrityError):
+            store.connection.execute(
+                insert, ("act-b", SLOT_KIND_CHIEF_TURN, "req-b", STATUS_CLAIMED, _now(), _now())
+            )
+            store.connection.commit()
+        # A terminal row does not occupy the slot.
+        store.connection.execute(
+            insert, ("act-c", SLOT_KIND_CHIEF_TURN, "req-c", STATUS_COMPLETED, _now(), _now())
+        )
+        store.connection.commit()
+        # An ambiguous row still occupies it.
+        with pytest.raises(sqlite3.IntegrityError):
+            store.connection.execute(
+                insert, ("act-d", SLOT_KIND_CHIEF_TURN, "req-d", STATUS_AMBIGUOUS, _now(), _now())
+            )
+            store.connection.commit()
+    finally:
+        store.close()
+
+
+def test_concurrent_claims_same_responsibility_revision_exactly_one_wins(tmp_path):
+    """The race the origin index alone cannot stop: two *distinct* origins
+    bound to the same responsibility revision. Exactly one claim succeeds."""
+    db_path = str(tmp_path / "jobs.db")
+    seeding = _seeded_store(db_path)
+    seeding.close()
+    barrier = threading.Barrier(2)
+
+    def race(index):
+        store = JobStore(db_path)
+        try:
+            barrier.wait(timeout=5)
+            return _claim(_ledger(store), origin_id=f"req-{index}")
+        except ActivationConflict as exc:
+            return exc
+        finally:
+            store.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(race, range(2)))
+
+    successes = [result for result in results if isinstance(result, Activation)]
+    conflicts = [result for result in results if isinstance(result, ActivationConflict)]
+    assert len(successes) == 1
+    assert len(conflicts) == 1
+    check = JobStore(db_path)
+    try:
+        assert check.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+# ------------------------------------- hardening: replay binding comparison
+
+
+def test_replay_with_changed_model_conflicts(tmp_path):
+    """Idempotent replay requires every immutable binding to match, not just
+    the context digest: a changed model on the same origin is a conflict."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        digest = canonical_digest({"prompt": "v1"})
+        _claim(ledger, digest=digest, model="model-a")
+        with pytest.raises(ActivationConflict, match="immutable binding"):
+            _claim(ledger, digest=digest, model="model-b")
+        assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_replay_dropping_responsibility_binding_conflicts(tmp_path):
+    """Replaying an existing origin without its responsibility binding is a
+    changed binding, never a silent re-key."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        digest = canonical_digest({"prompt": "v1"})
+        _claim(ledger, digest=digest)
+        with pytest.raises(ActivationConflict, match="immutable binding"):
+            _claim(
+                ledger, digest=digest,
+                responsibility_id=None, expected_responsibility_revision=None,
+            )
+        assert store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+# --------------------------------- hardening: dispatch/result generation fence
+
+
+def test_mark_sending_refused_for_stale_lease_generation(tmp_path):
+    """A replacement runtime that took over the lease can never dispatch an
+    activation claimed under a prior generation."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        lease = FakeLease("gen-1")
+        ledger = _ledger(store, lease=lease)
+        activation = _claim(ledger)
+        lease.reassign("gen-2")
+        with pytest.raises(ActivationConflict, match="lease generation"):
+            ledger.mark_sending(activation.activation_id, session_id="ses-1")
+        assert ledger.get_activation(activation.activation_id).status == STATUS_CLAIMED
+    finally:
+        store.close()
+
+
+def test_mark_sending_refused_when_lease_not_held(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        lease = FakeLease()
+        ledger = _ledger(store, lease=lease)
+        activation = _claim(ledger)
+        lease.fence()
+        with pytest.raises(ActivationConflict, match="lease"):
+            ledger.mark_sending(activation.activation_id, session_id="ses-1")
+    finally:
+        store.close()
+
+
+def test_mark_sending_refused_when_responsibility_transferred(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        activation = _claim(ledger)
+        store.connection.execute(
+            "UPDATE engineering_responsibilities SET owner_id = 'someone-else' "
+            "WHERE responsibility_id = 'resp-1'"
+        )
+        store.connection.commit()
+        with pytest.raises(ActivationConflict, match="does not own"):
+            ledger.mark_sending(activation.activation_id, session_id="ses-1")
+        assert ledger.get_activation(activation.activation_id).status == STATUS_CLAIMED
+    finally:
+        store.close()
+
+
+def test_mark_sending_refused_when_suspended(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        activation = _claim(ledger)
+        store.connection.execute(
+            "UPDATE projects SET metadata = ? WHERE project_id = 'p'",
+            (json.dumps({ACTIVATION_OPT_IN_KEY: True, "execution_suspended": True}),),
+        )
+        store.connection.commit()
+        with pytest.raises(ActivationConflict, match="suspended"):
+            ledger.mark_sending(activation.activation_id, session_id="ses-1")
+        assert ledger.get_activation(activation.activation_id).status == STATUS_CLAIMED
+    finally:
+        store.close()
+
+
+def test_mark_sending_refused_when_opt_in_revoked(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        ledger = _ledger(store)
+        activation = _claim(ledger)
+        store.connection.execute(
+            "UPDATE projects SET metadata = '{}' WHERE project_id = 'p'"
+        )
+        store.connection.commit()
+        with pytest.raises(ActivationConflict, match="opted into activation"):
+            ledger.mark_sending(activation.activation_id, session_id="ses-1")
+    finally:
+        store.close()
+
+
+def test_result_refused_for_stale_lease_generation(tmp_path):
+    """Engineering results are generation-fenced: the new lease owner cannot
+    resolve an activation claimed under the prior generation."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        lease = FakeLease("gen-1")
+        ledger = _ledger(store, lease=lease)
+        activation = _claim(ledger)
+        ledger.mark_sending(activation.activation_id, session_id="ses-1")
+        lease.reassign("gen-2")
+        with pytest.raises(ActivationConflict, match="lease generation"):
+            ledger.mark_completed(activation.activation_id)
+        with pytest.raises(ActivationConflict, match="lease generation"):
+            ledger.mark_failed(activation.activation_id)
+        assert ledger.get_activation(activation.activation_id).status == STATUS_SENDING
+    finally:
+        store.close()
+
+
+def test_reconciliation_allowed_across_generations(tmp_path):
+    """The current lease owner can observe and retire a stale-generation
+    activation (mark_ambiguous/stop/supersede), but never resolve it."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        lease = FakeLease("gen-1")
+        ledger = _ledger(store, lease=lease)
+        first = _claim(ledger, origin_id="req-1")
+        ledger.mark_sending(first.activation_id, session_id="ses-1")
+        lease.reassign("gen-2")
+        ambiguous = ledger.mark_ambiguous(first.activation_id, outcome="control lost")
+        assert ambiguous.status == STATUS_AMBIGUOUS
+        retired = ledger.supersede(first.activation_id, outcome="retired by new owner")
+        assert retired.status == STATUS_SUPERSEDED
+        # The new generation claims and retires its own activation.
+        second = _claim(ledger, origin_id="req-2")
+        stopped = ledger.stop(second.activation_id, outcome="operator stop")
+        assert stopped.status == STATUS_STOPPED
+    finally:
+        store.close()
+
+
+def test_reconciliation_requires_lease(tmp_path):
+    """Every mutation — including reconciliation — requires the runtime
+    lease; a fenced process can neither dispatch, resolve, nor retire."""
+    store = _seeded_store(str(tmp_path / "jobs.db"))
+    try:
+        lease = FakeLease()
+        ledger = _ledger(store, lease=lease)
+        activation = _claim(ledger)
+        lease.fence()
+        with pytest.raises(ActivationConflict, match="lease"):
+            ledger.mark_ambiguous(activation.activation_id)
+        with pytest.raises(ActivationConflict, match="lease"):
+            ledger.stop(activation.activation_id)
+        with pytest.raises(ActivationConflict, match="lease"):
+            ledger.supersede(activation.activation_id)
+        assert ledger.get_activation(activation.activation_id).status == STATUS_CLAIMED
     finally:
         store.close()

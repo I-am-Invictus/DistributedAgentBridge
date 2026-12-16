@@ -51,8 +51,15 @@ Additive forward-only migration (`_V14_DDL`, `SCHEMA_VERSION = 14`). Columns:
 
 The atomic duplicate-claim guard is the **unique index**
 `v2_activation_origin` on `(project_id, slot_kind, origin_id, origin_revision)`.
-Supporting indexes cover per-project/per-principal/per-lease/responsibility
-lookups. The migration is replay-safe and concurrent-migration safe
+The responsibility-slot guard is the **partial unique index**
+`v2_activation_active_responsibility` on `(project_id, responsibility_id,
+expected_responsibility_revision)` restricted to `responsibility_id IS NOT NULL`
+and active statuses (`claimed`/`sending`/`ambiguous`): at most one *active*
+activation may exist per responsibility revision, so a responsibility revision
+can never fan out into parallel inferences. Terminal statuses release the slot;
+`ambiguous` keeps it occupied until explicitly observed or retired. Supporting
+indexes cover per-project/per-principal/per-lease/responsibility lookups. The
+migration is replay-safe and concurrent-migration safe
 (`tests/test_migration.py`).
 
 ## 3. Slot kinds
@@ -77,10 +84,15 @@ R4/R5 do not require a schema change.
 
 Re-claiming an existing origin:
 
-- with the **same** `context_digest` returns the existing record (idempotent
+- with the **same** `context_digest` *and* every other immutable binding
+  (`principal_id`, `role`, `endpoint_key`, `model`, `responsibility_id`,
+  `expected_responsibility_revision`) returns the existing record (idempotent
   replay; no second inference);
 - with a **changed** `context_digest` raises `ActivationConflict` and never
-  creates a second activation or resends.
+  creates a second activation or resends;
+- with a changed **immutable binding** (even when the digest matches) raises
+  `ActivationConflict` naming the changed field(s) — a replay is the *same*
+  activation only when all bindings match.
 
 Use `canonical_digest(parts)` to derive the digest deterministically from the
 exact context that will be sent.
@@ -122,17 +134,41 @@ A claim runs in one `BEGIN IMMEDIATE` transaction and re-checks, in order:
    the responsibility must still be `assigned`/`acknowledged`, owned by the
    bound principal, matching the bound role, and at
    `expected_responsibility_revision`. Only an eligible assigned/acknowledged
-   responsibility may be claimed.
+   responsibility may be claimed. A bound claim **must** carry
+   `expected_responsibility_revision` (a `ValueError` otherwise): an unbound
+   revision cannot be fenced against revision changes.
 5. **Finite capacity** — active activations stay strictly below
    `max_active_per_project` and `max_active_per_principal` (defaults 4 and 2;
    always finite).
 6. **Atomic duplicate prevention** — the unique origin index admits one
    activation per origin (see §4).
+7. **Responsibility-slot uniqueness** — at most one *active* activation per
+   `(project_id, responsibility_id, expected_responsibility_revision)`. The
+   partial unique index (see §2) is the database-level guard; the claim
+   transaction pre-checks it and raises a clear `ActivationConflict`. Two
+   concurrent claims bound to the same revision — even under distinct origin
+   ids — cannot both succeed.
 
-`mark_completed`/`mark_failed` re-check owner, responsibility revision,
-suspension, activation state, and the service lease **before applying any
-result**; a stale or suspended context refuses the application and leaves the
-activation in place for manual reconciliation.
+All lease checks run **inside** the `BEGIN IMMEDIATE` transaction (as late as
+possible before the write).
+
+**Dispatch gate (`mark_sending`).** Re-checks, inside the write transaction:
+status is `claimed`; the runtime owns the lease; the activation's
+`lease_generation` equals the *current* lease generation; the project is still
+opted in and not suspended; and — when bound — the responsibility is still
+owned by the bound principal, matches the bound role, is in an activatable
+state, and is at the bound revision. A replacement runtime can therefore never
+dispatch an activation claimed under a prior generation.
+
+**Result gate (`mark_completed`/`mark_failed`).** Re-checks owner,
+responsibility revision, suspension, activation state, the service lease, **and
+lease-generation equality** before applying any result; a stale-generation,
+stale-revision, transferred-ownership, or suspended context refuses the
+application and leaves the activation in place for manual reconciliation.
+
+**Retirement/observation gate (`stop`/`supersede`/`mark_ambiguous`).** Requires
+lease ownership but **not** generation equality, so the current owner can
+always observe and retire a stale activation — never resend it.
 
 ## 7. Delivery and restart contract (R2/R3 must preserve)
 
@@ -149,6 +185,22 @@ activation in place for manual reconciliation.
   explicit authorized action that cannot revive a `superseded` slot.
 - Session identity and execution outcomes survive restart because they are
   durable rows (`test_session_identity_and_outcome_survive_restart`).
+
+### Runtime lease adapter requirements (R3)
+
+The ledger fences at **claim/dispatch-record time**; a file-based lease and a
+SQLite transaction cannot be atomic, so R3's `RuntimeLeaseGuard` adapter must:
+
+- implement `owns()` as an **uncached** re-read of the lease file (fail closed
+  on any error — a fenced process must never pass a stale cached `True`);
+- expose `generation` as a **stable epoch identifier** (e.g. the lease id) that
+  changes on every takeover or restart; the ledger records it at claim time and
+  fences dispatch/results against it;
+- re-check lease ownership again **at the actual dispatch point** (after
+  `mark_sending` commits, before the prompt is issued), because the lease can
+  lapse between the transaction commit and the network call. The ledger's
+  generation fence covers the recorded state; the runtime must cover the
+  physical send.
 
 ## 8. Cold-load contract — the R0 finding (preserve for R2/R3)
 
@@ -190,9 +242,11 @@ service.
 | `list_activations(...)`, `active_counts(...)`, `list_unresolved(...)`, `list_stale_lease(...)` | Bounded reads / reconciliation sets. |
 
 Errors: `ActivationConflict` for durable-state conflicts (duplicate digest,
-stale revision, suspension, opt-in absence, capacity, invalid transition,
-lease not held); `KeyError` for absent project/responsibility/activation;
-`ValueError` for malformed input.
+changed immutable binding, occupied responsibility slot, stale revision,
+suspension, opt-in absence, capacity, invalid transition, lease not held,
+lease-generation mismatch on dispatch/result); `KeyError` for absent
+project/responsibility/activation; `ValueError` for malformed input (including
+a bound claim without `expected_responsibility_revision`).
 
 ## 10. Scope boundary and limitations
 
@@ -203,10 +257,11 @@ lease not held); `KeyError` for absent project/responsibility/activation;
 - The project opt-in gate (`activation_enabled`) is read by the ledger but has
   no operator setter yet; R3 must provision it (and keep it out of model
   context). Until then activation fails closed for every project.
-- The ledger does not enforce that a responsibility has at most one *active*
-  activation across distinct origins; origin-keyed idempotency (§4) is the
-  duplicate-inference guard. R3/R4 must not create parallel activations for
-  the same responsibility revision through distinct origins.
+- The ledger now enforces that a responsibility has at most one *active*
+  activation per revision across distinct origins (partial unique index +
+  in-transaction pre-check, §2/§6). R3/R4 must still retire or complete an
+  incumbent before claiming a successor at the same revision; the ledger
+  refuses the parallel claim rather than silently fanning out.
 - Capacity bounds are finite defaults; R3 may tighten them per deployment but
   must keep them finite.
 - No automatic external escalation, no model/API configuration change, and no
@@ -233,7 +288,7 @@ the R1 completion report.
 | 5 / 14 (no paid path, no escalation) | Implemented and verified | No external invocation or escalation path is present in the ledger. |
 | 6 (event-triggered, not polling) | Partially implemented | The ledger is claim/event-driven; the wakeup wiring is R3. |
 | 8 (compact context) | Architecturally supported | `context_digest` binds a bounded canonical context; no histories are stored. |
-| 9 (no duplicate execution) | Implemented and verified | Unique origin index, idempotent replay, changed-digest conflict, and two-connection race tests prevent duplicate claims/inference. |
+| 9 (no duplicate execution) | Implemented and verified | Unique origin index, full immutable-binding replay comparison, responsibility-slot partial unique index (one active activation per revision), changed-digest/binding conflicts, and two-connection race tests (same-origin and same-responsibility) prevent duplicate claims/inference. |
 | 12 (usage linkage) | Partially implemented | Activation duration and outcome are durable; token/cost linkage remains R5. |
 | 13 (capacity/budget) | Implemented and verified | Finite per-project and per-principal activation capacity is enforced at claim. |
 | 15 (quality/regression) | Implemented and verified | Focused activation/migration tests plus the full hermetic suite pass; cold-load misclassification is explicitly prevented. |

@@ -561,6 +561,16 @@ _V13_DDL = (
 #: origin with a *different* digest is a conflict, never a silent overwrite
 #: or a second inference.
 #:
+#: Responsibility-slot uniqueness. A bound responsibility revision admits at
+#: most one *active* activation: the partial unique index
+#: ``v2_activation_active_responsibility`` on ``(project_id,
+#: responsibility_id, expected_responsibility_revision)`` — restricted to
+#: ``responsibility_id IS NOT NULL`` and active statuses — makes a second
+#: concurrent claim at the same revision an integrity error, so one
+#: responsibility revision can never fan out into parallel inferences.
+#: Terminal statuses release the slot; ``ambiguous`` keeps it occupied until
+#: explicitly observed or retired.
+#:
 #: Execution binding. ``principal_id``/``role`` are the server-bound principal
 #: and role authorized to execute (never a caller-supplied label).
 #: ``endpoint_key`` and ``model`` name the configured local endpoint and the
@@ -621,6 +631,15 @@ _V14_DDL = (
     "ON v2_activations(lease_generation, status)",
     "CREATE INDEX IF NOT EXISTS v2_activation_responsibility "
     "ON v2_activations(project_id, responsibility_id, status)",
+    # One ACTIVE activation per responsibility revision (hardening concern 1):
+    # a bound claim with the same (project, responsibility, revision) cannot
+    # produce a second active row, so a responsibility revision can never fan
+    # out into parallel inferences. Verified on SQLite 3.45: partial unique
+    # indexes with an IN-list predicate are supported and enforce uniqueness.
+    "CREATE UNIQUE INDEX IF NOT EXISTS v2_activation_active_responsibility "
+    "ON v2_activations(project_id, responsibility_id, expected_responsibility_revision) "
+    "WHERE responsibility_id IS NOT NULL AND status IN "
+    "('claimed', 'sending', 'ambiguous')",
 )
 
 

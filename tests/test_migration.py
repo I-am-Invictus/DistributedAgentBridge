@@ -562,6 +562,7 @@ _V14_ACTIVATION_INDEXES = {
     "v2_activation_principal",
     "v2_activation_lease",
     "v2_activation_responsibility",
+    "v2_activation_active_responsibility",
 }
 
 
@@ -609,11 +610,38 @@ def test_fresh_database_has_v14_activation_table(tmp_path):
             )
         }
         assert _V14_ACTIVATION_INDEXES <= indexes
-        # The origin uniqueness is a UNIQUE index (the duplicate-claim guard).
-        unique = store.connection.execute(
-            "SELECT \"unique\" FROM pragma_index_info('v2_activation_origin')"
-        ).fetchall()
-        assert unique and all(row[0] for row in unique)
+        # The duplicate-claim guard is a genuine UNIQUE index (PRAGMA
+        # index_list reports the unique flag; the old pragma_index_info
+        # probe resolved "unique" as a string literal and was vacuous).
+        index_list = {
+            row["name"]: row
+            for row in store.connection.execute("PRAGMA index_list('v2_activations')")
+        }
+        assert index_list["v2_activation_origin"]["unique"] == 1
+    finally:
+        store.close()
+
+
+def test_v14_active_responsibility_index_is_unique_and_partial(tmp_path):
+    """The responsibility-slot guard is a UNIQUE *partial* index restricted to
+    bound rows in active statuses: terminal rows release the slot and unbound
+    (Chief-prompt) rows are never indexed."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        row = store.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='v2_activation_active_responsibility'"
+        ).fetchone()
+        assert row is not None
+        sql = row[0]
+        assert "UNIQUE" in sql.upper()
+        assert "responsibility_id IS NOT NULL" in sql
+        index_list = {
+            r["name"]: r
+            for r in store.connection.execute("PRAGMA index_list('v2_activations')")
+        }
+        assert index_list["v2_activation_active_responsibility"]["unique"] == 1
+        assert index_list["v2_activation_active_responsibility"]["partial"] == 1
     finally:
         store.close()
 

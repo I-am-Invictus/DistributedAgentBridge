@@ -31,15 +31,62 @@ activation may exist:
    responsibility, that responsibility must still be ``assigned`` or
    ``acknowledged``, owned by the bound principal, matching the bound role,
    and at the expected revision. Only an eligible assigned/acknowledged
-   responsibility may be claimed.
+   responsibility may be claimed. A bound claim must also carry
+   ``expected_responsibility_revision`` (a ``ValueError`` otherwise): an
+   unbound revision cannot be fenced.
 5. **Finite capacity** — the number of *active* activations stays strictly
    below the configured per-project and per-principal bounds.
 6. **Atomic duplicate prevention** — the unique
    ``(project_id, slot_kind, origin_id, origin_revision)`` index admits at
    most one activation per origin. A Chief prompt uses its request key as
-   ``origin_id``; re-claiming an existing origin with the same
-   ``context_digest`` returns the existing record (idempotent replay), while
-   a *changed* digest is a conflict and never a second inference.
+   ``origin_id``; re-claiming an existing origin returns the existing record
+   (idempotent replay) only when the ``context_digest`` *and* every other
+   immutable binding (principal, role, responsibility, revision, endpoint,
+   model) are identical; any changed binding is a conflict and never a
+   second inference.
+7. **Responsibility-slot uniqueness** — at most one *active* activation may
+   exist per ``(project_id, responsibility_id,
+   expected_responsibility_revision)``. Two concurrent claims bound to the
+   same responsibility revision — even under different origin ids — cannot
+   both succeed: the partial unique index
+   ``v2_activation_active_responsibility`` makes the second an integrity
+   error, and the ledger pre-checks it inside the claim transaction to raise
+   a clear :class:`ActivationConflict`. Terminal states release the slot;
+   ``ambiguous`` keeps it occupied until explicitly observed or retired.
+
+Dispatch and result fencing
+---------------------------
+
+Every mutation re-checks the runtime lease *inside* the write transaction.
+On top of lease ownership, operations are fenced by lease generation:
+
+* **Dispatch** (:meth:`ActivationLedger.mark_sending`) and **engineering
+  results** (:meth:`ActivationLedger.mark_completed`,
+  :meth:`ActivationLedger.mark_failed`) additionally require that the
+  activation's ``lease_generation`` equals the current lease generation: a
+  replacement runtime that took over the lease can neither dispatch nor
+  resolve an activation claimed under a prior generation.
+* **Reconciliation and retirement** (:meth:`ActivationLedger.mark_ambiguous`,
+  :meth:`ActivationLedger.stop`, :meth:`ActivationLedger.supersede`) require
+  lease ownership but *not* generation equality, so the current owner can
+  always observe and retire a stale activation — never resend it.
+* All reads are unfenced.
+
+Runtime lease adapter requirements (R3)
+---------------------------------------
+
+The ledger fences at *claim/dispatch-record time*; a file-based lease and a
+SQLite transaction cannot be atomic, so R3's adapter must:
+
+* implement ``owns()`` as an **uncached** re-read of the lease file (fail
+  closed on any error), and
+* re-check lease ownership again **at the actual dispatch point** (after
+  ``mark_sending`` commits, before the prompt is issued), because the lease
+  can lapse between the transaction commit and the network call.
+
+``generation`` must be a stable epoch identifier (e.g. the lease id) that
+changes on every takeover or restart; the ledger records it at claim time and
+fences dispatch/results against it.
 
 Delivery and restart contract
 -----------------------------
@@ -73,6 +120,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import sqlite3
 import uuid
 from typing import Any, Iterator, Optional, Protocol
 
@@ -398,11 +446,17 @@ class ActivationLedger:
             raise ValueError("expected_responsibility_revision must be a non-negative integer")
         if responsibility_id is not None:
             responsibility_id = _require_identifier(responsibility_id, "responsibility_id")
-
-        # Gate 1: the runtime must still own the lease (fence stale processes).
-        self._require_lease()
+            if expected_responsibility_revision is None:
+                raise ValueError(
+                    "expected_responsibility_revision is required when "
+                    "responsibility_id is bound"
+                )
 
         with self._transaction():
+            # Gate 1: the runtime must still own the lease (fence stale
+            # processes). Checked inside the write transaction so the check
+            # and the claim serialize together.
+            self._require_lease()
             project_row = self._load_project_row(project_id)
             metadata = self._project_metadata(project_row)
             # Gate 2: project opt-in (fail closed).
@@ -423,38 +477,93 @@ class ActivationLedger:
                     role,
                     expected_responsibility_revision,
                 )
-            # Gate 6: atomic duplicate prevention / idempotent replay.
+            # Gate 6: atomic duplicate prevention / idempotent replay. A
+            # replay is only the *same* activation when every immutable
+            # binding matches, not merely the context digest.
             existing = self._conn.execute(
                 "SELECT * FROM v2_activations WHERE project_id = ? AND slot_kind = ? "
                 "AND origin_id = ? AND origin_revision = ?",
                 (project_id, slot_kind, origin_id, origin_revision),
             ).fetchone()
             if existing is not None:
-                if existing["context_digest"] == context_digest:
-                    return self._row_to_activation(existing)
-                raise ActivationConflict(
-                    "activation origin already claimed with a different context digest"
-                )
+                if existing["context_digest"] != context_digest:
+                    raise ActivationConflict(
+                        "activation origin already claimed with a different context digest"
+                    )
+                mismatched = [
+                    name
+                    for name, durable, requested in (
+                        ("principal_id", existing["principal_id"], principal_id),
+                        ("role", existing["role"], role),
+                        ("endpoint_key", existing["endpoint_key"], endpoint_key),
+                        ("model", existing["model"], model),
+                        ("responsibility_id", existing["responsibility_id"], responsibility_id),
+                        (
+                            "expected_responsibility_revision",
+                            existing["expected_responsibility_revision"],
+                            expected_responsibility_revision,
+                        ),
+                    )
+                    if durable != requested
+                ]
+                if mismatched:
+                    raise ActivationConflict(
+                        "activation origin replay changed immutable binding(s): "
+                        + ", ".join(mismatched)
+                    )
+                return self._row_to_activation(existing)
             # Gate 5: finite per-project and per-principal capacity.
             self._check_capacity(project_id, principal_id)
+            # Gate 7: at most one ACTIVE activation per responsibility
+            # revision. The partial unique index
+            # ``v2_activation_active_responsibility`` enforces this at the
+            # database level; this pre-check inside the same transaction
+            # turns a concurrent claim into a clear ActivationConflict.
+            if responsibility_id is not None:
+                placeholders = self._active_status_clause()
+                clash = self._conn.execute(
+                    "SELECT activation_id FROM v2_activations WHERE project_id = ? "
+                    "AND responsibility_id = ? AND expected_responsibility_revision = ? "
+                    f"AND status IN ({placeholders})",
+                    [
+                        project_id,
+                        responsibility_id,
+                        expected_responsibility_revision,
+                        *self._active_statuses(),
+                    ],
+                ).fetchone()
+                if clash is not None:
+                    raise ActivationConflict(
+                        "responsibility revision already has an active activation "
+                        f"({clash['activation_id']}); observe or retire it first"
+                    )
 
             activation_id = f"act-{uuid.uuid4().hex}"
             now = utc_now()
             generation = self._lease.generation
-            self._conn.execute(
-                """INSERT INTO v2_activations (
-                    activation_id, project_id, slot_kind, origin_id, origin_revision,
-                    principal_id, role, context_digest, lease_generation, endpoint_key,
-                    model, session_id, status, outcome, responsibility_id,
-                    expected_responsibility_revision, created_at, updated_at, sent_at,
-                    completed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'claimed', NULL, ?, ?, ?, ?, NULL, NULL)""",
-                (
-                    activation_id, project_id, slot_kind, origin_id, origin_revision,
-                    principal_id, role, context_digest, generation, endpoint_key,
-                    model, responsibility_id, expected_responsibility_revision, now, now,
-                ),
-            )
+            try:
+                self._conn.execute(
+                    """INSERT INTO v2_activations (
+                        activation_id, project_id, slot_kind, origin_id, origin_revision,
+                        principal_id, role, context_digest, lease_generation, endpoint_key,
+                        model, session_id, status, outcome, responsibility_id,
+                        expected_responsibility_revision, created_at, updated_at, sent_at,
+                        completed_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'claimed', NULL, ?, ?, ?, ?, NULL, NULL)""",
+                    (
+                        activation_id, project_id, slot_kind, origin_id, origin_revision,
+                        principal_id, role, context_digest, generation, endpoint_key,
+                        model, responsibility_id, expected_responsibility_revision, now, now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                # Defensive: the in-transaction pre-checks make this
+                # unreachable under BEGIN IMMEDIATE serialization; if a
+                # uniqueness guard is still hit, report it as a ledger
+                # conflict rather than leaking a raw driver error.
+                raise ActivationConflict(
+                    "concurrent activation claim violated a uniqueness guard"
+                ) from exc
             self._audit(
                 kind="v2.activation.claimed",
                 activation_id=activation_id,
@@ -477,17 +586,52 @@ class ActivationLedger:
     def mark_sending(self, activation_id: str, *, session_id: str) -> Activation:
         """Persist the session id and the intention to send before issuing a prompt.
 
-        Only a ``claimed`` activation may transition to ``sending``; this is
-        the point of no automatic return. The runtime must still own the lease.
+        Dispatch gate. Only a ``claimed`` activation may transition to
+        ``sending``; this is the point of no automatic return. Every gate is
+        re-checked inside the write transaction: the runtime owns the lease,
+        the activation was claimed under the *current* lease generation (a
+        replacement runtime can never dispatch a stale activation), the
+        project is still opted in and not suspended, and — when the activation
+        is bound to a responsibility — that responsibility is still owned by
+        the bound principal, matches the bound role, is in an activatable
+        state, and is at the bound revision.
         """
         session_id = _require_identifier(session_id, "session_id")
-        self._require_lease()
         with self._transaction():
+            self._require_lease()
             row = self._get_row(activation_id)
             if row["status"] != STATUS_CLAIMED:
                 raise ActivationConflict(
                     f"activation is not claimed (status={row['status']})"
                 )
+            if row["lease_generation"] != self._lease.generation:
+                raise ActivationConflict(
+                    "activation was claimed under a different lease generation; "
+                    "dispatch refused"
+                )
+            project_row = self._load_project_row(row["project_id"])
+            metadata = self._project_metadata(project_row)
+            if metadata.get(ACTIVATION_OPT_IN_KEY) is not True:
+                raise ActivationConflict(
+                    "project has not opted into activation; dispatch refused"
+                )
+            if metadata.get("execution_suspended"):
+                raise ActivationConflict(
+                    "project execution is suspended; dispatch refused"
+                )
+            if row["responsibility_id"] is not None:
+                try:
+                    self._recheck_responsibility(
+                        row["project_id"],
+                        row["responsibility_id"],
+                        row["principal_id"],
+                        row["role"],
+                        row["expected_responsibility_revision"],
+                    )
+                except KeyError as exc:
+                    raise ActivationConflict(
+                        "bound responsibility no longer exists; dispatch refused"
+                    ) from exc
             now = utc_now()
             self._conn.execute(
                 "UPDATE v2_activations SET status = 'sending', session_id = ?, "
@@ -507,9 +651,12 @@ class ActivationLedger:
 
         The activation leaves the active send path into ``ambiguous``. It keeps
         consuming capacity until explicitly observed or retired; the ledger
-        never auto-retries it.
+        never auto-retries it. Reconciliation requires the runtime lease but
+        not generation equality, so the current owner can always observe a
+        stale activation.
         """
         with self._transaction():
+            self._require_lease()
             row = self._get_row(activation_id)
             if row["status"] in TERMINAL_STATUSES:
                 raise ActivationConflict(
@@ -535,13 +682,26 @@ class ActivationLedger:
         self, activation_id: str, status: str, outcome: Optional[str], *, recheck: bool
     ) -> Activation:
         with self._transaction():
+            # Every mutation requires lease ownership, checked inside the
+            # write transaction (as late as possible before the write).
+            self._require_lease()
             row = self._get_row(activation_id)
             if row["status"] in TERMINAL_STATUSES:
                 raise ActivationConflict(
                     f"activation is already terminal ({row['status']})"
                 )
             if recheck:
-                self._require_lease()
+                # Engineering results are fenced by lease generation: a
+                # replacement runtime can neither dispatch nor resolve an
+                # activation claimed under a prior generation. Retirement
+                # (stop/supersede) and observation (mark_ambiguous) are not
+                # generation-fenced, so a stale activation can always be
+                # reconciled — never resent.
+                if row["lease_generation"] != self._lease.generation:
+                    raise ActivationConflict(
+                        "activation was claimed under a different lease "
+                        "generation; result not applied"
+                    )
                 project_row = self._load_project_row(row["project_id"])
                 if self._project_metadata(project_row).get("execution_suspended"):
                     raise ActivationConflict(
@@ -583,7 +743,12 @@ class ActivationLedger:
             return self._row_to_activation(self._get_row(activation_id))
 
     def mark_completed(self, activation_id: str, *, outcome: Optional[str] = None) -> Activation:
-        """Apply a confirmed successful outcome after re-checking all gates."""
+        """Apply a confirmed successful outcome after re-checking all gates.
+
+        Generation-fenced: the activation must have been claimed under the
+        current lease generation, the project must not be suspended, and a
+        bound responsibility must still be owned at the bound revision.
+        """
         return self._apply_terminal(activation_id, STATUS_COMPLETED, outcome, recheck=True)
 
     def mark_failed(self, activation_id: str, *, outcome: Optional[str] = None) -> Activation:
@@ -591,17 +756,23 @@ class ActivationLedger:
 
         This is never invoked by a timer or by elapsed duration: a cold model
         load (see :data:`COLD_MODEL_LOAD_OBSERVED_SECONDS`) is not a failure.
+        Generation-fenced like :meth:`mark_completed`.
         """
         return self._apply_terminal(activation_id, STATUS_FAILED, outcome, recheck=True)
 
     def stop(self, activation_id: str, *, outcome: Optional[str] = None) -> Activation:
-        """Explicitly stop an activation (authorized stop control)."""
+        """Explicitly stop an activation (authorized stop control).
+
+        Requires the runtime lease but not generation equality, so the current
+        owner can retire a stale-generation activation.
+        """
         return self._apply_terminal(activation_id, STATUS_STOPPED, outcome, recheck=False)
 
     def supersede(self, activation_id: str, *, outcome: Optional[str] = None) -> Activation:
         """Retire an activation in favour of a newer explicit slot.
 
         A superseded slot is terminal and can never be revived or resumed.
+        Requires the runtime lease but not generation equality.
         """
         return self._apply_terminal(activation_id, STATUS_SUPERSEDED, outcome, recheck=False)
 
