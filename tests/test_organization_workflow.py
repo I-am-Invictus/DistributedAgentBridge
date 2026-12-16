@@ -67,8 +67,8 @@ def assignment(worker):
             "acceptance_criteria": ["fixture has one line"], "authorized_files": [f"{worker}.txt"]}
 
 
-async def begin(daemon, call):
-    create = dict(request_id="create", title="Test milestone", objective="Verify review", scope=["fixtures"])
+async def begin(daemon, call, **create_extra):
+    create = dict(request_id="create", title="Test milestone", objective="Verify review", scope=["fixtures"], **create_extra)
     await call(daemon, "legacy-test", "v2_create_milestone", 403, **create)
     await call(daemon, "alice", "v2_create_milestone", 400, role="chief_engineer", **create)
     await call(daemon, "alice", "v2_create_milestone", 403, **create)
@@ -95,7 +95,7 @@ async def begin(daemon, call):
 async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     start, call, db, principals = runtime
     daemon = await start()
-    milestone_id, (alice, bob) = await begin(daemon, call)
+    milestone_id, (alice, bob) = await begin(daemon, call, required_deliverables=["fixtures"])
     await call(daemon, "legacy-test", "task_create", 403, title="unscoped bypass", spec="none", repo_path="/tmp")
     await call(daemon, "legacy-test", "task_submit", 403, project_id=None, task_id=alice["task_id"])
     await call(daemon, "legacy-test", "task_cancel", 403, project_id=None, task_id=alice["task_id"])
@@ -181,6 +181,32 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         c["submission"]["submission_id"], a["submission"]["submission_id"],
     }
     assert output["cancelled_task_ids"] == []
+    consolidation = last["next_responsibility"]
+    consolidation = await call(daemon, "manager", "v2_acknowledge_responsibility",
+                               **key(consolidation, "ack-consolidation"))
+    await call(daemon, "manager", "v2_consolidate_deliverables", 409,
+               **key(consolidation, "missing-scope"), scope_coverage=[])
+    committed = await call(
+        daemon, "manager", "v2_consolidate_deliverables",
+        **key(consolidation, "commit-package"), scope_coverage=["fixtures"],
+        known_limitations=["fixture artifact provenance is not checked"],
+        proposed_verification=["run fixture regression suite"],
+    )
+    assert committed["package"]["package_revision"] == 1
+    assert set(committed["package"]["submission_ids"]) == {c["submission"]["submission_id"], a["submission"]["submission_id"]}
+    assert committed["handoff"]["owner_id"] == "chief"
+    assert committed["handoff"]["owner_role"] == "chief_engineer"
+    assert committed["handoff"]["state"] == "assigned"
+    assert committed["package"]["cancelled_task_ids"] == []
+    assert committed == await call(
+        daemon, "manager", "v2_consolidate_deliverables",
+        **key(consolidation, "commit-package"), scope_coverage=["fixtures"],
+        known_limitations=["fixture artifact provenance is not checked"],
+        proposed_verification=["run fixture regression suite"],
+    )
+    chief_ack = await call(daemon, "chief", "v2_acknowledge_responsibility",
+                           **key(committed["handoff"], "ack-chief-package"))
+    assert chief_ack["state"] == "acknowledged"
     store = daemon.service.store
     assert store.connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
     assert store.connection.execute("SELECT count(*) FROM deliverable_submissions").fetchone()[0] == 3
@@ -190,8 +216,23 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     with pytest.raises(sqlite3.IntegrityError, match="immutable"), store.connection:
         store.connection.execute("DELETE FROM deliverable_decisions")
     assert len(store.list_events(kinds=["v2.deliverable.reviewed"])) == 3
-    assert daemon.service.task_store.get_milestone(milestone_id).status == "executing"
+    assert daemon.service.task_store.get_milestone(milestone_id).status == "engineering_review"
     assert {t.state for t in daemon.service.task_store.list_tasks("p")} == {TaskState.AWAITING_INTEGRATION}
+
+
+async def test_consolidation_rejects_all_cancelled_fixture(runtime):
+    start, call, _, _ = runtime
+    daemon = await start()
+    _, (alice, bob) = await begin(daemon, call)
+    await call(daemon, "chief", "v2_cancel_responsibility", **key(alice, "cancel-alice"), reason="scope removed")
+    cancelled = await call(daemon, "chief", "v2_cancel_responsibility", **key(bob, "cancel-bob"), reason="scope removed")
+    queue = await call(daemon, "manager", "v2_responsibility_queue")
+    assert len(queue["items"]) == 1
+    consolidation = await call(daemon, "manager", "v2_acknowledge_responsibility",
+                               **key(queue["items"][0]["responsibility"], "ack-empty"))
+    await call(daemon, "manager", "v2_consolidate_deliverables", 409,
+               **key(consolidation, "commit-empty"), scope_coverage=["fixtures"])
+    assert cancelled["state"] == "cancelled"
 
 
 async def test_transfer_cancellation_and_direct_store_bypasses(runtime):

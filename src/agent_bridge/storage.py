@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -402,6 +402,31 @@ _V7_DDL = (
             BEGIN SELECT RAISE(ABORT, 'deliverable evidence is immutable'); END"""
         for table in ("deliverable_submissions", "deliverable_decisions") for op in ("update", "delete")
     ),
+)
+
+# Assignment A: immutable Manager consolidation packages.  The responsibility
+# index is widened by owner role so a completed Manager consolidation can hand
+# the exact package to a distinct Chief Engineer responsibility.
+_V8_DDL = (
+    "DROP INDEX IF EXISTS v2_milestone_responsibility",
+    """CREATE UNIQUE INDEX IF NOT EXISTS v2_milestone_responsibility
+       ON engineering_responsibilities(milestone_id, kind, owner_role)
+       WHERE task_id IS NULL""",
+    """CREATE TABLE IF NOT EXISTS consolidated_packages (
+        package_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects,
+        milestone_id TEXT NOT NULL REFERENCES milestones,
+        package_revision INTEGER NOT NULL CHECK (package_revision >= 1),
+        submission_ids TEXT NOT NULL,
+        decision_ids TEXT NOT NULL,
+        scope_coverage TEXT NOT NULL,
+        cancelled_task_ids TEXT NOT NULL,
+        known_limitations TEXT NOT NULL,
+        proposed_verification TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (milestone_id, package_revision)
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_packages_milestone ON consolidated_packages(milestone_id, package_revision)",
 )
 
 
@@ -529,6 +554,17 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 7")
         version = max(current, 7)
+    if version < 8:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 8:
+                for ddl in _V8_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 8")
+        version = max(current, 8)
     return version
 
 

@@ -858,6 +858,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("review_deliverable", org.ReviewDeliverable, org.ReviewResult),
     _organization_operation("responsibility_queue", org.QueueQuery, org.QueueResult),
     _organization_operation("accepted_deliverables", org.ConsolidationQuery, org.ConsolidationResult),
+    _organization_operation("consolidate_deliverables", org.ConsolidateDeliverables, org.ConsolidationCommitResult),
     OperationSpec("v2_chief_roadmap", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_chief_roadmap, principal_bound=True),
     OperationSpec("v2_manager_project", V2ChiefRoadmapParams, V2ChiefRoadmapResponse, _op_v2_manager_project, principal_bound=True),
     OperationSpec("worker_list", WorkerListParams, WorkerListResponse, _op_worker_list),

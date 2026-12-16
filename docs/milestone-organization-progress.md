@@ -20,6 +20,53 @@ statuses, and dependency-ordered follow-up assignments. Sections below retain
 the historical audit and implementation record; unresolved statements there
 describe the state before this checkpoint.
 
+## Assignment A checkpoint: Manager consolidation
+
+Assignment A is implemented and independently verified on the development
+branch. Schema 8 adds the immutable `consolidated_packages` record and keeps
+the existing responsibility, task, deliverable, decision, event, and request
+receipt tables authoritative. `v2_consolidate_deliverables` is an authenticated
+Manager mutation. It requires the acknowledged current consolidation
+responsibility, projects the exact accepted submission/decision set in the same
+`BEGIN IMMEDIATE` transaction, rejects empty coverage, unmet required
+deliverable scope, incomplete non-cancelled work, and all-cancelled batches,
+then records the package, completes the Manager responsibility, advances
+`executing` to `engineering_review`, and assigns the exact milestone Chief.
+The package and handoff replay through the original request receipt; immutable
+package evidence is not rewritten. The Chief handoff can only be acknowledged
+by the server-bound exact Chief owner. No integration, acceptance, progression,
+model invocation, production migration, deployment, or ForgeCAD work was
+introduced.
+
+Evidence: `tests/test_organization_workflow.py` exercises the real daemon
+`POST /v1/rpc` boundary with isolated SQLite and Git fixtures, including
+package replay, exact accepted revisions, required-scope and all-cancelled
+rejection, Chief ownership, and lifecycle handoff. The focused command passed
+61 tests:
+`PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q
+tests/test_organization_workflow.py tests/test_runtime_protocol.py
+tests/test_migration.py tests/test_milestone_v2.py`.
+
+### Assignment A cost-first evidence
+
+| Principle | Status | Evidence or follow-up |
+|---|---|---|
+| 1 | Implemented and verified | `organization.py` performs package validation and persistence deterministically; the daemon workflow uses no model. |
+| 2 | Architecturally supported but not implemented | The RPC and package contract contain no provider or model dependency; local-model activation remains future work. |
+| 3 | Deferred to a specific future phase | External inference remains disabled; future progression must bind to existing budget policy. |
+| 4 | Implemented and verified | Isolated daemon fixture runs with `workers: []` and no model credentials. |
+| 5 | Implemented and verified | `v2_consolidate_deliverables` is deterministic and never dispatches inference. |
+| 6 | Architecturally supported but not implemented | Durable responsibility and event records exist; event-triggered activation remains future work. |
+| 7 | Partially implemented | One bounded accepted-set projection is committed as one package; broader decision batching remains future work. |
+| 8 | Partially implemented | Package stores bounded IDs, scope, limitations, and verification proposals rather than histories or transcripts. |
+| 9 | Implemented and verified | Request receipts, acknowledged-owner checks, exact revisions, immutable package rows, and replay tests prevent duplicate consolidation. |
+| 10 | Architecturally supported but not implemented | The new RPC and schema are provider/model agnostic. |
+| 11 | Deferred to a specific future phase | Lowest-cost model routing is outside Assignment A. |
+| 12 | Partially implemented | Package, submission, decision, correction, cancellation, and event evidence are durable; inference and verified Git-output metrics remain future work. |
+| 13 | Deferred to a specific future phase | No new inference or spending path is enabled; progression must bind budget controls later. |
+| 14 | Implemented and verified | No escalation or paid fallback path exists in the deterministic consolidation workflow. |
+| 15 | Implemented and verified | Focused RPC, migration, lifecycle, authorization, rollback, replay, and immutable-evidence tests pass. |
+
 ## Development baselines
 
 * Runtime V2: `feature/milestone-v2`, worktree `/tmp/opencode/dab-milestone-v2`,
