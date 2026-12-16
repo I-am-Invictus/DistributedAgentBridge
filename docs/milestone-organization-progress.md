@@ -1,7 +1,47 @@
 # Milestone Organization Implementation Progress
 
-Status: V2 Assignments A, B and C implemented and verified on the development
-branch. No production migration, deployment, or manual acceptance has been performed.
+Status: V2 Assignments A through D implemented and verified on the development
+branch. No production migration, deployment, or production manual acceptance has been performed.
+
+## Assignment D Checkpoint
+
+Schema 11 adds immutable `milestone_verification_evidence` and
+`milestone_acceptance_decisions`, and extends named responsibilities with
+`acceptance`. `v2_verify_milestone` is an authenticated Chief operation that
+binds the exact current approved package and decision, all accepted submission
+revisions and their V2 `merged` intents, the repository identity and current
+target snapshot, required passing checks, and optional passing manual tests.
+It re-observes marker refs and candidate reachability rather than trusting a
+recorded integration status or completed task.
+
+Verification, Product Owner responsibility assignment, acceptance/correction,
+milestone transitions, audit events and request receipts are transactional.
+Product Owner acceptance is acknowledged, revision checked and authenticated;
+only it produces `accepted`, enabling dependent milestone initiation.
+Corrections retain prior evidence and decisions and create a new acceptance
+responsibility without replaying landed intents. Requested task reopening is
+currently fail-closed pending a separately authorized correction-assignment
+contract. Automatic acceptance and autonomous progression remain disabled.
+
+Evidence: the real-daemon workflow in `tests/test_organization_workflow.py`
+now covers two verified Git landings, evidence creation, missing/stale owner
+authority, correction, evidence history, re-verification and final Product
+Owner acceptance. Protocol registry and migration tests cover the new RPCs and
+schema 11 startup/replay. Focused command: `PYTHONPATH=src
+.venv/bin/python -m pytest -o addopts='' -q
+tests/test_organization_workflow.py tests/test_runtime_protocol.py
+tests/test_migration.py tests/test_milestone_v2.py`.
+
+### Assignment D cost-first evidence
+
+| Principles | Status and evidence |
+|---|---|
+| 1, 4, 5, 14 | Implemented and verified: verification, Git observation, persistence and acceptance are deterministic; the real-daemon fixture has no model credentials or paid path. |
+| 2, 3, 10, 11, 13 | Architecturally supported or deferred: RPCs remain provider agnostic; no inference routing, external invocation, or budget-consuming path was added. Assignment E must not enable one implicitly. |
+| 6, 7, 8 | Partially implemented: bounded exact IDs/revisions and one evidence batch avoid transcripts and duplicate work; event-triggered model activation and broader batching remain future work. |
+| 9 | Implemented and verified: request receipts, immutable evidence, exact revisions, marker checks, and correction history prevent duplicate acceptance or unverified progression. |
+| 12 | Partially implemented: verification results, rework/correction history and durable evidence are tracked; model tokens/cost and aggregate verified-output metrics remain outside D. |
+| 15 | Implemented and verified: failed/missing/stale Git and check evidence fail closed, correction preserves history, and focused/full regression suites are required. |
 
 ## Assignment C Checkpoint
 

@@ -119,7 +119,10 @@ async def begin(daemon, call, **create_extra):
 async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     start, call, db, principals = runtime
     daemon = await start()
-    milestone_id, (alice, bob) = await begin(daemon, call, required_deliverables=["fixtures"])
+    milestone_id, (alice, bob) = await begin(
+        daemon, call, required_deliverables=["fixtures"],
+        verification_requirements=["run fixture regression suite"],
+    )
     await call(daemon, "legacy-test", "task_create", 403, title="unscoped bypass", spec="none", repo_path="/tmp")
     await call(daemon, "legacy-test", "task_submit", 403, project_id=None, task_id=alice["task_id"])
     await call(daemon, "legacy-test", "task_cancel", 403, project_id=None, task_id=alice["task_id"])
@@ -335,7 +338,6 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     with pytest.raises(sqlite3.IntegrityError, match="consolidated evidence is immutable"), store.connection:
         store.connection.execute("UPDATE package_review_decisions SET feedback = 'rewritten'")
     assert len(store.list_events(kinds=["v2.deliverable.reviewed"])) == 3
-    assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
     assert {t.state for t in daemon.service.task_store.list_tasks("p")} == {TaskState.AWAITING_INTEGRATION}
     request = dict(milestone_id=milestone_id, expected_revision=approved["milestone"]["revision"],
                    package_id=revised["package"]["package_id"], package_revision=2,
@@ -375,6 +377,65 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         assert result == await call(daemon, "chief", "v2_run_integration", integration_id=iid)
         prev_tip = landed
     assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
+
+    evidence = await call(
+        daemon, "chief", "v2_verify_milestone", milestone_id=milestone_id,
+        expected_revision=daemon.service.task_store.get_milestone(milestone_id).revision,
+        package_id=revised["package"]["package_id"], package_revision=2,
+        package_decision_id=approved["decision"]["decision_id"], product_owner_id="owner",
+        checks=[{"requirement": "run fixture regression suite", "status": "passed",
+                 "revision": git(repo, "rev-parse", TARGET), "result": "fixture suite passed"}],
+        request_id="verify-milestone",
+    )
+    acceptance = evidence["responsibility"]
+    await call(daemon, "chief", "v2_accept_milestone", 403, **key(acceptance, "not-owner"),
+               evidence_id=evidence["evidence"]["evidence_id"],
+               evidence_revision=evidence["evidence"]["evidence_revision"], verdict="accept", feedback="no")
+    await call(daemon, "owner", "v2_accept_milestone", 409, **key(acceptance, "stale"),
+               evidence_id=evidence["evidence"]["evidence_id"], evidence_revision=999,
+               verdict="accept", feedback="stale")
+    acceptance = await call(daemon, "owner", "v2_acknowledge_responsibility", **key(acceptance, "ack-accept"))
+    corrected = await call(daemon, "owner", "v2_correct_milestone", **key(acceptance, "correct"),
+                           evidence_id=evidence["evidence"]["evidence_id"],
+                           evidence_revision=evidence["evidence"]["evidence_revision"],
+                           verdict="correct", feedback="repeat the manual check")
+    assert corrected["milestone"]["status"] == "verification"
+    assert daemon.service.store.connection.execute(
+        "SELECT count(*) FROM milestone_verification_evidence").fetchone()[0] == 1
+    current = corrected["responsibility"]
+    current = await call(daemon, "owner", "v2_acknowledge_responsibility", **key(current, "ack-accept-again"))
+    evidence2 = await call(
+        daemon, "chief", "v2_verify_milestone", milestone_id=milestone_id,
+        expected_revision=corrected["milestone"]["revision"], package_id=revised["package"]["package_id"],
+        package_revision=2, package_decision_id=approved["decision"]["decision_id"], product_owner_id="owner",
+        checks=[{"requirement": "run fixture regression suite", "status": "passed",
+                 "revision": git(repo, "rev-parse", TARGET)}],
+        request_id="verify-milestone-again",
+    )
+    assert evidence2["evidence"]["evidence_revision"] == 2
+    current = evidence2["responsibility"]
+    accepted = await call(daemon, "owner", "v2_accept_milestone", **key(current, "accept-milestone"),
+                          evidence_id=evidence2["evidence"]["evidence_id"],
+                          evidence_revision=evidence2["evidence"]["evidence_revision"],
+                          verdict="accept", feedback="manual acceptance complete")
+    assert accepted["milestone"]["status"] == "accepted"
+    assert accepted == await call(
+        daemon, "owner", "v2_accept_milestone", **key(current, "accept-milestone"),
+        evidence_id=evidence2["evidence"]["evidence_id"],
+        evidence_revision=evidence2["evidence"]["evidence_revision"],
+        verdict="accept", feedback="manual acceptance complete")
+    dependent = await call(
+        daemon, "chief", "v2_create_milestone", request_id="dependent-create", title="Dependent",
+        objective="Use the accepted fixture milestone", scope=["follow-up"], depends_on=[milestone_id])
+    ready_dependent = await call(
+        daemon, "chief", "v2_advance_milestone", request_id="dependent-ready",
+        milestone_id=dependent["milestone"]["milestone_id"], expected_revision=1,
+        target="ready", reason="dependency is accepted")
+    started_dependent = await call(
+        daemon, "chief", "v2_advance_milestone", request_id="dependent-planning",
+        milestone_id=dependent["milestone"]["milestone_id"], expected_revision=ready_dependent["milestone"]["revision"],
+        target="planning", manager_id="manager", reason="dependency gate passed")
+    assert started_dependent["milestone"]["status"] == "planning"
 
 
 async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD"):

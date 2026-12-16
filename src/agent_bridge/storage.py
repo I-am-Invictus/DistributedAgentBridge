@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -473,6 +473,43 @@ _V10_DDL = (
     )""",
     "CREATE INDEX IF NOT EXISTS v2_integration_submission ON v2_integration_intents(submission_id)",
     "CREATE INDEX IF NOT EXISTS v2_integration_task ON v2_integration_intents(task_id)",
+)
+
+# Assignment D: milestone-level evidence is a content-addressed snapshot of
+# the approved package and observed landings.  Decisions never update it.
+_V11_DDL = (
+    """CREATE TABLE IF NOT EXISTS milestone_verification_evidence (
+        evidence_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+        evidence_revision INTEGER NOT NULL CHECK (evidence_revision >= 1),
+        milestone_revision INTEGER NOT NULL,
+        package_id TEXT NOT NULL REFERENCES consolidated_packages(package_id),
+        package_revision INTEGER NOT NULL,
+        package_decision_id TEXT NOT NULL REFERENCES package_review_decisions(decision_id),
+        submission_ids TEXT NOT NULL, integration_ids TEXT NOT NULL,
+        repository TEXT NOT NULL, target_ref TEXT NOT NULL, target_tip TEXT NOT NULL,
+        checks TEXT NOT NULL, manual_tests TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (milestone_id, evidence_revision)
+    )""",
+    """CREATE TABLE IF NOT EXISTS milestone_acceptance_decisions (
+        decision_id TEXT PRIMARY KEY NOT NULL,
+        evidence_id TEXT NOT NULL REFERENCES milestone_verification_evidence(evidence_id),
+        evidence_revision INTEGER NOT NULL,
+        responsibility_id TEXT NOT NULL UNIQUE REFERENCES engineering_responsibilities,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+        reviewer_id TEXT NOT NULL, verdict TEXT NOT NULL CHECK (verdict IN ('accept', 'correct')),
+        feedback TEXT NOT NULL, reopen_task_ids TEXT NOT NULL, created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_evidence_milestone ON milestone_verification_evidence(milestone_id, evidence_revision)",
+    *(
+        f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{op} BEFORE {op.upper()} ON {table}
+            BEGIN SELECT RAISE(ABORT, 'milestone evidence is immutable'); END"""
+        for table in ("milestone_verification_evidence", "milestone_acceptance_decisions")
+        for op in ("update", "delete")
+    ),
 )
 
 
@@ -642,6 +679,37 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 10")
         version = max(current, 10)
+    if version < 11:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current < 11:
+                # SQLite cannot alter a CHECK constraint. Rebuild only this
+                # small coordination table, retaining every historical row.
+                conn.execute("ALTER TABLE engineering_responsibilities RENAME TO engineering_responsibilities_old")
+                conn.execute("""CREATE TABLE engineering_responsibilities (
+                    responsibility_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects,
+                    milestone_id TEXT NOT NULL REFERENCES milestones, task_id TEXT REFERENCES tasks,
+                    owner_id TEXT NOT NULL, owner_role TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('planning', 'work', 'review', 'consolidation', 'acceptance')),
+                    state TEXT NOT NULL CHECK (state IN ('assigned', 'acknowledged', 'completed', 'cancelled')),
+                    revision INTEGER NOT NULL CHECK (revision >= 1), submission_id TEXT REFERENCES deliverable_submissions,
+                    package_id TEXT, package_revision INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    CHECK ((task_id IS NOT NULL) = (kind IN ('work', 'review'))),
+                    CHECK ((submission_id IS NOT NULL) = (kind = 'review'))
+                )""")
+                conn.execute("""INSERT INTO engineering_responsibilities
+                    SELECT responsibility_id, project_id, milestone_id, task_id, owner_id, owner_role, kind, state,
+                           revision, submission_id, package_id, package_revision, created_at, updated_at
+                    FROM engineering_responsibilities_old""")
+                conn.execute("DROP TABLE engineering_responsibilities_old")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS v2_open_task_responsibility ON engineering_responsibilities(task_id) WHERE state IN ('assigned', 'acknowledged')")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS v2_milestone_responsibility ON engineering_responsibilities(milestone_id, kind, owner_role) WHERE task_id IS NULL AND state IN ('assigned', 'acknowledged')")
+                conn.execute("CREATE INDEX IF NOT EXISTS v2_responsibility_owner ON engineering_responsibilities(project_id, owner_id, owner_role, responsibility_id)")
+                for ddl in _V11_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 11")
+        version = max(current, 11)
     return version
 
 

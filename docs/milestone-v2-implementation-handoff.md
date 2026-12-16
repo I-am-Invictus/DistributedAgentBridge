@@ -17,7 +17,7 @@ acceptance are not implemented. Nothing has been deployed.
 | Authentication | `runtime/identity.py`, `runtime/transport.py`, and `runtime/daemon.py`. The daemon loads an operator-owned, mode-0600 regular file with `token`, `principal_id`, `role`, and explicit `projects` per entry. Use distinct high-entropy credentials, stable principal IDs, and restart for changes. Legacy and principal-bound RPC credentials are disjoint. |
 | Authorization | `Organization._authorize` checks the server-bound principal, role, project grant, and exact owner when applicable. `owner_id` on assignment/transfer is a target, never the actor. `milestones.owner` is descriptive only. |
 | Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 planning/execution uses `planned@1 -> ready@2 -> planning@3 -> executing@4`; Assignment B adds exact-package `executing -> engineering_review -> verification` with correction returning to `executing`. |
-| Persistence | `storage.py` migrations 6 through 10 extend the same DB. `tasks` stores task state, `engineering_responsibilities` owns handoffs, and submissions, deliverable decisions, packages and package decisions are append-only. Schema 10 adds `deliverable_submissions.git_base` and `v2_integration_intents` linked to the existing `integrations` table. Only rows with a V2 intent binding are V2 integration evidence. |
+| Persistence | `storage.py` migrations 6 through 11 extend the same DB. `tasks` stores task state, `engineering_responsibilities` owns handoffs, and submissions, deliverable decisions, packages, package decisions, milestone evidence and acceptance decisions are append-only. Schema 11 adds `milestone_verification_evidence` and `milestone_acceptance_decisions`; only rows with a V2 intent binding are V2 integration evidence. |
 | Compatibility | `taskstore.py`, legacy principal packets, and `integration.py` fence old writers. No new legacy milestones or milestone-linked legacy tasks. After a project has a V2 milestone, legacy task creation and project metadata writes for that project are rejected; historical tasks and milestones retain their existing semantics. V2 dependency edges are immutable at creation, same-project and V2-only; historical `done` is never V2 `accepted`. |
 | Read models | `v2_responsibility_queue` shows only the current owner's open responsibilities and associated task/review/correction context. Cursor sorts by `responsibility_id`; each page is a SQLite snapshot, not a cross-page snapshot. `v2_accepted_deliverables` returns exact accepted revisions and separate cancelled task IDs for the assigned consolidation owner. |
 
@@ -92,6 +92,8 @@ and `409` is a current-state, stale-revision, suspension, or replay conflict.
 | `request_integration` | Exact approving Chief | `milestone_id`, `expected_revision`, `package_id`, `package_revision`, `package_decision_id`, `submission_id`, `target_tip` (exact prior target OID). Optional `source_base` explicitly binds older Git submissions without a recorded base; it may not override a submitted base. Returns the durable `v2_requested` receipt; no staging or ref writes. |
 | `run_integration` | Exact approving Chief | `integration_id`, optional `abandon_unobserved` (default `false`). Runs the local executor or reconciles a prior attempt. No `request_id`; rerun with the same intent ID after a lost reply. Terminal calls return current recorded evidence. |
 | `integration_status` | Project Chief or Product Owner | `integration_id`. Read-only snapshot of the integration and intent evidence. Does not recheck Git or accept a milestone. |
+| `verify_milestone` | Exact approving Chief | Exact package/decision bindings, Product Owner target, revision-bound passing checks and optional manual tests. Rechecks repository identity, current target, exact markers, candidate reachability, and every accepted submission's merged V2 intent. Returns immutable evidence and a Product Owner responsibility. |
+| `accept_milestone` / `correct_milestone` | Acknowledged Product Owner | Exact responsibility/evidence IDs and revisions plus feedback. Task reopening is fail-closed until separately authorized. Acceptance advances to `accepted`; correction preserves evidence and decisions and creates a fresh acceptance responsibility. |
 | `chief_roadmap` / `manager_project` | Chief / Manager | Bootstrap reads return the project and, for Chief, milestones. These are not new queue authorities. |
 
 Examples (use IDs and revisions from the preceding responses):
@@ -209,8 +211,7 @@ or a guarantee against external ref rewrites, filesystem substitution races,
 or split Git/DB backups. An abrupt exit may leave a detached staging worktree;
 inspect it before removing it. Use a local filesystem with working advisory
 locks; do not unlink the lock file while the runtime may be active. There is no
-V2 job launcher, outbox, background integration retry, milestone acceptance,
-or automatic progression. Legacy credential holders remain trusted operators of the legacy
+V2 job launcher, outbox, background integration retry, or automatic progression. Product Owner acceptance is authenticated and manual; automatic acceptance and autonomous progression remain disabled. Legacy credential holders remain trusted operators of the legacy
 API; unscoped freeform jobs are not a V2 isolation sandbox or evidence source.
 Keep legacy credentials out of role sessions. An operator with direct SQLite
 file/DDL access is outside the application authorization boundary. V2 events
@@ -237,7 +238,27 @@ configuration change is implied by the implementation.
 4. Extend the real-daemon workflow through manual acceptance and dependency
    eligibility; add stale ref/check, cancellation, suspension, replay and
    correction tests. Re-run the focused and full hermetic commands above.
-   Do not enable automatic acceptance or production integration.
+    Do not enable automatic acceptance or production integration.
+
+### Assignment D implementation
+
+Schema 11 adds append-only `milestone_verification_evidence` and
+`milestone_acceptance_decisions`. A Chief creates evidence only for the exact
+latest approved package and decision at the current verification revision. The
+verifier independently checks repository identity, current target ref, each
+intent's exact marker, candidate and merged evidence, current target
+reachability, and passing per-integration verification. Required milestone
+checks must be complete and passing at the supplied Git revision; failed or
+omitted checks, cancelled scope, record-only integrations, stale bindings, and
+changed refs fail closed.
+
+Evidence creation, Product Owner responsibility, decision, lifecycle
+transition, audit event and request receipt share the existing `BEGIN
+IMMEDIATE` transaction. Correction is historical and immutable: it does not
+undo a landed task or replay an integration intent. Requested task reopening
+is rejected until a separate authorized correction-assignment contract exists.
+Only successful Product Owner acceptance sets `status=accepted`, the existing
+dependency eligibility gate.
 
 ## Dependency-ordered assignments
 

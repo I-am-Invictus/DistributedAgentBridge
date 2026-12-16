@@ -84,7 +84,7 @@ class Responsibility(BaseModel):
     task_id: str | None
     owner_id: str
     owner_role: str
-    kind: Literal["planning", "work", "review", "consolidation"]
+    kind: Literal["planning", "work", "review", "consolidation", "acceptance"]
     state: Literal["assigned", "acknowledged", "completed", "cancelled"]
     revision: int
     submission_id: str | None
@@ -300,6 +300,84 @@ class VerifiedIntegrationResult(BaseModel):
     updated_at: str
 
 
+class VerificationCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    requirement: Identifier
+    status: Literal["passed", "failed"]
+    revision: GitOID
+    result: Text = ""
+
+
+class ManualTestResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: Identifier
+    status: Literal["passed", "failed"]
+    revision: GitOID
+    result: Text = ""
+
+
+class VerifyMilestone(MilestoneMutation):
+    package_id: Identifier
+    package_revision: Revision
+    package_decision_id: Identifier
+    product_owner_id: Identifier
+    checks: list[VerificationCheck] = Field(default_factory=list, max_length=64)
+    manual_tests: list[ManualTestResult] = Field(default_factory=list, max_length=64)
+
+
+class MilestoneEvidence(BaseModel):
+    evidence_id: str
+    project_id: str
+    milestone_id: str
+    evidence_revision: int
+    milestone_revision: int
+    package_id: str
+    package_revision: int
+    package_decision_id: str
+    submission_ids: list[str]
+    integration_ids: list[str]
+    repository: dict
+    target_ref: str
+    target_tip: str
+    checks: list[dict]
+    manual_tests: list[dict]
+    created_at: str
+
+
+class VerificationResult(BaseModel):
+    evidence: MilestoneEvidence
+    responsibility: Responsibility
+    milestone: Milestone
+
+
+class AcceptanceMutation(ResponsibilityMutation):
+    evidence_id: Identifier
+    evidence_revision: Revision
+    verdict: Literal["accept", "correct"]
+    feedback: Text
+    reopen_task_ids: list[Identifier] = Field(default_factory=list, max_length=32)
+
+
+class AcceptanceDecision(BaseModel):
+    decision_id: str
+    evidence_id: str
+    evidence_revision: int
+    responsibility_id: str
+    project_id: str
+    milestone_id: str
+    reviewer_id: str
+    verdict: Literal["accept", "correct"]
+    feedback: str
+    reopen_task_ids: list[str]
+    created_at: str
+
+
+class AcceptanceResult(BaseModel):
+    decision: AcceptanceDecision
+    responsibility: Responsibility | None
+    milestone: Milestone
+
+
 class Organization:
     def __init__(self, store, principals=()):
         self._store = store
@@ -507,6 +585,8 @@ class Organization:
         required_status = "planning" if item.kind == "planning" else "executing"
         if item.kind == "consolidation" and item.owner_role == "chief_engineer":
             required_status = "engineering_review"
+        if item.kind == "acceptance":
+            required_status = "verification"
         if milestone.status != required_status:
             raise OrganizationConflict("milestone is not in the required state")
         return item
@@ -565,7 +645,7 @@ class Organization:
             return self._change_responsibility(principal, params, item, "acknowledged")
 
         return self._mutate("acknowledge_responsibility", principal,
-                            {"worker", "engineering_manager", "chief_engineer"}, params, effect)
+                            {"worker", "engineering_manager", "chief_engineer", "product_owner"}, params, effect)
 
     def transfer_responsibility(self, principal, params: TransferResponsibility):
         def effect(_):
@@ -960,6 +1040,185 @@ class Organization:
             )
 
         return self._mutate("review_consolidation", principal, "chief_engineer", params, effect)
+
+    def _evidence(self, project_id, evidence_id, revision=None):
+        row = self._conn.execute(
+            "SELECT * FROM milestone_verification_evidence WHERE project_id = ? AND evidence_id = ?",
+            (project_id, evidence_id),
+        ).fetchone()
+        if row is None or (revision is not None and row["evidence_revision"] != revision):
+            raise OrganizationConflict("unknown or stale milestone evidence")
+        return MilestoneEvidence(
+            evidence_id=row["evidence_id"], project_id=row["project_id"], milestone_id=row["milestone_id"],
+            evidence_revision=row["evidence_revision"], milestone_revision=row["milestone_revision"],
+            package_id=row["package_id"], package_revision=row["package_revision"],
+            package_decision_id=row["package_decision_id"], submission_ids=json.loads(row["submission_ids"]),
+            integration_ids=json.loads(row["integration_ids"]), repository=json.loads(row["repository"]),
+            target_ref=row["target_ref"], target_tip=row["target_tip"], checks=json.loads(row["checks"]),
+            manual_tests=json.loads(row["manual_tests"]), created_at=row["created_at"],
+        )
+
+    def verify_milestone(self, principal, params: VerifyMilestone):
+        """Re-observe every approved landing and commit one immutable snapshot."""
+        def effect(project):
+            milestone = self._milestone(params.project_id, params.milestone_id)
+            if milestone.status != "verification" or milestone.revision != params.expected_revision:
+                raise OrganizationConflict("milestone is not at the current verification revision")
+            package = self._package(params.project_id, params.package_id, params.package_revision)
+            approval = self._conn.execute(
+                "SELECT * FROM package_review_decisions WHERE decision_id = ? AND package_id = ? "
+                "AND package_revision = ? AND verdict = 'approve'",
+                (params.package_decision_id, package.package_id, package.package_revision),
+            ).fetchone()
+            if approval is None:
+                raise OrganizationConflict("exact Chief package approval is required")
+            if self._conn.execute(
+                "SELECT 1 FROM package_review_decisions WHERE package_id = ? AND package_revision = ? "
+                "AND verdict = 'correct'", (package.package_id, package.package_revision)
+            ).fetchone():
+                raise OrganizationConflict("package was corrected and is stale")
+            required = set(milestone.verification_requirements)
+            supplied = {check.requirement for check in params.checks}
+            if not required or supplied != required or any(check.status != "passed" for check in params.checks):
+                raise OrganizationConflict("all declared verification requirements must pass at this revision")
+            if len(supplied) != len(params.checks):
+                raise OrganizationConflict("verification requirements must be unique")
+            for test in params.manual_tests:
+                if test.status != "passed":
+                    raise OrganizationConflict("manual verification test failed")
+            if set(package.submission_ids) == set() or package.cancelled_task_ids:
+                raise OrganizationConflict("cancelled or empty required scope cannot be verified")
+
+            integration_ids, target_tip, repository = [], None, None
+            git = VerifiedGit(project.repo_path)
+            repository = git.identity()
+            target_ref = project.metadata.get("integration_target_branch")
+            if not isinstance(target_ref, str) or not target_ref.startswith("refs/heads/"):
+                raise OrganizationConflict("integration target is not configured")
+            target_tip = git.ref(target_ref)
+            if not target_tip:
+                raise OrganizationConflict("integration target has no tip")
+            if any(check.revision != target_tip for check in params.checks):
+                raise OrganizationConflict("verification checks are stale for the current target")
+            if any(test.revision != target_tip for test in params.manual_tests):
+                raise OrganizationConflict("manual tests are stale for the current target")
+            accepted, cancelled = self._accepted_projection(params.project_id, milestone.milestone_id)
+            if ({item.submission.submission_id for item in accepted} != set(package.submission_ids)
+                    or set(cancelled) != set(package.cancelled_task_ids)):
+                raise OrganizationConflict("approved package no longer matches current accepted scope")
+            for submission_id in package.submission_ids:
+                row = self._conn.execute(
+                    "SELECT v.*, i.status, i.worker_commit, i.merged_commit, i.target_branch, "
+                    "i.verification, i.authorization, i.rollback_ref FROM v2_integration_intents v "
+                    "JOIN integrations i USING(integration_id) WHERE v.project_id = ? AND v.submission_id = ?",
+                    (params.project_id, submission_id),
+                ).fetchone()
+                if row is None or row["status"] != "merged":
+                    raise OrganizationConflict("every accepted submission needs verified Git landing evidence")
+                if row["milestone_revision"] > params.expected_revision or row["target_branch"] != target_ref:
+                    raise OrganizationConflict("integration evidence is stale")
+                if row["merged_commit"] != row["candidate_commit"] or not row["candidate_commit"]:
+                    raise OrganizationConflict("integration candidate evidence is invalid")
+                marker = git.ref(f"refs/agent-bridge/verified/{row['integration_id']}")
+                if row["candidate_commit"] != row["observed_marker"] or marker != row["candidate_commit"] or not row["observed_tip"]:
+                    raise OrganizationConflict("integration target or marker changed since landing")
+                verification = json.loads(row["verification"] or "{}")
+                if verification.get("status") != "passed" or verification.get("exit_code") != 0:
+                    raise OrganizationConflict("integration verification evidence is not passing")
+                if not git.ancestor(row["candidate_commit"], row["observed_tip"]):
+                    raise OrganizationConflict("integrated candidate is not reachable from target")
+                if not git.ancestor(row["candidate_commit"], target_tip):
+                    raise OrganizationConflict("integrated candidate is not reachable from current target")
+                integration_ids.append(row["integration_id"])
+
+            revision = (self._conn.execute(
+                "SELECT COALESCE(MAX(evidence_revision), 0) FROM milestone_verification_evidence WHERE milestone_id = ?",
+                (milestone.milestone_id,)).fetchone()[0] + 1)
+            evidence = MilestoneEvidence(
+                evidence_id=f"evidence-{uuid.uuid4().hex}", project_id=params.project_id,
+                milestone_id=milestone.milestone_id, evidence_revision=revision,
+                milestone_revision=params.expected_revision, package_id=package.package_id,
+                package_revision=package.package_revision, package_decision_id=params.package_decision_id,
+                submission_ids=list(package.submission_ids), integration_ids=integration_ids,
+                repository=repository, target_ref=target_ref, target_tip=target_tip,
+                checks=[check.model_dump() for check in params.checks],
+                manual_tests=[test.model_dump() for test in params.manual_tests], created_at=utc_now(),
+            )
+            self._conn.execute(
+                "INSERT INTO milestone_verification_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (evidence.evidence_id, evidence.project_id, evidence.milestone_id, evidence.evidence_revision,
+                 evidence.milestone_revision, evidence.package_id, evidence.package_revision,
+                 evidence.package_decision_id, json.dumps(evidence.submission_ids), json.dumps(evidence.integration_ids),
+                 json.dumps(evidence.repository), evidence.target_ref, evidence.target_tip, json.dumps(evidence.checks),
+                 json.dumps(evidence.manual_tests), evidence.created_at),
+            )
+            po = self._assignee(params.product_owner_id, "product_owner", params.project_id)
+            existing = self._conn.execute(
+                "SELECT responsibility_id FROM engineering_responsibilities WHERE milestone_id = ? "
+                "AND kind = 'acceptance' AND owner_role = 'product_owner' AND owner_id = ? "
+                "AND state IN ('assigned', 'acknowledged')",
+                (milestone.milestone_id, po.principal_id),
+            ).fetchone()
+            responsibility = (self._responsibility(params.project_id, existing[0]) if existing else
+                              self._assign(principal, params, milestone.milestone_id, "acceptance", po.principal_id,
+                                           owner_role="product_owner"))
+            self._audit(principal, params, "milestone.verified", "evidence", evidence.evidence_id,
+                        evidence_revision=revision, package_id=package.package_id,
+                        package_decision_id=params.package_decision_id, integration_ids=integration_ids)
+            return VerificationResult(evidence=evidence, responsibility=responsibility,
+                                      milestone=self._milestone(params.project_id, milestone.milestone_id))
+
+        return self._mutate("verify_milestone", principal, "chief_engineer", params, effect)
+
+    def _accept_milestone(self, principal, params: AcceptanceMutation):
+        def effect(_):
+            item = self._current(principal, params, kind="acceptance", state="acknowledged")
+            evidence = self._evidence(params.project_id, params.evidence_id, params.evidence_revision)
+            milestone = self._milestone(params.project_id, item.milestone_id)
+            if evidence.milestone_id != milestone.milestone_id or evidence.milestone_revision != milestone.revision:
+                raise OrganizationConflict("evidence is not the current milestone revision")
+            if params.reopen_task_ids:
+                raise OrganizationConflict("reopening work requires a separate authorized correction assignment")
+            decision = AcceptanceDecision(
+                decision_id=f"accept-{uuid.uuid4().hex}", evidence_id=evidence.evidence_id,
+                evidence_revision=evidence.evidence_revision, responsibility_id=item.responsibility_id,
+                project_id=params.project_id, milestone_id=milestone.milestone_id, reviewer_id=principal.principal_id,
+                verdict=params.verdict, feedback=params.feedback, reopen_task_ids=[], created_at=utc_now(),
+            )
+            self._conn.execute(
+                "INSERT INTO milestone_acceptance_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (decision.decision_id, decision.evidence_id, decision.evidence_revision,
+                 decision.responsibility_id, decision.project_id, decision.milestone_id, decision.reviewer_id,
+                 decision.verdict, decision.feedback, json.dumps([]), decision.created_at),
+            )
+            self._change_responsibility(principal, params, item, "completed")
+            target = "accepted" if params.verdict == "accept" else "verification"
+            self._conn.execute("UPDATE milestones SET status = ?, revision = revision + 1, updated_at = ? WHERE milestone_id = ?",
+                               (target, utc_now(), milestone.milestone_id))
+            next_item = None
+            if params.verdict == "correct":
+                po = self._assignee(principal.principal_id, "product_owner", params.project_id)
+                next_item = self._assign(principal, params, milestone.milestone_id, "acceptance", po.principal_id,
+                                         owner_role="product_owner")
+            self._audit(principal, params, "milestone.acceptance_decided", "evidence", evidence.evidence_id,
+                        decision_id=decision.decision_id, verdict=params.verdict, target=target)
+            self._audit(principal, params, "milestone.transitioned", "milestone", milestone.milestone_id,
+                        source="verification", to=target, revision=milestone.revision + 1,
+                        evidence_id=evidence.evidence_id, decision_id=decision.decision_id)
+            return AcceptanceResult(decision=decision, responsibility=next_item,
+                                    milestone=self._milestone(params.project_id, milestone.milestone_id))
+        return self._mutate("accept_milestone" if params.verdict == "accept" else "correct_milestone",
+                            principal, "product_owner", params, effect)
+
+    def accept_milestone(self, principal, params: AcceptanceMutation):
+        if params.verdict != "accept":
+            raise ValueError("accept_milestone only accepts")
+        return self._accept_milestone(principal, params)
+
+    def correct_milestone(self, principal, params: AcceptanceMutation):
+        if params.verdict != "correct":
+            raise ValueError("correct_milestone only corrects")
+        return self._accept_milestone(principal, params)
 
     def _integration_binding(self, principal, params, decision_id, submission_id, milestone_revision):
         decision = self._conn.execute(
