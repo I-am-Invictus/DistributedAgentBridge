@@ -11,7 +11,9 @@ migration (the principal-engineer interface and cost-first controls:
     milestone-domain columns: ``objective``, ``scope``, ``exclusions``, ``owner``,
 ``acceptance_policy``, ``priority``, ``required_deliverables``,
 ``verification_requirements``), including migration of pre-existing databases
-with live rows, plus Assignment A/B package and review evidence migration.
+with live rows, plus Assignment A/B package and review evidence migration, and
+the Assignment R1 v13 -> v14 migration that adds the durable activation ledger
+(``v2_activations``) with its atomic duplicate-claim index.
 """
 
 import sqlite3
@@ -58,6 +60,9 @@ def test_fresh_database_is_at_schema_version(tmp_path):
             "deliverable_decisions",
             "consolidated_packages",
             "package_review_decisions",
+            "communications",
+            "communication_receipts",
+            "v2_activations",
         ):
             assert name in tables
         assert _column_exists(store.connection, "engineering_responsibilities", "package_id")
@@ -510,6 +515,168 @@ def test_v5_migration_recovers_partially_added_columns(tmp_path):
 def test_concurrent_v5_migration_from_v4(tmp_path):
     db_path = tmp_path / "jobs.db"
     _build_v4_database(db_path)
+    barrier = threading.Barrier(2)
+
+    def migrate():
+        conn = sqlite3.connect(db_path, timeout=10)
+        try:
+            barrier.wait(timeout=10)
+            return _migrate(conn)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: migrate(), range(2)))
+    assert results == [SCHEMA_VERSION, SCHEMA_VERSION]
+
+
+# ------------------------------------------- Assignment R1: v13 -> v14 activation ledger
+
+
+_V14_ACTIVATION_COLUMNS = {
+    "activation_id",
+    "project_id",
+    "slot_kind",
+    "origin_id",
+    "origin_revision",
+    "principal_id",
+    "role",
+    "context_digest",
+    "lease_generation",
+    "endpoint_key",
+    "model",
+    "session_id",
+    "status",
+    "outcome",
+    "responsibility_id",
+    "expected_responsibility_revision",
+    "created_at",
+    "updated_at",
+    "sent_at",
+    "completed_at",
+}
+
+_V14_ACTIVATION_INDEXES = {
+    "v2_activation_origin",
+    "v2_activation_project",
+    "v2_activation_principal",
+    "v2_activation_lease",
+    "v2_activation_responsibility",
+}
+
+
+def _build_v13_database(db_path):
+    """Create a database shaped exactly like pre-R1 (schema 13).
+
+    Schema 14 is purely additive — one ``v2_activations`` table plus its
+    indexes — so a genuine schema-13 database is reproduced by migrating
+    fresh to the current schema, dropping the activation table (which also
+    drops its indexes), and pinning ``user_version`` back to 13. One live
+    pre-R1 project row is inserted and must survive the upgrade.
+    """
+    store = JobStore(db_path)
+    try:
+        store.connection.execute("DROP TABLE IF EXISTS v2_activations")
+        store.connection.execute("PRAGMA user_version = 13")
+        store.connection.execute(
+            "INSERT INTO projects (project_id, name, repo_path, metadata, created_at) "
+            "VALUES ('proj-v13', 'V13', '/repo/v13', '{}', '2026-01-01T00:00:00+00:00')"
+        )
+        store.connection.commit()
+    finally:
+        store.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 13
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "v2_activations" not in tables
+    finally:
+        conn.close()
+
+
+def test_fresh_database_has_v14_activation_table(tmp_path):
+    """A database created by current code carries the R1 activation ledger
+    with the full column set and the atomic duplicate-claim index."""
+    store = JobStore(tmp_path / "jobs.db")
+    try:
+        assert store.schema_version == SCHEMA_VERSION == 14
+        cols = {row[1] for row in store.connection.execute("PRAGMA table_info(v2_activations)")}
+        assert _V14_ACTIVATION_COLUMNS <= cols
+        indexes = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='v2_activations'"
+            )
+        }
+        assert _V14_ACTIVATION_INDEXES <= indexes
+        # The origin uniqueness is a UNIQUE index (the duplicate-claim guard).
+        unique = store.connection.execute(
+            "SELECT \"unique\" FROM pragma_index_info('v2_activation_origin')"
+        ).fetchall()
+        assert unique and all(row[0] for row in unique)
+    finally:
+        store.close()
+
+
+def test_v13_database_migrates_to_v14_with_live_rows(tmp_path):
+    """A database written by pre-R1 code (v13: no activation ledger) migrates
+    in place; the existing project row survives and the activation table is
+    added and usable."""
+    db_path = tmp_path / "jobs.db"
+    _build_v13_database(db_path)
+
+    store = JobStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION == 14
+        tables = {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "v2_activations" in tables
+        # The pre-existing v13 row survived.
+        row = store.connection.execute(
+            "SELECT name FROM projects WHERE project_id = 'proj-v13'"
+        ).fetchone()
+        assert row is not None and row[0] == "V13"
+        # The new activation table is writable.
+        now = "2026-01-01T00:00:00+00:00"
+        store.connection.execute(
+            """INSERT INTO v2_activations (
+                activation_id, project_id, slot_kind, origin_id, origin_revision,
+                principal_id, role, context_digest, lease_generation, endpoint_key,
+                model, status, created_at, updated_at)
+               VALUES ('act-1', 'proj-v13', 'chief_turn', 'req-1', 0,
+                'chief-1', 'chief_engineer', 'digest', 'gen-1', 'chief',
+                'thor2/qwen4-35b-a3b', 'claimed', ?, ?)""",
+            (now, now),
+        )
+        store.connection.commit()
+        count = store.connection.execute("SELECT count(*) FROM v2_activations").fetchone()[0]
+        assert count == 1
+    finally:
+        store.close()
+
+
+def test_v14_migration_is_replay_safe(tmp_path):
+    """Re-applying the migration to an already-current database is a no-op:
+    the version is unchanged and the activation table is not duplicated."""
+    db_path = tmp_path / "jobs.db"
+    store = JobStore(db_path)
+    store.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        before = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        version = _migrate(conn)
+        assert version == before == SCHEMA_VERSION
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='v2_activations'"
+        ).fetchall()
+        assert len(rows) == 1
+    finally:
+        conn.close()
+
+
+def test_concurrent_v14_migration_from_v13(tmp_path):
+    db_path = tmp_path / "jobs.db"
+    _build_v13_database(db_path)
     barrier = threading.Barrier(2)
 
     def migrate():

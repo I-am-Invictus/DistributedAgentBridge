@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -540,6 +540,87 @@ _V13_DDL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS communication_idempotency ON communications(project_id, sender_id, idempotency_key)",
     "CREATE INDEX IF NOT EXISTS communication_recipient ON communications(project_id, recipient_id, communication_id)",
     "CREATE INDEX IF NOT EXISTS communication_delivery ON communications(delivery_state, communication_id)",
+)
+
+#: Assignment R1 (``docs/v2-local-continuation.md``): the durable activation
+#: ledger. An activation row records one *execution* slot — a bounded attempt
+#: to run one engineering role against one configured local endpoint. It is
+#: strictly an execution record: durable ``engineering_responsibilities``
+#: rows remain the sole authority for ownership, and the ledger never creates
+#: a second engineering lifecycle, reassigns work, or infers ownership.
+#:
+#: Identity and idempotency. ``origin_id``/``origin_revision`` are the
+#: immutable origin of the activation. For a responsibility-driven activation
+#: the origin is the responsibility (``origin_id = responsibility_id``,
+#: ``origin_revision = responsibility.revision``); for a Chief prompt the
+#: origin is the request key (``origin_id = request_id``). The unique index
+#: ``v2_activation_origin`` on ``(project_id, slot_kind, origin_id,
+#: origin_revision)`` is the atomic duplicate-claim guard: two concurrent
+#: claims for one origin can produce at most one row. ``context_digest`` is
+#: the canonical hash of the activation context; re-claiming an existing
+#: origin with a *different* digest is a conflict, never a silent overwrite
+#: or a second inference.
+#:
+#: Execution binding. ``principal_id``/``role`` are the server-bound principal
+#: and role authorized to execute (never a caller-supplied label).
+#: ``endpoint_key`` and ``model`` name the configured local endpoint and the
+#: pinned model; ``session_id`` is the upstream session identity, persisted
+#: *before* the prompt is issued so it survives a restart. ``lease_generation``
+#: is the runtime-lease epoch recorded at claim time; after a restart or a
+#: lease takeover it fences the prior owner's non-terminal activations so a
+#: stale process can never resume (and never auto-resend) an ambiguous prompt.
+#:
+#: Cold-load contract (R0 evidence, ``docs/v2-r0-connectivity-results.md``).
+#: R0 measured a ~41.41 s cold model load through llama-swap on the Chief
+#: endpoint. A long ``sending`` duration is therefore *not* evidence of a
+#: failed inference. The ledger has no time-based failure: only an observed
+#: upstream error may move an activation to ``failed``; an interrupted or
+#: unconfirmed delivery moves it to ``ambiguous``, which blocks automatic
+#: retry and requires explicit observation or manual retirement. R2/R3 must
+#: size every activation wait to exceed the observed cold-load latency.
+#:
+#: Status lifecycle. ``claimed`` (slot reserved, send intention persisted)
+#: -> ``sending`` (session id persisted, prompt dispatched) -> a terminal
+#: ``completed`` / ``failed`` / ``stopped`` / ``superseded``, or the
+#: non-terminal ``ambiguous`` state when delivery is interrupted/unconfirmed.
+#: ``claimed``, ``sending`` and ``ambiguous`` are the active states that
+#: consume per-project and per-principal capacity; terminal states release
+#: it. A ``superseded`` slot is terminal and can never be revived.
+_V14_DDL = (
+    """CREATE TABLE IF NOT EXISTS v2_activations (
+        activation_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        slot_kind TEXT NOT NULL,
+        origin_id TEXT NOT NULL,
+        origin_revision INTEGER NOT NULL CHECK (origin_revision >= 0),
+        principal_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        context_digest TEXT NOT NULL,
+        lease_generation TEXT NOT NULL,
+        endpoint_key TEXT NOT NULL,
+        model TEXT NOT NULL,
+        session_id TEXT,
+        status TEXT NOT NULL CHECK (status IN (
+            'claimed', 'sending', 'ambiguous',
+            'completed', 'failed', 'stopped', 'superseded')),
+        outcome TEXT,
+        responsibility_id TEXT,
+        expected_responsibility_revision INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        sent_at TEXT,
+        completed_at TEXT
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS v2_activation_origin "
+    "ON v2_activations(project_id, slot_kind, origin_id, origin_revision)",
+    "CREATE INDEX IF NOT EXISTS v2_activation_project "
+    "ON v2_activations(project_id, status)",
+    "CREATE INDEX IF NOT EXISTS v2_activation_principal "
+    "ON v2_activations(principal_id, status)",
+    "CREATE INDEX IF NOT EXISTS v2_activation_lease "
+    "ON v2_activations(lease_generation, status)",
+    "CREATE INDEX IF NOT EXISTS v2_activation_responsibility "
+    "ON v2_activations(project_id, responsibility_id, status)",
 )
 
 
@@ -765,6 +846,21 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 13")
         version = max(current, 13)
+    if version < 14:
+        # Assignment R1: the durable activation ledger. Additive table and
+        # indexes only; the DDL is idempotent (IF NOT EXISTS) and the version
+        # bump runs in one transaction, so a crash mid-migration re-applies on
+        # the next startup and pre-existing rows are never touched.
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 14:
+                for ddl in _V14_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 14")
+        version = max(current, 14)
     return version
 
 
