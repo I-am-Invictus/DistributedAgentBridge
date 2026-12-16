@@ -28,13 +28,21 @@ Status: in progress. No production migration or deployment has been performed.
   idempotency key, not exactly-once external delivery. The dashboard and
   runtime branches were pushed; neither change has been deployed or manually
   accepted. Full dashboard suite and deployed-browser upgrade remain unverified.
+* Dashboard `4b42d14` scopes session history requests to navigation identity
+  and ignores stale responses. The complete browser-flow test file passed
+  (12 tests). Historical pagination ordering and deployed-browser acceptance
+  still require verification.
 
 ## Remaining
 
-Session-history race handling and browser acceptance are still required.
+Browser acceptance and remaining history-pagination checks are still required.
 Complete the Phase A migration and lifecycle, then workflow, communications,
 UI, acceptance, progression and the isolated end-to-end phases in
 `milestone-organization-design.md`. Record per-principle cost-first evidence
 for each completed phase. Do not treat a recorded merge as verified landing,
 or assign historical data fabricated milestones or acceptance evidence.
 Production migration and coordinated deployment require separate approval.
+
+An isolated communications prototype was reviewed and not integrated: it
+does not yet implement delivery/acknowledgment or role authorization. Passing
+its 27 isolated tests is not evidence of the required complete handoff workflow.
