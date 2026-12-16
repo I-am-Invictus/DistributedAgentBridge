@@ -8,8 +8,10 @@ from agent_bridge.adapters.v2_opencode import (
     ExecutionBinding, ExecutionObservation, ExecutionState, SessionHandle,
 )
 from agent_bridge.organization_activation import ACTIVATION_OPT_IN_KEY
+from agent_bridge.organization_activation import ActivationConflict
 from agent_bridge.organization_live import ActivationCoordinator, LiveRoleBinding
 from agent_bridge.runtime.identity import EngineeringPrincipal
+from agent_bridge.runtime.protocol import V2ActivationListParams, _op_v2_activation_list
 from agent_bridge.storage import JobStore
 
 
@@ -90,5 +92,105 @@ async def test_product_owner_cannot_start_chief_turn(tmp_path):
         principal = EngineeringPrincipal("owner", "product_owner", frozenset({"p"}))
         with pytest.raises(PermissionError):
             await coordinator.start_chief_turn(principal, project_id="p", request_id="req-1", instruction="plan")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_fence_retires_unarmed_claim(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "runtime.db")
+    try:
+        seed_project(store)
+        service = FakeService(store)
+        coordinator = ActivationCoordinator(service)
+        adapter = FakeAdapter()
+        principal = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+        coordinator.register_binding(LiveRoleBinding("chief", "chief_engineer", "chief", "/repo", frozenset()), adapter)
+
+        def fenced(*args, **kwargs):
+            raise ActivationConflict("project suspended before send intention")
+
+        monkeypatch.setattr(coordinator.ledger, "mark_sending", fenced)
+        result = await coordinator.start_chief_turn(
+            principal, project_id="p", request_id="req-fenced", instruction="plan"
+        )
+        assert result.status == "stopped"
+        assert result.session_id is None
+        assert coordinator.ledger.active_counts("p", "chief")["project_active"] == 0
+        assert adapter.deliveries == []
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_retires_claim_without_session(tmp_path):
+    store = JobStore(tmp_path / "runtime.db")
+    try:
+        seed_project(store)
+        service = FakeService(store)
+        coordinator = ActivationCoordinator(service)
+        activation = coordinator.ledger.claim(
+            project_id="p", slot_kind="chief_turn", origin_id="crashed",
+            origin_revision=0, principal_id="chief", role="chief_engineer",
+            context_digest="a" * 64, endpoint_key="chief", model="local/model",
+        )
+        await coordinator.startup_recovery()
+        assert coordinator.status(activation.activation_id).status == "stopped"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_execution_outcome_remains_valid_bounded_json(tmp_path):
+    store = JobStore(tmp_path / "runtime.db")
+    try:
+        seed_project(store)
+        service = FakeService(store)
+        coordinator = ActivationCoordinator(service)
+        activation = coordinator.ledger.claim(
+            project_id="p", slot_kind="chief_turn", origin_id="result",
+            origin_revision=0, principal_id="chief", role="chief_engineer",
+            context_digest="b" * 64, endpoint_key="chief", model="local/model",
+        )
+        coordinator.ledger.mark_sending(activation.activation_id, session_id="session-result")
+        result = coordinator.process_execution_result(
+            activation.activation_id,
+            ExecutionObservation(
+                ExecutionState.SUCCEEDED, "session-result", result="x" * 20000,
+                evidence=("e" * 1000,) * 100,
+            ),
+        )
+        payload = json.loads(result.outcome)
+        assert result.status == "completed"
+        assert len(result.outcome) <= 12000
+        assert len(payload["result"]) <= 6000
+        assert len(payload["evidence"]) == 40
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_activation_list_without_project_filter_respects_grants(tmp_path):
+    store = JobStore(tmp_path / "runtime.db")
+    try:
+        seed_project(store)
+        store.connection.execute(
+            "INSERT INTO projects (project_id,name,repo_path,metadata,created_at) VALUES (?,?,?,?,?)",
+            ("q", "Q", "/repo-q", json.dumps({ACTIVATION_OPT_IN_KEY: True}), "2026-01-01T00:00:00+00:00"),
+        )
+        store.connection.commit()
+        service = FakeService(store)
+        coordinator = ActivationCoordinator(service)
+        service.live = coordinator
+        for project, origin in (("p", "visible"), ("q", "hidden")):
+            coordinator.ledger.claim(
+                project_id=project, slot_kind="chief_turn", origin_id=origin,
+                origin_revision=0, principal_id="chief", role="chief_engineer",
+                context_digest=(origin[0] * 64), endpoint_key="chief", model="local/model",
+            )
+        principal = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+        response = await _op_v2_activation_list(service, V2ActivationListParams(), principal)
+        assert response.count == 1
+        assert response.activations[0]["project_id"] == "p"
     finally:
         store.close()
