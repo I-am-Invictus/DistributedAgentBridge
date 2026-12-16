@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -642,6 +642,27 @@ _V14_DDL = (
     "('claimed', 'sending', 'ambiguous')",
 )
 
+_V15_DDL = (
+    """CREATE TABLE IF NOT EXISTS v2_action_receipts (
+        action_id TEXT PRIMARY KEY NOT NULL,
+        activation_id TEXT NOT NULL UNIQUE REFERENCES v2_activations(activation_id),
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        principal_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        responsibility_id TEXT,
+        responsibility_revision INTEGER,
+        action_kind TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('applied', 'rejected')),
+        result TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_action_receipts_project "
+    "ON v2_action_receipts(project_id, created_at)",
+)
+
 
 class SchemaVersionError(Exception):
     """Raised when the database records a newer schema than this code."""
@@ -880,6 +901,17 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 14")
         version = max(current, 14)
+    if version < 15:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 15:
+                for ddl in _V15_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 15")
+        version = max(current, 15)
     return version
 
 

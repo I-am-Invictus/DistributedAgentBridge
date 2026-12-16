@@ -37,6 +37,7 @@ from .organization_activation import (
 )
 from .runtime.identity import EngineeringPrincipal, authorize
 from . import organization as org
+from .organization_agent_actions import EngineeringActionProcessor, action_protocol
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,10 @@ class ActivationCoordinator:
         self._wake_task: Optional[asyncio.Task[None]] = None
         self._wake_pending = False
         self._dispatch_lock = asyncio.Lock()
+        # Small coordinator fakes used by the transport tests do not expose
+        # the organization boundary; real BridgeService instances always do.
+        self.actions = (EngineeringActionProcessor(service)
+                        if hasattr(service, "organization") else None)
 
     def register_binding(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter) -> None:
         if binding.role not in _ROLE_SLOT:
@@ -130,6 +135,7 @@ class ActivationCoordinator:
             "role": principal.role,
             "responsibility_id": responsibility_id,
             "instruction": text.strip(),
+            "action_protocol": action_protocol(principal.role),
         }
         return json.dumps(context, sort_keys=True, separators=(",", ":"))
 
@@ -202,6 +208,9 @@ class ActivationCoordinator:
 
     def process_execution_result(self, activation_id: str, observation: ExecutionObservation) -> Activation:
         """Apply one exact-session observation for R4/R5 result processing."""
+        activation = self.ledger.get_activation(activation_id)
+        if activation.session_id != observation.session_id:
+            raise ActivationConflict("execution result belongs to a different session")
         outcome = json.dumps({
             "state": observation.state.value,
             "result": observation.result[:6000] if observation.result else None,
@@ -219,6 +228,14 @@ class ActivationCoordinator:
             result = self.ledger.mark_ambiguous(activation_id, outcome=outcome)
         if result.status in {STATUS_COMPLETED, STATUS_FAILED, STATUS_STOPPED}:
             self.wakeup()
+        if result.status == STATUS_COMPLETED and observation.state is ExecutionState.SUCCEEDED and self.actions is not None:
+            # Action application is deterministic and never repairs or retries
+            # model output.  A rejected action is retained as a durable receipt
+            # while the observed model execution remains completed.
+            try:
+                self.actions.apply(activation_id, observation.result or "")
+            except Exception as exc:
+                logger.warning("engineering action rejected for %s: %s", activation_id, exc)
         return result
 
     async def stop(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:

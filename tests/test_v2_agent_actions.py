@@ -1,0 +1,96 @@
+"""Focused R4 typed action, receipt, and isolated worktree checks."""
+
+import json
+import subprocess
+
+import pytest
+
+from agent_bridge.organization_agent_actions import (
+    ActionError,
+    EngineeringActionProcessor,
+    ROLE_ACTIONS,
+    parse_action,
+)
+from agent_bridge.models import Project
+from agent_bridge.runtime.identity import EngineeringPrincipal
+from agent_bridge.service import BridgeService
+from agent_bridge.taskstore import TaskStore
+from agent_bridge.worktrees import WorktreeManager
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def commit(repo, name, content):
+    (repo / name).write_text(content)
+    subprocess.run(["git", "-C", str(repo), "add", "--", name], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", name], check=True)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def test_action_parser_is_strict_and_bounded():
+    action = parse_action(json.dumps({
+        "version": 1,
+        "kind": "create_milestone",
+        "payload": {"title": "A", "objective": "B", "scope": ["C"]},
+    }))
+    assert action.kind == "create_milestone"
+    with pytest.raises(ActionError):
+        parse_action('{"version":1,"kind":"create_milestone","payload":{"title":"A","objective":"B","scope":[]}}')
+    with pytest.raises(ActionError):
+        parse_action('{"version":1,"kind":"unknown","payload":{}}')
+    with pytest.raises(ActionError):
+        parse_action('{"version":1,"kind":"create_milestone","payload":{"title":"A","objective":"B","scope":["C"]},"role":"product_owner"}')
+    with pytest.raises(ActionError):
+        parse_action("{" + "x" * 6000)
+    with pytest.raises(ActionError):
+        parse_action('{"version":1,"kind":"create_milestone","payload":{"title":"A","objective":"B","scope":["C"]}}...')
+
+
+def test_role_matrix_has_no_product_owner_action():
+    assert "create_milestone" in ROLE_ACTIONS["chief_engineer"]
+    assert "submit_deliverable" in ROLE_ACTIONS["worker"]
+    assert not ROLE_ACTIONS["product_owner"]
+
+
+@pytest.mark.asyncio
+async def test_completed_activation_applies_and_replays_one_action(tmp_path):
+    config = tmp_path / "workers.yaml"
+    config.write_text("workers: []\n")
+    db = tmp_path / "runtime.db"
+    principal = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+    service = BridgeService(str(db), str(config), engineering_principals=(principal,))
+    try:
+        TaskStore(service.store).insert_project(Project(project_id="p", name="P", repo_path=str(tmp_path),
+                                                        metadata={"activation_enabled": True}))
+        activation = service.live.ledger.claim(
+            project_id="p", slot_kind="chief_turn", origin_id="turn", origin_revision=0,
+            principal_id="chief", role="chief_engineer", context_digest="a" * 64,
+            endpoint_key="local", model="local/model")
+        service.live.ledger.mark_sending(activation.activation_id, session_id="session")
+        service.live.ledger.mark_completed(activation.activation_id, outcome=json.dumps({"state": "succeeded"}))
+        text = json.dumps({"version": 1, "kind": "create_milestone", "payload": {
+            "title": "Fixture", "objective": "Exercise actions", "scope": ["tests"]}})
+        processor = EngineeringActionProcessor(service)
+        first = processor.apply(activation.activation_id, text)
+        second = processor.apply(activation.activation_id, text)
+        assert first == second
+        assert service.store.connection.execute("SELECT count(*) FROM milestones").fetchone()[0] == 1
+        assert service.store.connection.execute("SELECT status FROM v2_action_receipts").fetchone()[0] == "applied"
+    finally:
+        service.store.close()
+
+
+def test_assignment_worktree_uses_exact_base_and_preserves_dirty_checkout(tmp_path):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    base = commit(repo, "README", "base\n")
+    (repo / "operator.txt").write_text("uncommitted\n")
+    manager = WorktreeManager(worktree_root=str(tmp_path / "workers"))
+    info = manager.create_for_assignment(str(repo), "assignment-a", base)
+    assert info.base == base
+    assert git(info.path, "rev-parse", "HEAD") == base
+    assert (repo / "operator.txt").read_text() == "uncommitted\n"
