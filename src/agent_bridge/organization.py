@@ -452,15 +452,20 @@ class CommunicationListResult(BaseModel):
 
 
 class Organization:
-    def __init__(self, store, principals=()):
+    def __init__(self, store, principals=(), on_commit=None):
         self._store = store
         self._conn = store.connection
         self._principals = {p.principal_id: p for p in principals}
+        self._on_commit = on_commit
 
     def project_projection(self, principal, params):
         from .organization_projection import project_projection
 
         return project_projection(self, principal, params)
+
+    def set_commit_hook(self, hook) -> None:
+        """Install the runtime wakeup callback after service construction."""
+        self._on_commit = hook
 
     def _authorize(self, principal, role, project_id, owner=None):
         from .runtime.identity import EngineeringPrincipal, authorize
@@ -515,7 +520,10 @@ class Organization:
                 "INSERT INTO organization_requests VALUES (?, ?, ?, ?, ?)",
                 (*key, fingerprint, result.model_dump_json()),
             )
-            return result.model_dump(mode="json")
+            result_payload = result.model_dump(mode="json")
+        if self._on_commit is not None:
+            self._on_commit(params.project_id)
+        return result_payload
 
     def _project(self, project_id):
         row = self._conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()

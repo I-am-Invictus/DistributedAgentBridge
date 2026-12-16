@@ -246,6 +246,10 @@ class RuntimeDaemon:
             raise OwnershipLostDuringStartupError(
                 f"runtime ownership lost during startup: {reason}"
             )
+        # V2 recovery observes exact persisted sessions before scanning newly
+        # eligible responsibilities. It never resends an uncertain prompt.
+        await self._service.live.startup_recovery()
+        self._service.live.wakeup()
         # Step 8: readiness publication.
         self._ready = True
         logger.info("runtime ready: %s", summary)

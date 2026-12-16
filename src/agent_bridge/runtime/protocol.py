@@ -430,6 +430,41 @@ class ProjectSetExecutionParams(_StrictParams):
     reason: str = ""
 
 
+class V2StartChiefTurnParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1, max_length=128)
+    instruction: str = Field(min_length=1, max_length=12000)
+
+
+class V2ActivationStatusParams(_StrictParams):
+    activation_id: str = Field(min_length=1)
+
+
+class V2ActivationListParams(_StrictParams):
+    project_id: Optional[str] = None
+    principal_id: Optional[str] = None
+    status: Optional[str] = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class V2ActivationListResponse(BaseModel):
+    activations: list[dict[str, Any]] = Field(default_factory=list)
+    count: int = 0
+
+
+class V2ActivationResponse(BaseModel):
+    activation: dict[str, Any] = Field(default_factory=dict)
+
+
+class V2ActivationStopParams(_StrictParams):
+    activation_id: str = Field(min_length=1)
+
+
+class V2ActivationEnableParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    enabled: bool
+
+
 class EscalationListParams(_StrictParams):
     project_id: Optional[str] = None
     status: Optional[str] = None
@@ -771,6 +806,38 @@ async def _op_project_set_execution(
     return Project.model_validate(result)
 
 
+async def _op_v2_start_chief_turn(service: Any, params: V2StartChiefTurnParams, principal: Any) -> V2ActivationResponse:
+    result = await service.live.start_chief_turn(
+        principal, project_id=params.project_id, request_id=params.request_id,
+        instruction=params.instruction,
+    )
+    return V2ActivationResponse(activation=result.model_dump(mode="json"))
+
+
+async def _op_v2_activation_status(service: Any, params: V2ActivationStatusParams, principal: Any) -> V2ActivationResponse:
+    activation = service.live.status(params.activation_id)
+    from .identity import authorize
+    authorize(principal, roles=frozenset({"product_owner", "chief_engineer", "engineering_manager", "worker", "runtime_service"}), project_id=activation.project_id)
+    return V2ActivationResponse(activation=activation.model_dump(mode="json"))
+
+
+async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, principal: Any) -> V2ActivationListResponse:
+    from .identity import authorize
+    if params.project_id is not None:
+        authorize(principal, roles=frozenset({"product_owner", "chief_engineer", "engineering_manager", "worker", "runtime_service"}), project_id=params.project_id)
+    rows = service.live.list(project_id=params.project_id, principal_id=params.principal_id, status=params.status, limit=params.limit)
+    return V2ActivationListResponse(activations=[row.model_dump(mode="json") for row in rows], count=len(rows))
+
+
+async def _op_v2_stop_activation(service: Any, params: V2ActivationStopParams, principal: Any) -> V2ActivationResponse:
+    result = await service.live.stop(principal, params.activation_id)
+    return V2ActivationResponse(activation=result.model_dump(mode="json"))
+
+
+async def _op_v2_set_activation_enabled(service: Any, params: V2ActivationEnableParams, principal: Any) -> Project:
+    return Project.model_validate(service.live.set_activation_enabled(principal, params.project_id, params.enabled))
+
+
 async def _op_escalation_list(
     service: Any, params: EscalationListParams
 ) -> EscalationListResponse:
@@ -979,6 +1046,11 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
         Project,
         _op_project_set_execution,
     ),
+    OperationSpec("v2_start_chief_turn", V2StartChiefTurnParams, V2ActivationResponse, _op_v2_start_chief_turn, principal_bound=True),
+    OperationSpec("v2_activation_status", V2ActivationStatusParams, V2ActivationResponse, _op_v2_activation_status, principal_bound=True),
+    OperationSpec("v2_activation_list", V2ActivationListParams, V2ActivationListResponse, _op_v2_activation_list, principal_bound=True),
+    OperationSpec("v2_stop_activation", V2ActivationStopParams, V2ActivationResponse, _op_v2_stop_activation, principal_bound=True),
+    OperationSpec("v2_set_activation_enabled", V2ActivationEnableParams, Project, _op_v2_set_activation_enabled, principal_bound=True),
     OperationSpec(
         "escalation_list",
         EscalationListParams,
