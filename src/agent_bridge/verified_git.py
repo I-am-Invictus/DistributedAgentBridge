@@ -135,6 +135,31 @@ class VerifiedGit:
             result.update(status="failed", failure="verification modified staged HEAD or tracked files")
         return result
 
+    def verify_revision(self, command, revision):
+        """Run one milestone check against an immutable detached revision."""
+        root = tempfile.mkdtemp(prefix="agent-bridge-v2-check-", dir=tempfile.gettempdir())
+        checkout = os.path.join(root, "checkout")
+        try:
+            self._require_commit(revision)
+            self.run("worktree", "add", "--detach", checkout, revision)
+            result = IntegrationExecutor._run_verification(
+                {"verification_command": command}, checkout, revision, env=self.env
+            )
+            if (self.run("rev-parse", "HEAD", cwd=checkout).stdout.strip() != revision.encode()
+                    or self.run("status", "--porcelain", "--untracked-files=no",
+                                "--ignore-submodules=none", cwd=checkout).stdout):
+                result.update(status="failed", failure="verification modified the detached checkout")
+            return result
+        finally:
+            try:
+                self.run("worktree", "remove", "--force", checkout)
+            except IntegrationPrecheckError:
+                pass
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+
     def land(self, ref, target_tip, candidate, marker, lock_fd):
         # One transaction, with no symbolic dereference and an exact old OID.
         data = (f"start\noption no-deref\nupdate {ref} {candidate} {target_tip}\n"

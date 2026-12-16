@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 13
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -510,6 +510,36 @@ _V11_DDL = (
         for table in ("milestone_verification_evidence", "milestone_acceptance_decisions")
         for op in ("update", "delete")
     ),
+)
+
+_V12_DDL = (
+    "ALTER TABLE milestone_verification_evidence ADD COLUMN submission_revisions TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE engineering_responsibilities ADD COLUMN evidence_id TEXT",
+    "ALTER TABLE engineering_responsibilities ADD COLUMN evidence_revision INTEGER",
+)
+
+_V13_DDL = (
+    """CREATE TABLE IF NOT EXISTS communications (
+        communication_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        sender_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
+        milestone_id TEXT, task_id TEXT, communication_type TEXT NOT NULL,
+        content TEXT NOT NULL, responsibility_id TEXT, evidence_id TEXT,
+        related_event_id INTEGER NOT NULL REFERENCES events(id),
+        idempotency_key TEXT NOT NULL,
+        delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending', 'delivered', 'unknown', 'failed')),
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+        created_at TEXT NOT NULL, delivered_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS communication_receipts (
+        receipt_id TEXT PRIMARY KEY NOT NULL,
+        communication_id TEXT NOT NULL UNIQUE REFERENCES communications(communication_id),
+        recipient_id TEXT NOT NULL, acknowledged_at TEXT, acknowledged_by TEXT,
+        created_at TEXT NOT NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS communication_idempotency ON communications(project_id, sender_id, idempotency_key)",
+    "CREATE INDEX IF NOT EXISTS communication_recipient ON communications(project_id, recipient_id, communication_id)",
+    "CREATE INDEX IF NOT EXISTS communication_delivery ON communications(delivery_state, communication_id)",
 )
 
 
@@ -710,6 +740,31 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 11")
         version = max(current, 11)
+    if version < 12:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current < 12:
+                for ddl, table, column in (
+                    (_V12_DDL[0], "milestone_verification_evidence", "submission_revisions"),
+                    (_V12_DDL[1], "engineering_responsibilities", "evidence_id"),
+                    (_V12_DDL[2], "engineering_responsibilities", "evidence_revision"),
+                ):
+                    if not _column_exists(conn, table, column):
+                        conn.execute(ddl)
+                conn.execute("UPDATE milestone_verification_evidence SET submission_revisions = '{}' "
+                             "WHERE submission_revisions = '[]'")
+                conn.execute("PRAGMA user_version = 12")
+        version = max(current, 12)
+    if version < 13:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current < 13:
+                for ddl in _V13_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 13")
+        version = max(current, 13)
     return version
 
 

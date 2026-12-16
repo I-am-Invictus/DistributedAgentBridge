@@ -1,7 +1,50 @@
 # Milestone Organization Implementation Progress
 
-Status: V2 Assignments A through D implemented and verified on the development
+Status: V2 Assignments A through F implemented and verified on the development
 branch. No production migration, deployment, or production manual acceptance has been performed.
+
+## Assignment D Corrections and Assignment E Checkpoint
+
+Assignment D corrections add the explicit `awaiting_operator_acceptance`
+lifecycle state. Required checks are executed by the runtime in a detached
+worktree at the exact target revision; Chief-reported pass claims cannot
+satisfy them. Human manual attestations are stored separately. Acceptance
+responsibilities bind exact evidence IDs/revisions, and Product Owner
+acceptance revalidates repository identity, target tip, markers, package
+approval, submission revisions and candidate reachability. Product Owner
+correction names evidence-backed completed tasks, reopens them as
+`CHANGES_REQUESTED`, assigns new worker work, and preserves prior landed
+intents and evidence without replaying them.
+
+Schema 13 adds durable communications and receipts. `v2_send_communication`
+requires a real V2 event and configured project recipient; the sender/project
+idempotency key is unique. Runtime delivery (`pending`, `delivered`, `unknown`,
+`failed`) and recipient receipt acknowledgment are separate authenticated
+records. Unknown delivery remains unknown until an explicit runtime
+reconciliation. No conversations, summaries, polling activation or
+exactly-once external delivery are fabricated.
+
+## Assignment F Checkpoint
+
+`v2_role_context` is a read-only, authenticated context boundary. Chief,
+Manager and Worker requests use separate role-specific projections from V2
+SQLite records. Workers must identify an owned work responsibility; managers
+must own the milestone planning responsibility; Chiefs require project access.
+The context includes exact revisions and references for milestones, tasks,
+responsibilities, submissions, reviews, evidence, events, repository and
+governing documents. It excludes transcripts and raw logs. Fixed section
+priority, a configurable bounded byte budget, an explicit `omitted` list and a
+separate `critical_requirements` field preserve constraints under compaction.
+No inference or provider configuration is involved.
+
+Evidence: the real-daemon workflow tests Chief, Manager and Worker projections,
+worker assignment isolation, repository/document references, critical criteria
+and 512/1024-byte bounds. The protocol registry exposes `v2_role_context`.
+
+Evidence: focused workflow and migration tests cover the corrected lifecycle,
+detached verification, acceptance binding/revalidation, and outbox delivery,
+unknown recovery, duplicate requests and recipient isolation. Focused command
+and full-suite results are recorded below after the final run.
 
 ## Assignment D Checkpoint
 
@@ -18,10 +61,10 @@ Verification, Product Owner responsibility assignment, acceptance/correction,
 milestone transitions, audit events and request receipts are transactional.
 Product Owner acceptance is acknowledged, revision checked and authenticated;
 only it produces `accepted`, enabling dependent milestone initiation.
-Corrections retain prior evidence and decisions and create a new acceptance
-responsibility without replaying landed intents. Requested task reopening is
-currently fail-closed pending a separately authorized correction-assignment
-contract. Automatic acceptance and autonomous progression remain disabled.
+Corrections retain prior evidence and decisions, reopen only named
+evidence-backed completed tasks through new worker responsibilities, and never
+replay landed intents. Automatic acceptance and autonomous progression remain
+disabled.
 
 Evidence: the real-daemon workflow in `tests/test_organization_workflow.py`
 now covers two verified Git landings, evidence creation, missing/stale owner
@@ -43,6 +86,24 @@ tests/test_migration.py tests/test_milestone_v2.py`.
 | 12 | Partially implemented: verification results, rework/correction history and durable evidence are tracked; model tokens/cost and aggregate verified-output metrics remain outside D. |
 | 15 | Implemented and verified: failed/missing/stale Git and check evidence fail closed, correction preserves history, and focused/full regression suites are required. |
 
+### Assignment E cost-first evidence
+
+| Principles | Status and evidence |
+|---|---|
+| 1, 4, 5, 9, 15 | Implemented and verified: outbox persistence, deduplication, delivery reconciliation, isolation and receipts are deterministic and require no model or paid service; focused tests cover duplicate, unknown, restart and authorization behavior. |
+| 6, 7, 8 | Partially implemented: communications are explicit, bounded and tied to actual events; no polling or generated summaries are introduced. Broader event-triggered batching remains future work. |
+| 2, 3, 10, 11, 13, 14 | Architecturally supported or deferred: communications do not select providers or invoke models; future activation must remain behind existing budget and authorization policy. |
+| 12 | Partially implemented: delivery attempts, unknown outcomes and engineering evidence are durable; model cost/token accounting remains outside Assignment E. |
+
+### Assignment F cost-first evidence
+
+| Principles | Status and evidence |
+|---|---|
+| 1, 4, 5, 8, 15 | Implemented and verified: context is deterministic, bounded, read-only, provider-independent, omission-explicit and covered by role-isolation tests. |
+| 6, 7 | Partially implemented: role-specific sections and fixed priorities support compact activation context; event-triggered batching remains deferred. |
+| 2, 3, 10, 11, 13, 14 | Architecturally supported or deferred: no context operation invokes inference, selects a model, or consumes a paid budget. |
+| 9, 12 | Partially implemented: exact durable references are included; context token/cost telemetry remains outside Assignment F. |
+
 ## Assignment C Checkpoint
 
 Schema 10 links existing integration evidence to a durable V2 intent. The
@@ -62,14 +123,14 @@ The failure suite covers repository substitution, missing or invalid objects,
 incorrect base, stale approvals, unauthorized files, conflict, failed or dirty
 verification, checked-out targets, branch races, duplicate/legacy paths,
 suspension and abrupt process exit on both sides of the Git ref transaction.
-Focused: **79 passed**. Full hermetic runtime suite: **667 passed**. Neither
+Focused D/E/F workflow, protocol and migration command: **56 passed**. Full
+hermetic runtime suite: **667 passed**. Neither
 fixture repositories nor fixture refs were pushed. No model or worker adapter
 was used in the workflow.
 
 See [the handoff](milestone-v2-implementation-handoff.md) for schema and RPC
-contracts, recovery and operator limits, the current per-principle cost-first
-report, and the exact starting steps for Assignment D. Assignment D and
-production work were not started.
+contracts, recovery and operator limits, and the current per-principle
+cost-first report. Production work remains intentionally unstarted.
 
 ## V2 foundation checkpoint
 

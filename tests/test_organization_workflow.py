@@ -113,6 +113,20 @@ async def begin(daemon, call, **create_extra):
     assert not any(event.kind == "v2.task.created" for event in daemon.service.store.list_events())
     result = await call(daemon, "manager", "v2_start_execution", assignments=[assignment("alice"), assignment("bob")], **params)
     assert result["planning"]["state"] == "completed" and result["milestone"]["status"] == "executing"
+    chief_context = await call(daemon, "chief", "v2_role_context", milestone_id=milestone_id, budget_bytes=1024)
+    assert chief_context["role"] == "chief_engineer"
+    assert milestone_id in chief_context["content"]
+    assert len(chief_context["content"]) <= 1024
+    assert any(ref["kind"] == "document" for ref in chief_context["references"])
+    manager_context = await call(daemon, "manager", "v2_role_context", milestone_id=milestone_id)
+    assert "configured worker principal" in manager_context["content"]
+    worker_context = await call(daemon, "alice", "v2_role_context",
+                                responsibility_id=result["assignments"][0]["responsibility_id"], budget_bytes=512)
+    assert worker_context["task_id"] == result["assignments"][0]["task_id"]
+    assert worker_context["critical_requirements"]
+    assert len(worker_context["content"]) <= 512
+    await call(daemon, "bob", "v2_role_context", 403,
+               responsibility_id=result["assignments"][0]["responsibility_id"])
     return milestone_id, result["assignments"]
 
 
@@ -378,16 +392,26 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         prev_tip = landed
     assert daemon.service.task_store.get_milestone(milestone_id).status == "verification"
 
+    await call(
+        daemon, "chief", "v2_verify_milestone", 409, milestone_id=milestone_id,
+        expected_revision=daemon.service.task_store.get_milestone(milestone_id).revision,
+        package_id=revised["package"]["package_id"], package_revision=2,
+        package_decision_id=approved["decision"]["decision_id"], product_owner_id="owner",
+        checks=[{"requirement": "run fixture regression suite", "source": "chief_reported",
+                 "status": "passed", "revision": git(repo, "rev-parse", TARGET),
+                 "command": "git diff --check HEAD"}], request_id="reported-only")
     evidence = await call(
         daemon, "chief", "v2_verify_milestone", milestone_id=milestone_id,
         expected_revision=daemon.service.task_store.get_milestone(milestone_id).revision,
         package_id=revised["package"]["package_id"], package_revision=2,
         package_decision_id=approved["decision"]["decision_id"], product_owner_id="owner",
         checks=[{"requirement": "run fixture regression suite", "status": "passed",
-                 "revision": git(repo, "rev-parse", TARGET), "result": "fixture suite passed"}],
+                 "revision": git(repo, "rev-parse", TARGET), "command": "git diff --check HEAD",
+                 "result": "fixture suite passed"}],
         request_id="verify-milestone",
     )
     acceptance = evidence["responsibility"]
+    assert evidence["milestone"]["status"] == "awaiting_operator_acceptance"
     await call(daemon, "chief", "v2_accept_milestone", 403, **key(acceptance, "not-owner"),
                evidence_id=evidence["evidence"]["evidence_id"],
                evidence_revision=evidence["evidence"]["evidence_revision"], verdict="accept", feedback="no")
@@ -395,34 +419,33 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
                evidence_id=evidence["evidence"]["evidence_id"], evidence_revision=999,
                verdict="accept", feedback="stale")
     acceptance = await call(daemon, "owner", "v2_acknowledge_responsibility", **key(acceptance, "ack-accept"))
-    corrected = await call(daemon, "owner", "v2_correct_milestone", **key(acceptance, "correct"),
-                           evidence_id=evidence["evidence"]["evidence_id"],
-                           evidence_revision=evidence["evidence"]["evidence_revision"],
-                           verdict="correct", feedback="repeat the manual check")
-    assert corrected["milestone"]["status"] == "verification"
     assert daemon.service.store.connection.execute(
         "SELECT count(*) FROM milestone_verification_evidence").fetchone()[0] == 1
-    current = corrected["responsibility"]
-    current = await call(daemon, "owner", "v2_acknowledge_responsibility", **key(current, "ack-accept-again"))
-    evidence2 = await call(
-        daemon, "chief", "v2_verify_milestone", milestone_id=milestone_id,
-        expected_revision=corrected["milestone"]["revision"], package_id=revised["package"]["package_id"],
-        package_revision=2, package_decision_id=approved["decision"]["decision_id"], product_owner_id="owner",
-        checks=[{"requirement": "run fixture regression suite", "status": "passed",
-                 "revision": git(repo, "rev-parse", TARGET)}],
-        request_id="verify-milestone-again",
-    )
-    assert evidence2["evidence"]["evidence_revision"] == 2
-    current = evidence2["responsibility"]
-    accepted = await call(daemon, "owner", "v2_accept_milestone", **key(current, "accept-milestone"),
-                          evidence_id=evidence2["evidence"]["evidence_id"],
-                          evidence_revision=evidence2["evidence"]["evidence_revision"],
+    await call(daemon, "owner", "v2_correct_milestone", 409, **key(acceptance, "correct-empty"),
+               evidence_id=evidence["evidence"]["evidence_id"],
+               evidence_revision=evidence["evidence"]["evidence_revision"],
+               verdict="correct", feedback="missing task scope")
+    await call(daemon, "owner", "v2_correct_milestone", 409, **key(acceptance, "correct-foreign"),
+               evidence_id=evidence["evidence"]["evidence_id"],
+               evidence_revision=evidence["evidence"]["evidence_revision"],
+               verdict="correct", feedback="foreign task scope", reopen_task_ids=["task-foreign"])
+    subprocess.run(["git", "-C", str(repo), "update-ref", TARGET, base], check=True)
+    await call(daemon, "owner", "v2_accept_milestone", 409, **key(acceptance, "stale-target"),
+               evidence_id=evidence["evidence"]["evidence_id"],
+               evidence_revision=evidence["evidence"]["evidence_revision"],
+               verdict="accept", feedback="target moved")
+    subprocess.run(["git", "-C", str(repo), "update-ref", TARGET, git(repo, "rev-parse", "HEAD")], check=True)
+    # Restore the exact evidence target, which is the last integrated tip.
+    subprocess.run(["git", "-C", str(repo), "update-ref", TARGET, evidence["evidence"]["target_tip"]], check=True)
+    accepted = await call(daemon, "owner", "v2_accept_milestone", **key(acceptance, "accept-milestone"),
+                          evidence_id=evidence["evidence"]["evidence_id"],
+                          evidence_revision=evidence["evidence"]["evidence_revision"],
                           verdict="accept", feedback="manual acceptance complete")
     assert accepted["milestone"]["status"] == "accepted"
     assert accepted == await call(
-        daemon, "owner", "v2_accept_milestone", **key(current, "accept-milestone"),
-        evidence_id=evidence2["evidence"]["evidence_id"],
-        evidence_revision=evidence2["evidence"]["evidence_revision"],
+        daemon, "owner", "v2_accept_milestone", **key(acceptance, "accept-milestone"),
+        evidence_id=evidence["evidence"]["evidence_id"],
+        evidence_revision=evidence["evidence"]["evidence_revision"],
         verdict="accept", feedback="manual acceptance complete")
     dependent = await call(
         daemon, "chief", "v2_create_milestone", request_id="dependent-create", title="Dependent",
@@ -436,6 +459,32 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
         milestone_id=dependent["milestone"]["milestone_id"], expected_revision=ready_dependent["milestone"]["revision"],
         target="planning", manager_id="manager", reason="dependency gate passed")
     assert started_dependent["milestone"]["status"] == "planning"
+    related_event = daemon.service.store.list_events(project_id="p")[-1].id
+    communication = await call(
+        daemon, "chief", "v2_send_communication", request_id="comm-1", recipient_id="manager",
+        communication_type="assignment", content="The dependent milestone is ready for planning.",
+        related_event_id=related_event, idempotency_key="outbox-1",
+        milestone_id=dependent["milestone"]["milestone_id"])
+    assert communication["delivery_state"] == "pending"
+    assert communication == await call(
+        daemon, "chief", "v2_send_communication", request_id="comm-1", recipient_id="manager",
+        communication_type="assignment", content="The dependent milestone is ready for planning.",
+        related_event_id=related_event, idempotency_key="outbox-1",
+        milestone_id=dependent["milestone"]["milestone_id"])
+    await call(daemon, "alice", "v2_deliver_communication", 403,
+               request_id="deliver-unauthorized", communication_id=communication["communication_id"], outcome="delivered")
+    unknown = await call(daemon, "operator", "v2_deliver_communication",
+                         request_id="deliver-unknown", communication_id=communication["communication_id"], outcome="unknown", error="transport lost")
+    assert unknown["delivery_state"] == "unknown"
+    await call(daemon, "manager", "v2_acknowledge_communication", 409,
+               request_id="ack-before-delivery", communication_id=communication["communication_id"])
+    delivered = await call(daemon, "operator", "v2_deliver_communication",
+                           request_id="deliver-success", communication_id=communication["communication_id"], outcome="delivered")
+    assert delivered["delivery_state"] == "delivered"
+    acknowledged = await call(daemon, "manager", "v2_acknowledge_communication",
+                              request_id="ack-communication", communication_id=communication["communication_id"])
+    assert acknowledged["receipt_acknowledged_by"] == "manager"
+    assert (await call(daemon, "manager", "v2_communication_list"))["communications"][0]["communication_id"] == communication["communication_id"]
 
 
 async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD"):

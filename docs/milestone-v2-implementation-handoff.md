@@ -16,8 +16,8 @@ acceptance are not implemented. Nothing has been deployed.
 |---|---|
 | Authentication | `runtime/identity.py`, `runtime/transport.py`, and `runtime/daemon.py`. The daemon loads an operator-owned, mode-0600 regular file with `token`, `principal_id`, `role`, and explicit `projects` per entry. Use distinct high-entropy credentials, stable principal IDs, and restart for changes. Legacy and principal-bound RPC credentials are disjoint. |
 | Authorization | `Organization._authorize` checks the server-bound principal, role, project grant, and exact owner when applicable. `owner_id` on assignment/transfer is a target, never the actor. `milestones.owner` is descriptive only. |
-| Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 planning/execution uses `planned@1 -> ready@2 -> planning@3 -> executing@4`; Assignment B adds exact-package `executing -> engineering_review -> verification` with correction returning to `executing`. |
-| Persistence | `storage.py` migrations 6 through 11 extend the same DB. `tasks` stores task state, `engineering_responsibilities` owns handoffs, and submissions, deliverable decisions, packages, package decisions, milestone evidence and acceptance decisions are append-only. Schema 11 adds `milestone_verification_evidence` and `milestone_acceptance_decisions`; only rows with a V2 intent binding are V2 integration evidence. |
+| Lifecycle | `organization.py` is the V2 command boundary. `milestones.lifecycle` distinguishes historical `legacy` from `v2`; `status` remains the single milestone state. V2 planning/execution uses `planned@1 -> ready@2 -> planning@3 -> executing@4`; review uses `executing -> engineering_review -> verification`; successful verification uses `verification -> awaiting_operator_acceptance`; Product Owner acceptance uses `awaiting_operator_acceptance -> accepted`; authorized correction uses `awaiting_operator_acceptance -> executing`. |
+| Persistence | `storage.py` migrations 6 through 13 extend the same DB. `tasks` stores task state, `engineering_responsibilities` owns handoffs, and submissions, deliverable decisions, packages, package decisions, milestone evidence, acceptance decisions and communications are durable. Schema 12 binds evidence/revisions to responsibilities; schema 13 adds the transactional outbox and receipts. |
 | Compatibility | `taskstore.py`, legacy principal packets, and `integration.py` fence old writers. No new legacy milestones or milestone-linked legacy tasks. After a project has a V2 milestone, legacy task creation and project metadata writes for that project are rejected; historical tasks and milestones retain their existing semantics. V2 dependency edges are immutable at creation, same-project and V2-only; historical `done` is never V2 `accepted`. |
 | Read models | `v2_responsibility_queue` shows only the current owner's open responsibilities and associated task/review/correction context. Cursor sorts by `responsibility_id`; each page is a SQLite snapshot, not a cross-page snapshot. `v2_accepted_deliverables` returns exact accepted revisions and separate cancelled task IDs for the assigned consolidation owner. |
 
@@ -93,7 +93,12 @@ and `409` is a current-state, stale-revision, suspension, or replay conflict.
 | `run_integration` | Exact approving Chief | `integration_id`, optional `abandon_unobserved` (default `false`). Runs the local executor or reconciles a prior attempt. No `request_id`; rerun with the same intent ID after a lost reply. Terminal calls return current recorded evidence. |
 | `integration_status` | Project Chief or Product Owner | `integration_id`. Read-only snapshot of the integration and intent evidence. Does not recheck Git or accept a milestone. |
 | `verify_milestone` | Exact approving Chief | Exact package/decision bindings, Product Owner target, revision-bound passing checks and optional manual tests. Rechecks repository identity, current target, exact markers, candidate reachability, and every accepted submission's merged V2 intent. Returns immutable evidence and a Product Owner responsibility. |
-| `accept_milestone` / `correct_milestone` | Acknowledged Product Owner | Exact responsibility/evidence IDs and revisions plus feedback. Task reopening is fail-closed until separately authorized. Acceptance advances to `accepted`; correction preserves evidence and decisions and creates a fresh acceptance responsibility. |
+| `accept_milestone` / `correct_milestone` | Acknowledged Product Owner | Exact responsibility/evidence IDs and revisions plus feedback. Acceptance advances to `accepted`; correction reopens only named evidence-backed completed tasks through new responsibilities, preserves evidence, and creates a fresh acceptance responsibility. |
+| `send_communication` | Authenticated project principal | `recipient_id`, `communication_type`, bounded `content`, actual V2 `related_event_id`, stable `idempotency_key`, and optional milestone/task/responsibility/evidence references. Creates one pending outbox record and an unacknowledged receipt. |
+| `deliver_communication` | `runtime_service` | `communication_id`, `outcome` (`delivered`, `unknown`, `failed`) and optional error. Delivery is separate from recipient receipt acknowledgment; `unknown` is never converted implicitly. |
+| `acknowledge_communication` | Actual recipient | `communication_id`. Requires runtime delivery `delivered`; persists the receipt independently of engineering responsibility acknowledgment. |
+| `communication_list` | Project principal | Bounded cursor read restricted to sender/recipient. No generated summaries or inferred conversations. |
+| `role_context` | Chief Engineer, Engineering Manager, or assigned Worker | Read-only authoritative snapshot. Chief receives roadmap/objective/results/evidence; Manager receives milestone/tasks/workers/submissions/reviews/corrections/blockers; Worker must name its owned responsibility and receives exact task/interfaces/files/criteria/feedback. `budget_bytes` is bounded; `omitted` explicitly reports dropped sections. |
 | `chief_roadmap` / `manager_project` | Chief / Manager | Bootstrap reads return the project and, for Chief, milestones. These are not new queue authorities. |
 
 Examples (use IDs and revisions from the preceding responses):
@@ -199,7 +204,8 @@ Lifecycle concurrency
 and migration are independently exercised in `test_milestone_v2.py` and
 `test_migration.py`. Fixtures use disposable repositories, staging worktrees,
 isolated SQLite databases and no model or worker adapter. Assignment C focused:
-79 passed. Full hermetic runtime suite: 667 passed.
+79 passed. Assignment D/E/F focused workflow, protocol and migration command:
+56 passed. Full hermetic runtime suite: 667 passed.
 
 Known limits: SHA-1 Git, a single-parent source, an operator-managed repository
 and an unchecked-out target only. Local object availability and validated
@@ -255,10 +261,40 @@ changed refs fail closed.
 Evidence creation, Product Owner responsibility, decision, lifecycle
 transition, audit event and request receipt share the existing `BEGIN
 IMMEDIATE` transaction. Correction is historical and immutable: it does not
-undo a landed task or replay an integration intent. Requested task reopening
-is rejected until a separate authorized correction-assignment contract exists.
-Only successful Product Owner acceptance sets `status=accepted`, the existing
-dependency eligibility gate.
+undo a landed task or replay an integration intent. Product Owner correction
+can reopen only named evidence-backed completed tasks through new
+responsibilities. Only successful Product Owner acceptance sets
+`status=accepted`, the existing dependency eligibility gate.
+
+Assignment D corrections add the explicit `awaiting_operator_acceptance` state.
+Milestone checks are executable runtime checks: each is run in a detached
+worktree at the exact target revision and stores command/exit/result evidence.
+Chief-reported status cannot satisfy a required check; manual results are
+separate human attestations. Acceptance responsibilities bind the exact
+evidence ID/revision, and acceptance rechecks repository identity, target tip,
+markers, package approval, submission revisions and candidate reachability.
+Product Owner correction must name evidence-backed completed task IDs. Those
+tasks move to `CHANGES_REQUESTED` and receive new worker responsibilities;
+their existing integration intents and evidence remain historical and are
+never blindly repeated. New submissions receive new explicit intents.
+
+Assignment E adds schema 13 communications and receipts. A communication must
+reference an actual project V2 event and a configured project principal. The
+sender/project/idempotency key is unique; delivery is `pending`, `delivered`,
+`unknown` or `failed`, and recipient receipt acknowledgment is a separate
+authenticated mutation. No model, polling loop, activity-feed synthesis or
+exactly-once external delivery is claimed. Runtime restart preserves all
+outbox rows and unknown outcomes for explicit reconciliation.
+
+Assignment F adds `v2_role_context`. It performs all principal, project,
+milestone and assignment checks before querying authoritative SQLite records.
+The response is deterministic structured data plus bounded markdown, exact
+task/submission/evidence/event/document/repository references, critical
+requirements and an explicit omission list. It contains no transcripts, raw
+logs or inference output. Optional sections are dropped by fixed priority;
+critical requirements remain available as a separate field even when the
+rendered budget is exhausted. The interface is provider-independent and can
+be used by a later live OpenCode adapter without changing authorization.
 
 ## Dependency-ordered assignments
 
@@ -269,7 +305,7 @@ dependency eligibility gate.
 | C. B; design binding with A | **Verified Git integration.** Extend `integration.py`, existing `integrations`, and organization commands. Bind package approval, selected submission, repository identity, authorized diff, exact commit/base and target branch. Reuse staging and verification under operator policy; no record-only success. Persist intent before Git effects, reconcile the observed branch/ref after a crash, surface unknown outcomes, never blindly rerun landing. | Disposable Git tests cover wrong repo/commit, out-of-scope changes, conflicts, test failure, branch advance, and crash before/after landing. Task completion requires executor evidence. No remote push or production opt-in. |
 | D. B, C | **Milestone verification and manual acceptance.** Bind required checks, integration evidence and manual tests to an immutable evidence package. Use Product Owner responsibility; acceptance on current revision only. Keep automatic acceptance disabled until a separate policy contract and tests exist. | Missing checks, stale results, recorded-only merges, cancellation policy, suspension and replay all block correctly. Corrections preserve prior evidence and reopen only authorized work. A subsequent milestone can depend on the newly accepted one. |
 | E. Foundation | **Durable communications.** Implement transactional outbox and delivery/ack receipts in a separate module and forward migration. Reference real source records; distinguish delivery state, receipt acknowledgment and engineering responsibility acknowledgment. | Crash/retry tests show deduplicated local claims; ambiguous downstream sends become `unknown` and reconcile. No conversations manufactured from task events; no claim of exactly-once external delivery. |
-| F. Foundation; consumes A/B/E as available | **Role context.** Add read-only builders adjacent to `manager/packet.py` and `manager/principal_packet.py`. Use scoped authoritative queries and bounded references to exact revisions. | Snapshot role/project isolation tests; explicit omissions and budget limits; constraints survive compaction; no default transcripts or model inference from reads/navigation. |
+| F. Foundation; consumes A/B/E as available | **Role context.** `manager/context.py` and `organization.py` provide the authenticated `role_context` read model. Use scoped authoritative queries and bounded references to exact revisions. | Snapshot role/project isolation tests; explicit omissions and budget limits; constraints survive compaction; no default transcripts or model inference from reads/navigation. |
 | G. Foundation; extend after A–D | **Queue projections.** Extend the authorized read interface in a separate projection module. Derive waiting reasons/next action from open responsibilities, exact evidence and suspension; use per-query snapshots and bounded cursors. | No cross-project leakage, duplicate queue tables, false ownership, or claims that a job equals acceptance. Test pagination, transfers, restart and concurrent updates. |
 | H. G read schemas | **Milestone dashboard.** Work only on `feature/engineering-control-center` in its own checkout; consume authenticated projections and add role-specific controls after each mutation contract lands. | Browser tests cover roadmap/queue/evidence, project switching and stale responses, composer DOM/cursor, history/scroll and no inference from navigation. UI distinguishes configuration, availability, assignment, and observed activity. |
 | I. D, E, F, G | **Autonomous progression.** Add explicit opt-in and a runtime-owned event consumer. Use the same initiation gate, stable effective request IDs, capacity/budget and explicit suspension; activate through durable work, not model polling. | Competing starts, lost responses, restart, unavailable owners, exhausted budgets, no expensive fallback, and acceptance preconditions tested. Default remains off. |
@@ -301,7 +337,7 @@ Statuses apply through Assignment C, not the whole product.
 | 5 | Implemented and verified | No V2 inference dispatch and no legacy manager event activation from V2 events. |
 | 6 | Architecturally supported but not implemented | Durable audit and responsibilities; E/I add event-triggered activation. |
 | 7 | Partially implemented | Single bounded plan batch; A/B consolidate decisions before Chief review. |
-| 8 | Partially implemented | Bounded assignment/queue fields with no transcripts; F adds token-aware context. |
+| 8 | Implemented and verified for F | `role_context` uses bounded deterministic sections, preserves structured critical requirements, reports omitted sections, and never includes transcripts or raw logs. |
 | 9 | Implemented and verified | Request receipts, unique active slots, exact revisions, serialized V2 execution, and read-only ambiguous-landing recovery tested. |
 | 10 | Architecturally supported but not implemented | RPCs do not encode providers; only configured principals. |
 | 11 | Deferred to a specific future phase | I must choose lowest-cost capable configured model. |
