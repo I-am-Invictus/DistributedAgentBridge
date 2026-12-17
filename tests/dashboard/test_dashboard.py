@@ -260,6 +260,53 @@ def test_prompt_claim_failure_prevents_dispatch(tmp_path, monkeypatch):
         state.prompt_chief_session("session", "project", "provider/model", "hello", "key", "now")
 
 
+def test_v2_chief_turn_uses_server_bound_runtime_principal(tmp_path, monkeypatch):
+    from agent_bridge_dashboard.app import RuntimeClient
+
+    runtime = RuntimeClient("http://runtime", "owner-token")
+    config = {
+        "_v2_projects": ["project"],
+        "_v2_owner_token": "owner-token",
+        "_v2_chief_token": "chief-token",
+        "_chief_projects": [{"project_id": "project", "directory": str(tmp_path), "name": "Project"}],
+        "_operator_db": str(tmp_path / "operator.db"),
+    }
+    state = DashboardState("live", runtime, session_config=config)
+    calls = []
+    monkeypatch.setattr(state.v2_owner, "rpc", lambda operation, params: {"result": {"project": {"metadata": {}}}})
+
+    def chief_mutate(operation, params):
+        calls.append((state.v2_chief.token, operation, params))
+        return {"result": {"activation": {"activation_id": "act-1", "role": "chief_engineer", "status": "claimed", "origin_id": params["request_id"], "session_id": "session-1", "model": "fixture/model"}}}
+
+    monkeypatch.setattr(state.v2_chief, "mutate", chief_mutate)
+    result = state.v2_start_chief_turn("project", "define the milestone", "request-1", "now")
+    assert result["accepted"] is True
+    assert calls == [("chief-token", "v2_start_chief_turn", {"project_id": "project", "request_id": "request-1", "instruction": "define the milestone"})]
+    assert state.operator_store.sessions_for_project("project", "chief_engineer") == {"session-1"}
+
+
+def test_v2_unknown_turn_reconciles_without_resubmission(tmp_path, monkeypatch):
+    from agent_bridge_dashboard.app import RuntimeClient
+    runtime = RuntimeClient("http://runtime", "owner-token")
+    config = {
+        "_v2_projects": ["project"], "_v2_owner_token": "owner-token", "_v2_chief_token": "chief-token",
+        "_chief_projects": [{"project_id": "project", "directory": str(tmp_path)}],
+        "_operator_db": str(tmp_path / "operator.db"),
+    }
+    state = DashboardState("live", runtime, session_config=config)
+    calls = []
+    monkeypatch.setattr(state.v2_owner, "rpc", lambda operation, params: {"result": {"project": {"metadata": {}}}})
+    monkeypatch.setattr(state.v2_chief, "mutate", lambda *args: (_ for _ in ()).throw(RuntimeErrorState("runtime did not confirm")))
+    monkeypatch.setattr(state, "v2_activation_list", lambda project: [{"activation_id": "act-2", "origin_id": "request-2", "status": "completed"}])
+    first = state.v2_start_chief_turn("project", "start", "request-2", "now")
+    assert first["delivery"] == "unknown"
+    monkeypatch.setattr(state.v2_chief, "mutate", lambda *args: calls.append(args))
+    second = state.v2_start_chief_turn("project", "start", "request-2", "later")
+    assert second["activation"]["activation_id"] == "act-2"
+    assert calls == []
+
+
 def test_runtime_project_identity_and_model_preflight_are_canonical():
     class Runtime:
         def rpc(self, operation, params=None):

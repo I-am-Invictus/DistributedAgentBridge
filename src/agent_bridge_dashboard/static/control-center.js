@@ -41,14 +41,20 @@
     status.textContent = suspended ? "Suspended" : known ? "Execution enabled" : "Execution not observed";
     status.className = `pill ${suspended ? "warn" : known ? "good" : ""}`;
     const live = state.root.querySelector("[data-cc-connection]");
-    const health = data?.source_status?.health?.status;
-    const connected = data?.mode === "live" && health === "ok" && data.health?.ready !== false;
-    live.textContent = data?.mode === "mock" ? "Mock data" : data?.stale || state.projectError ? "Sources degraded" : connected ? "Runtime connected" : "Runtime status unknown";
-    live.className = `pill ${data?.stale || state.projectError ? "warn" : connected ? "good" : ""}`;
-    const button = state.root.querySelector("[data-cc-suspension]");
+     const connected = state.projectObserved === true && !state.projectError;
+     live.textContent = state.projectError ? "Sources degraded" : connected ? "Runtime connected" : "Runtime status unknown";
+     live.className = `pill ${state.projectError ? "warn" : connected ? "good" : ""}`;
+     const button = state.root.querySelector("[data-cc-suspension]");
     button.textContent = suspended ? "Resume execution" : "Suspend execution";
-    button.disabled = state.mutating || state.projectError || !state.projectObserved || Boolean(data?.stale && health !== "ok");
-    button.dataset.revision = revision ?? 0;
+     button.disabled = state.mutating || state.projectError || !state.projectObserved;
+     button.dataset.revision = revision ?? 0;
+     const activation = state.root.querySelector("[data-cc-activation]");
+     if (activation) {
+       const enabled = metadata.activation_enabled === true;
+       activation.textContent = enabled ? "Disable activation" : "Enable activation";
+       activation.disabled = state.mutating || state.projectError || !state.projectObserved;
+       activation.dataset.enabled = String(enabled);
+     }
   }
 
   function observeProject(project) {
@@ -66,6 +72,8 @@
     const operations = [request(query("session-overview", {project_id: state.id})).then(view => {
       if (!mounted(state)) return;
       state.agents = view.agents || [];
+      state.v2 = view.v2 === true;
+      state.activations = view.activations || [];
       state.agentError = "";
       if (state.session) syncSession(state);
       else window.organizationView.mount(state.body, state.id, state.view, state.filter, state.agents);
@@ -95,7 +103,7 @@
     const previous = active?.id === id ? active : null;
     const root = document.createElement("div");
     root.className = "cc-workspace";
-    root.innerHTML = `<div class="cc-workspace-top"><header class="cc-project-header"><div class="cc-project-identity"><a href="#projects" class="cc-breadcrumb">Projects /</a><h2>${esc(project.name || id)}</h2></div><div class="cc-project-actions"><span class="pill" data-project-execution-status></span><span class="pill" data-cc-connection></span><button class="secondary" data-cc-suspension disabled>Suspend execution</button><details class="cc-project-menu"><summary class="secondary">Project details</summary><div><strong>Repository</strong><code>${esc(project.repo_path || "Not reported")}</code><button class="secondary" data-cc-document="README.md">Open README.md</button></div></details></div></header><nav class="cc-project-tabs" aria-label="Project sections">${Object.entries(tabs).map(([key, label]) => `<a href="${route(id, key)}" data-project-tab="${key}" ${key === view ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav><p class="cc-notice" data-cc-action-status role="status" hidden></p></div><div class="cc-view"></div>`;
+     root.innerHTML = `<div class="cc-workspace-top"><header class="cc-project-header"><div class="cc-project-identity"><a href="#projects" class="cc-breadcrumb">Projects /</a><h2>${esc(project.name || id)}</h2></div><div class="cc-project-actions"><span class="pill" data-project-execution-status></span><span class="pill" data-cc-connection></span><button class="secondary" data-cc-activation disabled>Enable activation</button><button class="secondary" data-cc-suspension disabled>Suspend execution</button><details class="cc-project-menu"><summary class="secondary">Project details</summary><div><strong>Repository</strong><code>${esc(project.repo_path || "Not reported")}</code><button class="secondary" data-cc-document="README.md">Open README.md</button></div></details></div></header><nav class="cc-project-tabs" aria-label="Project sections">${Object.entries(tabs).map(([key, label]) => `<a href="${route(id, key)}" data-project-tab="${key}" ${key === view ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav><p class="cc-notice" data-cc-action-status role="status" hidden></p></div><div class="cc-view"></div>`;
     document.querySelector("#content").replaceChildren(root);
     document.querySelector("#page-title").textContent = "Project workspace";
     const state = active = {id, hash, root, view, filter: target.milestone, project: previous?.project || project, projectObserved: previous?.projectObserved, agents: previous?.agents, body: root.querySelector(".cc-view")};
@@ -108,7 +116,7 @@
         location.hash = route(id, "sessions", button.dataset.roleOpen);
       }
       if (button.dataset.ccDocument) window.controlCenterDocuments.openDocument(id, button.dataset.ccDocument, button.hasAttribute("data-session-document") ? state.session.role : "", button.hasAttribute("data-session-document") ? state.session.selected : "");
-      if (!button.matches("[data-cc-suspension]")) return;
+       if (!button.matches("[data-cc-suspension]")) return;
       const suspended = !state.project.metadata?.execution_suspended;
       const status = root.querySelector("[data-cc-action-status]");
       state.mutating = true;
@@ -122,7 +130,18 @@
         status.textContent = state.projectError ? "Request acknowledged; latest execution state could not be read." : suspended ? "Dispatch suspended. This action does not confirm agent termination." : "Dispatch resumed.";
       } catch (error) { status.textContent = `${error.message}. Check the current execution state before retrying.`; await observeExecution(state); }
       finally { state.mutating = false; if (mounted(state)) syncHeader(state); }
-    });
+      });
+     root.addEventListener("click", async event => {
+       const button = event.target.closest("[data-cc-activation]");
+       if (!button) return;
+       const enabled = button.dataset.enabled !== "true";
+       if (!confirm(`${enabled ? "Enable" : "Disable"} runtime activation for this project?`)) return;
+       const status = root.querySelector("[data-cc-action-status]");
+       state.mutating = true; syncHeader(state); status.hidden = false; status.textContent = "Updating activation policy...";
+       try { await mutate("v2/activation-enabled", {project_id: id, enabled}); await observeExecution(state); status.textContent = "Activation policy updated."; }
+       catch (error) { status.textContent = `${error.message}. Current runtime policy was not confirmed.`; }
+       finally { state.mutating = false; if (mounted(state)) syncHeader(state); }
+     });
     if (view === "sessions") mountSession(state);
     else window.organizationView.mount(state.body, id, view, target.milestone, state.agents);
     observe(state);
@@ -191,7 +210,8 @@
   }
 
   function syncSession(state) {
-    const s = state.session, agent = viewAgent(state), item = agent?.sessions?.find(session => session.id === s.selected);
+     const s = state.session, agent = viewAgent(state), item = agent?.sessions?.find(session => session.id === s.selected);
+     s.activation = [...(state.activations || []), ...(agent?.activations || [])].find(activation => activation.session_id === s.selected) || null;
     if (s.selected === undefined && agent?.sessions?.length) { selectSession(state, s.role, agent.sessions[0].id); return; }
     const chief = s.role === "chief_engineer", loadedSession = s.monitor?.session;
     for (const button of state.body.querySelectorAll("[data-session-role]")) {
@@ -215,7 +235,8 @@
     stop.disabled = Boolean(s.stopping);
     const send = s.at("[data-send-project]");
     send.textContent = s.selected ? "Send instruction" : "Start & send";
-    send.disabled = !s.model.value || !!s.sending || state.project.metadata?.execution_suspended === true;
+     send.disabled = (state.v2 ? false : !s.model.value) || !!s.sending || state.project.metadata?.execution_suspended === true;
+     if (state.v2) s.at("[data-compose-model]").hidden = true;
     if (!s.messages.size) {
       const text = s.selected ? s.loaded ? "No messages in this authorized session." : "Waiting for authorized session history." : state.agentError || agent?.status === "disconnected" ? "Session availability could not be verified." : chief ? "No session selected. Choose a session or start one by sending a Chief Engineer instruction." : "No authorized project session selected for this role.";
       if (s.box.firstElementChild?.textContent !== text) s.box.innerHTML = `<p class="cc-empty">${esc(text)}</p>`;
@@ -300,10 +321,13 @@
     if (!s.selected || s.stopping || !confirm(`Request a stop for this ${roles[s.role]} session?`)) return;
     s.stopping = button.disabled = true;
     try {
-      const result = await mutate("agents/stop", {role: s.role, session_id: s.selected, project_id: state.id});
+       const result = state.v2 && s.activation
+         ? await mutate("v2/activation-stop", {project_id: state.id, activation_id: s.activation.activation_id})
+         : await mutate("agents/stop", {role: s.role, session_id: s.selected, project_id: state.id});
       if (!mounted(state) || s.context !== context) return;
       status.hidden = false;
-      status.textContent = result.outcome === "stopped" ? "Stop confirmed." : "Stop requested; termination not confirmed.";
+       const outcome = result.outcome || result.activation?.status;
+       status.textContent = ["stopped", "STOPPED", "cancelled", "CANCELLED"].includes(outcome) ? "Stop confirmed." : "Stop requested; termination not confirmed.";
     } catch (error) { if (mounted(state) && s.context === context) { status.hidden = false; status.textContent = `${error.message}. Stop not confirmed.`; } }
     finally { s.stopping = false; if (mounted(state)) syncSession(state); }
   }
@@ -312,7 +336,7 @@
     const s = state.session, context = s.context, text = s.input.value, model = s.model.value;
     const status = s.at("[data-compose-status]"), uncertainty = `ecc:prompt-uncertain:${state.id}`, key = draftKey(state);
     const current = () => mounted(state) && s.context === context;
-    if (s.sending || s.role !== "chief_engineer" || !model || state.project.metadata?.execution_suspended) return;
+    if (s.sending || s.role !== "chief_engineer" || (!state.v2 && !model) || state.project.metadata?.execution_suspended) return;
     if (!text.trim()) { status.textContent = "Enter an instruction first."; return; }
     try {
       if (localStorage.getItem(uncertainty) && !confirm("A previous instruction may have been delivered. Check history before sending again. Send anyway?")) return;
@@ -323,17 +347,22 @@
     status.textContent = "Delivering instruction...";
     let sessionId = s.selected;
     try {
-      if (!sessionId) sessionId = (await mutate("chief-engineer/session", {project_id: state.id, model})).session.id;
       if (!current()) { localStorage.removeItem(uncertainty); return; }
-      const result = await mutate("chief-engineer/prompt", {project_id: state.id, session_id: sessionId, model, text});
+      const result = state.v2
+        ? await mutate("v2/chief-turn", {project_id: state.id, instruction: text})
+        : await (async () => {
+            if (!sessionId) sessionId = (await mutate("chief-engineer/session", {project_id: state.id, model})).session.id;
+            return mutate("chief-engineer/prompt", {project_id: state.id, session_id: sessionId, model, text});
+          })();
       if (result.accepted !== true) throw new Error("Delivery not acknowledged");
       localStorage.removeItem(uncertainty);
       if (read(key, "") === text) save(key, "");
       if (current()) {
-        if (!s.selected) selectSession(state, "chief_engineer", sessionId);
+        if (!state.v2 && !s.selected) selectSession(state, "chief_engineer", sessionId);
         else if (s.input.value === text) s.input.value = "";
         status.textContent = "Instruction acknowledged.";
-        pollHistory(state);
+         if (state.v2) { status.textContent = result.activation?.status === "completed" ? "Chief activation completed." : "Chief activation accepted."; observe(state); }
+         else pollHistory(state);
       }
     } catch (error) {
       if (current()) {

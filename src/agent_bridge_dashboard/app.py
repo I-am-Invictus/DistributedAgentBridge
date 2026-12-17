@@ -39,9 +39,11 @@ READ_ONLY_OPS = frozenset({
     "job_list", "telemetry_snapshot",
     "project_list", "task_list", "task_get", "bridge_metrics", "cost_status",
     "principal_pending", "principal_status", "escalation_list", "integration_list", "v2_project_projection",
+    "v2_activation_list", "v2_activation_status",
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
-                          "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone"})
+                           "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
+                           "v2_start_chief_turn", "v2_stop_activation", "v2_set_activation_enabled"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
@@ -437,6 +439,8 @@ class DashboardState:
         self.session_config = session_config or {}
         owner_token = self.session_config.get("_v2_owner_token")
         self.v2_owner = RuntimeClient(runtime.url, owner_token) if isinstance(runtime, RuntimeClient) and owner_token else None
+        chief_token = self.session_config.get("_v2_chief_token")
+        self.v2_chief = RuntimeClient(runtime.url, chief_token) if isinstance(runtime, RuntimeClient) and chief_token else None
         self.v2_projects = frozenset(self.session_config.get("_v2_projects", []))
         self.bound_sessions_only = self.session_config.get("_bound_sessions_only", False)
         self.authorized_worktree_roots = self.session_config.get("_authorized_worktree_roots", [])
@@ -479,6 +483,80 @@ class DashboardState:
         if action in {"accept", "correct"}:
             payload["verdict"] = action
         return self.v2_owner.mutate(operation, payload)["result"]
+
+    def v2_start_chief_turn(self, project_id: str, instruction: str, request_id: str, now_value: str) -> dict[str, Any]:
+        """Start the runtime-owned Chief turn; never create a dashboard session."""
+        if self.v2_chief is None or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 Chief execution is not configured for this project")
+        body = {"project_id": project_id, "instruction": instruction}
+        previous = self.operator_store.request(request_id, "v2_start_chief_turn", body, now_value)
+        if previous is not None:
+            if previous.get("delivery") == "unknown":
+                for activation in self.v2_activation_list(project_id):
+                    if activation.get("origin_id") == request_id:
+                        reconciled = {**previous, "accepted": True, "delivery": "accepted", "activation": activation}
+                        self.operator_store.complete_prompt(request_id, reconciled)
+                        return reconciled
+            return previous
+        self._authorized_project(project_id)
+        self._assert_execution_allowed(project_id)
+        if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 12000:
+            raise ValueError("instruction must contain 1 to 12,000 characters")
+        unknown = {"accepted": False, "delivery": "unknown", "project_id": project_id, "request_id": request_id}
+        try:
+            payload = self.v2_chief.mutate("v2_start_chief_turn", {
+                "project_id": project_id, "request_id": request_id, "instruction": instruction,
+            })
+            activation = payload.get("result", payload).get("activation", {})
+            response = {"accepted": True, "delivery": "accepted", "project_id": project_id,
+                        "request_id": request_id, "activation": activation}
+            session_id = activation.get("session_id") if isinstance(activation, dict) else None
+            if session_id:
+                self.operator_store.save_session("chief_engineer", project_id,
+                                                 str(self._authorized_project(project_id).get("directory")),
+                                                 str(activation.get("model") or "unknown"), session_id, now_value)
+            self.operator_store.save_request(request_id, "v2_start_chief_turn", body, response, now_value)
+            self.operator_store.audit("v2_start_chief_turn", project_id, session_id, request_id, "activation accepted", now_value)
+            return response
+        except RuntimeRejection:
+            raise
+        except RuntimeErrorState:
+            # A timeout may occur after the runtime has durably claimed the request.
+            self.operator_store.save_request(request_id, "v2_start_chief_turn", body, unknown, now_value)
+            return unknown
+
+    def v2_activation_list(self, project_id: str) -> list[dict[str, Any]]:
+        if self.v2_owner is None or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 activation records are not configured for this project")
+        result = self.v2_owner.rpc("v2_activation_list", {"project_id": project_id, "limit": 100}).get("result", {})
+        return result.get("activations", []) if isinstance(result, dict) else []
+
+    def v2_activation_stop(self, project_id: str, activation_id: str, request_id: str, now_value: str) -> dict[str, Any]:
+        if self.v2_owner is None or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 activation records are not configured for this project")
+        body = {"project_id": project_id, "activation_id": activation_id}
+        previous = self.operator_store.request(request_id, "v2_stop_activation", body, now_value)
+        if previous is not None:
+            return previous
+        activations = self.v2_activation_list(project_id)
+        if not any(item.get("activation_id") == activation_id for item in activations):
+            raise RuntimeRejection(404, "activation is not authorized for this project")
+        result = self.v2_owner.mutate("v2_stop_activation", {"activation_id": activation_id})
+        response = {"accepted": True, "activation": result.get("result", result).get("activation", {})}
+        self.operator_store.save_request(request_id, "v2_stop_activation", body, response, now_value)
+        return response
+
+    def v2_set_activation_enabled(self, project_id: str, enabled: bool, request_id: str, now_value: str) -> dict[str, Any]:
+        if self.v2_owner is None or project_id not in self.v2_projects:
+            raise RuntimeRejection(404, "V2 activation controls are not configured for this project")
+        body = {"project_id": project_id, "enabled": bool(enabled)}
+        previous = self.operator_store.request(request_id, "v2_set_activation_enabled", body, now_value)
+        if previous is not None:
+            return previous
+        result = self.v2_owner.mutate("v2_set_activation_enabled", body).get("result", {})
+        response = {"accepted": True, "project": result}
+        self.operator_store.save_request(request_id, "v2_set_activation_enabled", body, response, now_value)
+        return response
 
     def document(self, project_id: str, path: str, role: str, session_id: str) -> dict:
         project = self._authorized_project(project_id)
@@ -791,12 +869,18 @@ class DashboardState:
 
     def session_overview(self, project_id: str | None = None) -> dict[str, Any]:
         agents: list[dict[str, Any]] = []
-        for role, config in self.session_config.items():
-            if role.startswith("_"):
-                continue
+        try:
+            activations = self.v2_activation_list(project_id) if project_id and self.v2_owner else []
+        except RuntimeErrorState:
+            activations = []
+        configured_roles = {role for role in self.session_config if not role.startswith("_")}
+        roles = sorted(configured_roles | {str(item.get("role")) for item in activations if item.get("role")})
+        for role in roles:
+            config = self.session_config.get(role, {})
             item = {"role": role, "display_name": config.get("display_name", role),
                     "configured_model": config.get("model"), "endpoint": config.get("url"),
-                    "status": "not connected", "sessions": [], "current_session_id": config.get("session_id")}
+                    "status": "not connected", "sessions": [], "current_session_id": config.get("session_id"),
+                    "activations": [a for a in activations if a.get("role") == role]}
             client = self.session_clients.get(role)
             if client is None:
                 agents.append(item)
@@ -834,7 +918,8 @@ class DashboardState:
                 except RuntimeErrorState as exc:
                     item["model_inventory_error"] = str(exc)
             agents.append(item)
-        return {"agents": agents, "projects": self.authorized_projects(), "observed_at": now(), "source": "authorized OpenCode session APIs"}
+        return {"agents": agents, "activations": activations, "v2": bool(project_id in self.v2_projects if project_id else False),
+                "projects": self.authorized_projects(), "observed_at": now(), "source": "runtime activation and authorized OpenCode session APIs"}
 
     def jobs_events(self, project_id: str | None = None) -> dict[str, Any]:
         """Read the operational history without waiting for unrelated sources."""
@@ -1242,7 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         org_action = path.removeprefix("/api/organization/")
-        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1261,6 +1346,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("request body must be an object")
                 if org_action in V2_ACTIONS:
                     result = self._app().state.organization_action(org_action, body, request_id)
+                elif path == "/api/v2/chief-turn":
+                    result = self._app().state.v2_start_chief_turn(str(body.get("project_id", "")), str(body.get("instruction", "")), request_id, now())
+                elif path == "/api/v2/activation-stop":
+                    result = self._app().state.v2_activation_stop(str(body.get("project_id", "")), str(body.get("activation_id", "")), request_id, now())
+                elif path == "/api/v2/activation-enabled":
+                    result = self._app().state.v2_set_activation_enabled(str(body.get("project_id", "")), bool(body.get("enabled")), request_id, now())
                 elif path == "/api/projects/register":
                     result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now())
                 elif path == "/api/agents/stop":
@@ -1387,6 +1478,7 @@ def make_config() -> dict[str, Any]:
     session_config["_chief_projects"] = projects if isinstance(projects, list) else []
     session_config["_operator_db"] = os.getenv("DASHBOARD_OPERATOR_DB", "/home/nmc220/.local/state/agent-bridge-dashboard/operator.sqlite3")
     session_config["_v2_owner_token"] = os.getenv("DASHBOARD_V2_OWNER_TOKEN", "")
+    session_config["_v2_chief_token"] = os.getenv("DASHBOARD_V2_CHIEF_TOKEN", "")
     session_config["_v2_projects"] = [item.strip() for item in os.getenv("DASHBOARD_V2_PROJECTS", "").split(",") if item.strip()]
     session_config["_registration_root"] = os.getenv("DASHBOARD_REGISTRATION_ROOT", "")
     session_config["_bound_sessions_only"] = os.getenv("DASHBOARD_BOUND_SESSIONS_ONLY") == "1"
