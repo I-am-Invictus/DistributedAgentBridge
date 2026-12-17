@@ -242,7 +242,7 @@ async def serve(root, port, check):
 
         state = DashboardState("live", RuntimeClient(runtime_url, legacy), session_config={
             "_operator_db": str(root / "operator.sqlite3"), "_v2_projects": [PROJECT, EMPTY_PROJECT],
-            "_v2_owner_token": tokens["owner"], "_registration_root": str(root), "_bound_sessions_only": True,
+            "_v2_owner_token": tokens["owner"], "_v2_chief_token": tokens["chief"], "_registration_root": str(root), "_bound_sessions_only": True,
         })
         with DashboardServer((HOST, port), state, {**credentials, "mode": "live", "auth_disabled": False,
                                                    "secret": secrets.token_urlsafe(32), "token": secrets.token_urlsafe(32)}) as server:
