@@ -4,6 +4,8 @@ import urllib.error
 import urllib.request
 from http.client import HTTPConnection
 
+import pytest
+
 from agent_bridge_dashboard.app import DashboardServer, DashboardState, OpenCodeSessionClient, RuntimeErrorState, make_config, mock_data
 
 
@@ -46,6 +48,33 @@ def test_production_configuration_rejects_mock_mode(monkeypatch):
     monkeypatch.setenv("DASHBOARD_MODE", "mock")
     monkeypatch.setenv("DASHBOARD_PRODUCTION", "1")
     with __import__("pytest").raises(ValueError, match="production dashboard must run in live mode"):
+        make_config()
+
+
+def test_v2_chief_configuration_accepts_only_a_private_distinct_credential(monkeypatch, tmp_path):
+    monkeypatch.setenv("DASHBOARD_PRODUCTION", "1")
+    monkeypatch.setenv("DASHBOARD_MODE", "live")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "dashboard-password")
+    monkeypatch.setenv("DASHBOARD_V2_PROJECTS", "project")
+    monkeypatch.setenv("DASHBOARD_V2_OWNER_TOKEN", "owner-canary")
+    monkeypatch.delenv("DASHBOARD_V2_OWNER_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("DASHBOARD_V2_CHIEF_TOKEN", raising=False)
+    path = tmp_path / "chief.token"
+    path.write_text("chief-canary\n")
+    monkeypatch.setenv("DASHBOARD_V2_CHIEF_TOKEN_FILE", str(path))
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only regular file"):
+        make_config()
+    path.chmod(0o600)
+    config = make_config()["session_config"]
+    assert config["_v2_owner_token"] == "owner-canary"
+    assert config["_v2_chief_token"] == "chief-canary"
+    monkeypatch.setenv("DASHBOARD_V2_PROJECTS", "")
+    with pytest.raises(ValueError, match="requires explicit projects"):
+        make_config()
+    monkeypatch.setenv("DASHBOARD_V2_PROJECTS", "project")
+    path.write_text("owner-canary\n")
+    with pytest.raises(ValueError, match="must be distinct"):
         make_config()
 
 

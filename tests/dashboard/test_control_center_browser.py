@@ -140,15 +140,32 @@ def test_control_center_v2_acceptance_mutations_are_explicitly_opt_in():
         page.get_by_role("heading", name="Product Owner acceptance", exact=True).wait_for()
         form = page.locator("form[data-org-accept]").first
         form.wait_for(timeout=15000)
+        evidence_key = form.locator("xpath=ancestor::details[1]").get_attribute("data-preserve-key")
+        evidence = page.locator(f'details[data-preserve-key="{evidence_key}"]')
         acknowledge = form.get_by_role("button", name="Acknowledge evidence", exact=True)
         if acknowledge.count() and acknowledge.is_visible():
             acknowledge.click()
         form.locator('textarea[name="feedback"]').fill("Disposable fixture acceptance check.")
         page.wait_for_timeout(10500)
         assert form.locator('textarea[name="feedback"]').input_value() == "Disposable fixture acceptance check."
-        form.get_by_role("button", name="Accept exact revision", exact=True).click()
-        page.get_by_text("Prior decision accept", exact=True).last.wait_for()
-        form.wait_for(state="detached")
+        with page.expect_response(lambda response: response.url.endswith("/api/organization/accept")) as decision:
+            form.get_by_role("button", name="Accept exact revision", exact=True).click()
+        assert decision.value.ok
+        payload = decision.value.request.post_data_json
+        assert evidence_key == f'evidence:{payload["evidence_id"]}:{payload["evidence_revision"]}'
+        evidence.locator("form").wait_for(state="detached")
+        evidence.locator("summary").click()
+        assert not evidence.evaluate("el => el.open")
+        evidence.get_by_text("Decision: Accept", exact=True).wait_for(timeout=3000)
+
+        projection = page.request.get(f"{url}/api/organization", params={"project_id": PROJECT_ID, "section": "evidence"})
+        assert projection.ok
+        exact = next(row for row in projection.json()["items"]
+                     if row["evidence"]["evidence_id"] == payload["evidence_id"]
+                     and row["evidence"]["evidence_revision"] == payload["evidence_revision"])
+        assert exact["milestone"]["status"] == "accepted"
+        assert exact["decision"]["verdict"] == "accept"
+        assert exact["decision"]["feedback"] == "Disposable fixture acceptance check."
         page.screenshot(path=_screenshot_dir() / "acceptance-mutated.png", full_page=True)
         browser.close()
 

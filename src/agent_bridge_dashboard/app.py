@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -1412,6 +1413,27 @@ class DashboardServer(ThreadingHTTPServer):
         self.daemon_threads = True
 
 
+def _v2_token(variable: str) -> str:
+    value = os.getenv(variable, "")
+    path = os.getenv(f"{variable}_FILE")
+    if not path:
+        return value
+    if value:
+        raise ValueError(f"set only one of {variable} and {variable}_FILE")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError(f"{variable}_FILE must be an owner-only regular file")
+            raw = stream.read(4097)
+    except OSError:
+        raise ValueError(f"cannot read {variable}_FILE") from None
+    token = raw.rstrip(b"\n")
+    if len(raw) > 4096 or not token or any(not 33 <= char <= 126 for char in token):
+        raise ValueError(f"invalid credential in {variable}_FILE")
+    return token.decode("ascii")
+
+
 def make_config() -> dict[str, Any]:
     mode = os.getenv("DASHBOARD_MODE", "mock").lower()
     if mode not in {"mock", "live"}:
@@ -1477,9 +1499,14 @@ def make_config() -> dict[str, Any]:
         raise ValueError("chief engineer project configuration must be valid JSON") from exc
     session_config["_chief_projects"] = projects if isinstance(projects, list) else []
     session_config["_operator_db"] = os.getenv("DASHBOARD_OPERATOR_DB", "/home/nmc220/.local/state/agent-bridge-dashboard/operator.sqlite3")
-    session_config["_v2_owner_token"] = os.getenv("DASHBOARD_V2_OWNER_TOKEN", "")
-    session_config["_v2_chief_token"] = os.getenv("DASHBOARD_V2_CHIEF_TOKEN", "")
+    session_config["_v2_owner_token"] = _v2_token("DASHBOARD_V2_OWNER_TOKEN")
+    session_config["_v2_chief_token"] = _v2_token("DASHBOARD_V2_CHIEF_TOKEN")
     session_config["_v2_projects"] = [item.strip() for item in os.getenv("DASHBOARD_V2_PROJECTS", "").split(",") if item.strip()]
+    if session_config["_v2_chief_token"]:
+        if not session_config["_v2_projects"] or not session_config["_v2_owner_token"]:
+            raise ValueError("V2 Chief execution requires explicit projects and a separate owner credential")
+        if session_config["_v2_chief_token"] in {session_config["_v2_owner_token"], os.getenv("AGENT_BRIDGE_RUNTIME_TOKEN", ""), token, password}:
+            raise ValueError("V2 Chief credential must be distinct from other dashboard credentials")
     session_config["_registration_root"] = os.getenv("DASHBOARD_REGISTRATION_ROOT", "")
     session_config["_bound_sessions_only"] = os.getenv("DASHBOARD_BOUND_SESSIONS_ONLY") == "1"
     return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks), "deployment": deployment, "session_config": session_config}

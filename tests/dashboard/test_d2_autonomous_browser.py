@@ -64,13 +64,15 @@ def test_dashboard_drives_autonomous_workflow_without_intermediate_rpc():
         page.get_by_role("heading", name="Product Owner acceptance", exact=True).wait_for(timeout=30000)
         form = page.locator("form[data-org-accept]").first
         form.wait_for(timeout=30000)
+        evidence_key = form.locator("xpath=ancestor::details[1]").get_attribute("data-preserve-key")
+        evidence = page.locator(f'details[data-preserve-key="{evidence_key}"]')
         page.screenshot(path=screenshots / "awaiting-acceptance.png", full_page=True)
         acknowledge = form.get_by_role("button", name="Acknowledge evidence", exact=True)
         if acknowledge.is_visible():
             acknowledge.click()
         form.locator('textarea[name="feedback"]').fill("Reviewed exact delivery and runtime verification evidence.")
         form.get_by_role("button", name="Accept exact revision", exact=True).click()
-        page.get_by_text("Prior decision", exact=False).wait_for(timeout=30000)
+        evidence.locator("summary").get_by_text("Decision: Accept", exact=True).wait_for(timeout=30000)
         page.screenshot(path=screenshots / "accepted.png", full_page=True)
         mobile = browser.new_page(viewport={"width": 375, "height": 812}, is_mobile=True)
         mobile.goto(url + "/#projects", wait_until="domcontentloaded")
