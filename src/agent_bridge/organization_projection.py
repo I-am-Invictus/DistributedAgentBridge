@@ -135,7 +135,7 @@ def project_projection(org, principal, params):
                 else:
                     e = org._evidence(pid, row["evidence_id"], row["evidence_revision"])
                     r = conn.execute("SELECT * FROM engineering_responsibilities WHERE project_id=? AND evidence_id=? AND evidence_revision=? AND kind='acceptance' ORDER BY created_at DESC LIMIT 1", (pid, e.evidence_id, e.evidence_revision)).fetchone()
-                    d = conn.execute("SELECT * FROM milestone_acceptance_decisions WHERE project_id=? AND evidence_id=?", (pid, e.evidence_id)).fetchone()
+                    d = conn.execute("SELECT * FROM milestone_acceptance_decisions WHERE project_id=? AND evidence_id=? AND evidence_revision=?", (pid, e.evidence_id, e.evidence_revision)).fetchone()
                     item = {"evidence": e.model_dump(mode="json"), "package": org._package(pid, e.package_id, e.package_revision).model_dump(mode="json"),
                             "milestone": org._milestone(pid, e.milestone_id).model_dump(mode="json"), "responsibility": dict(r) if r else None,
                             "decision": {**dict(d), "reopen_task_ids": json.loads(d["reopen_task_ids"])} if d else None}

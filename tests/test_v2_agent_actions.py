@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ from agent_bridge.organization_agent_actions import (
     ActionError,
     EngineeringActionProcessor,
     ROLE_ACTIONS,
+    SubmitPayload,
     parse_action,
 )
 from agent_bridge.models import Project
@@ -123,3 +125,44 @@ def test_assignment_worktree_uses_exact_base_and_preserves_dirty_checkout(tmp_pa
     assert info.base == base
     assert git(info.path, "rev-parse", "HEAD") == base
     assert (repo / "operator.txt").read_text() == "uncommitted\n"
+
+
+def test_candidate_requires_recorded_base_and_regular_entries(tmp_path):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    base = commit(repo, "README", "base\n")
+    config = tmp_path / "workers.yaml"
+    config.write_text("workers: []\n")
+    service = BridgeService(str(tmp_path / "runtime.db"), str(config))
+    try:
+        # At this seam activation ownership and authorization have already been checked.
+        store = SimpleNamespace(connection=SimpleNamespace(execute=lambda sql, _: SimpleNamespace(
+            fetchone=lambda: (json.dumps(["result"]),) if "authorized_files" in sql else ("task",))),
+            get_worktree=service.store.get_worktree)
+        processor = EngineeringActionProcessor(SimpleNamespace(store=store, organization=SimpleNamespace(
+            _project=lambda _: SimpleNamespace(repo_path=str(repo)))))
+        activation = SimpleNamespace(responsibility_id="assignment-a", project_id="p")
+        manager = WorktreeManager(worktree_root=str(tmp_path / "workers"), store=service.store)
+        info = manager.create_for_assignment(str(repo), activation.responsibility_id, base)
+        working = Path(info.path)
+        valid = commit(working, "result", "valid\n")
+        wrong = commit(working, "result", "declares first candidate as base\n")
+
+        def check(candidate, parent):
+            processor._check_git(activation, SubmitPayload(responsibility_id=activation.responsibility_id,
+                                                           artifact_ref=f"git:{candidate}", git_base=parent,
+                                                           summary="fixture candidate"))
+
+        check(valid, base)
+        with pytest.raises(ActionError, match="recorded assignment repository and base"):
+            check(wrong, valid)
+        git(working, "switch", "--detach", base)
+        (working / "result").symlink_to("README")
+        git(working, "add", "--", "result")
+        git(working, "commit", "-qm", "symlink")
+        with pytest.raises(ActionError, match="unsupported Git entry modes"):
+            check(git(working, "rev-parse", "HEAD"), base)
+    finally:
+        service.store.close()

@@ -11,15 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import organization as org
+from .integration import IntegrationPrecheckError
 from .organization_activation import STATUS_COMPLETED
 from .runtime.identity import EngineeringPrincipal
 from .models import utc_now
+from .verified_git import VerifiedGit
 
 MAX_ACTION_CHARS = 6000
 MAX_ACTION_RESULT_CHARS = 12000
@@ -232,24 +234,16 @@ class EngineeringActionProcessor:
         repo = self.organization._project(activation.project_id).repo_path
         commit = payload.artifact_ref[4:]
         base = payload.git_base
-        if not base:
-            raise ActionError("implementation submissions require git_base")
-        def git(*args):
-            result = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=60)
-            if result.returncode:
-                raise ActionError("candidate commit is not available in the authorized repository")
-            return result.stdout.strip()
-        if git("cat-file", "-t", commit) != "commit" or git("cat-file", "-t", base) != "commit":
-            raise ActionError("candidate or base is not a commit")
-        if git("rev-list", "--parents", "-n1", commit).split() != [commit, base]:
-            raise ActionError("candidate must be one checked commit on the authorized base")
-        changed = git("diff", "--name-only", "-z", base, commit).split("\0")[:-1]
-        if not changed or any(path not in files for path in changed):
-            raise ActionError("candidate changes exceed authorized file scope")
-        for path in changed:
-            mode = git("ls-tree", "-r", commit, "--", path).split(None, 1)[0]
-            if mode in {"120000", "160000"}:
-                raise ActionError("symlink and submodule changes are not authorized")
+        assignment = self.store.get_worktree(activation.responsibility_id)
+        if (assignment is None or assignment.removed_at is not None or not base
+                or base != assignment.base or Path(assignment.repo_path).resolve() != Path(repo).resolve()):
+            raise ActionError("candidate does not match the recorded assignment repository and base")
+        try:
+            # Validate one exact commit on the assignment's base; landing independently
+            # revalidates its ancestry against the current authorized delivery target.
+            VerifiedGit(repo).validate_source(commit, base, base, files)
+        except IntegrationPrecheckError as exc:
+            raise ActionError(str(exc)) from exc
 
     def apply(self, activation_id: str, text: str) -> dict[str, Any]:
         try:

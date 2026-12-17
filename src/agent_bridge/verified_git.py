@@ -87,7 +87,16 @@ class VerifiedGit:
             raise IntegrationPrecheckError("source must have exactly the submitted base as parent, on target history", "artifact")
         if self.ancestor(source, target_tip):
             raise IntegrationPrecheckError("source already on target without this integration's evidence", "artifact")
-        return self._check_paths(base, source, files)
+        return self.check_candidate_paths(base, source, files)
+
+    def check_candidate_paths(self, base, candidate, files):
+        """Validate raw output modes without interpreting a changed path as a pathspec."""
+        changed = self._check_paths(base, candidate, files)
+        raw = self.run("diff", "--raw", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+                       "-z", base, candidate, "--").stdout.split(b"\0")[:-1]
+        if any(meta.split()[1] not in {b"000000", b"100644", b"100755"} for meta in raw[::2]):
+            raise IntegrationPrecheckError("candidate changes introduce unsupported Git entry modes", "artifact")
+        return changed
 
     def _require_commit(self, oid):
         out = self.run("cat-file", "-t", oid, allowed=(0, 128))
