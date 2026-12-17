@@ -1,5 +1,6 @@
 """Focused R5 event-derived handoff and restart-replay checks."""
 
+import asyncio
 from types import SimpleNamespace
 
 from agent_bridge.organization import Organization
@@ -59,4 +60,27 @@ def test_assignment_event_creates_one_replay_safe_communication(tmp_path):
     store.connection.commit()
     assert asyncio.run(coordinator.reconcile()) == 2
     assert store.connection.execute("SELECT count(*) FROM communications").fetchone()[0] == 1
+    store.close()
+
+
+def test_failed_continuation_keeps_event_cursor_for_recovery(tmp_path):
+    store = JobStore(tmp_path / "runtime.db")
+    principal = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+    organization = Organization(store, (principal,))
+    TaskStore(store).insert_project(Project(project_id="p", name="P", repo_path=str(tmp_path)))
+    service = SimpleNamespace(
+        store=store, organization=organization,
+        live=SimpleNamespace(_bindings={}),
+    )
+    coordinator = EngineeringHandoffCoordinator(service)
+    event_id = store.append_event(
+        kind="v2.action.processed", entity_type="activation", entity_id="activation-1",
+        project_id="p", payload={"action_id": "action-1", "status": "applied"},
+    )
+    coordinator._schedule_chief_continuation = lambda event: asyncio.sleep(0, result=False)
+    assert asyncio.run(coordinator.reconcile()) == 0
+    assert store.get_consumer_cursor(CONSUMER) == 0
+    coordinator._schedule_chief_continuation = lambda event: asyncio.sleep(0, result=True)
+    assert asyncio.run(coordinator.reconcile()) == 1
+    assert store.get_consumer_cursor(CONSUMER) == event_id
     store.close()

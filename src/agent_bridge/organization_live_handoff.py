@@ -59,7 +59,7 @@ class EngineeringHandoffCoordinator:
         project = self.organization._project(event.project_id)
         live = getattr(self.service, "live", None)
         if (live is not None and recipient_id not in getattr(live, "_bindings", {})
-                and not project.metadata.get("autonomous_integration")):
+                and (recipient.role != "product_owner" or not project.metadata.get("autonomous_integration"))):
             return
         if recipient.projects and event.project_id not in recipient.projects:
             return
@@ -114,7 +114,7 @@ class EngineeringHandoffCoordinator:
         project = self.organization._project(event.project_id)
         live = getattr(self.service, "live", None)
         if (live is not None and recipient_id not in getattr(live, "_bindings", {})
-                and not project.metadata.get("autonomous_integration")):
+                and (recipient.role != "product_owner" or not project.metadata.get("autonomous_integration"))):
             return
         content = json.dumps({
             "event": event.kind, "event_id": event.id, "entity_id": event.entity_id,
@@ -271,10 +271,10 @@ class EngineeringHandoffCoordinator:
         }, sort_keys=True, separators=(",", ":"))
         return principal, f"{action_id}:{kind}", instruction, responsibility_id, revision
 
-    async def _schedule_chief_continuation(self, event) -> None:
+    async def _schedule_chief_continuation(self, event) -> bool:
         continuation = self._chief_continuation(event)
         if continuation is None:
-            return
+            return True
         principal, origin_id, instruction = continuation
         try:
             await self.service.live._claim_and_dispatch(
@@ -285,14 +285,14 @@ class EngineeringHandoffCoordinator:
                 instruction=instruction,
             )
         except Exception:
-            # A failed continuation is observable in the activation ledger; do
-            # not retry it here or turn an invalid action into an inference loop.
             logger.exception("chief continuation could not be dispatched")
+            return False
+        return True
 
-    async def _schedule_action_continuation(self, event) -> None:
+    async def _schedule_action_continuation(self, event) -> bool:
         continuation = self._action_continuation(event)
         if continuation is None:
-            return
+            return True
         principal, origin_id, instruction, responsibility_id, revision = continuation
         try:
             binding, adapter = self.service.live._binding(principal.principal_id, principal.role)
@@ -309,6 +309,8 @@ class EngineeringHandoffCoordinator:
             )
         except Exception:
             logger.exception("responsibility continuation could not be dispatched")
+            return False
+        return True
 
     async def _auto_deliver(self, project_id: str, package_id: str, package_revision: int,
                             decision_id: str, milestone_id: str, chief_id: str) -> None:
@@ -368,6 +370,8 @@ class EngineeringHandoffCoordinator:
             integration_status = integration.status if hasattr(integration, "status") else integration["status"]
             if integration_status != "merged":
                 raise OrganizationConflict("automatic integration did not produce verified landing")
+        if not self.service.live.lease.owns():
+            raise OrganizationConflict("runtime lease was lost before automatic verification")
         target_tip = git.ref(target_ref)
         if not target_tip:
             raise OrganizationConflict("delivery target disappeared before verification")
@@ -405,8 +409,10 @@ class EngineeringHandoffCoordinator:
                     if event.kind in {"v2.deliverable.submitted", "v2.deliverable.reviewed",
                                       "v2.package.reviewed", "v2.integration.merged", "v2.milestone.verified"}:
                         self._decision_communication(event)
-                    await self._schedule_chief_continuation(event)
-                    await self._schedule_action_continuation(event)
+                    if not await self._schedule_chief_continuation(event):
+                        break
+                    if not await self._schedule_action_continuation(event):
+                        break
                     if event.kind == "v2.package.reviewed" and event.payload.get("verdict") == "approve":
                         await self._auto_deliver(
                             event.project_id, event.entity_id, event.payload["package_revision"],
