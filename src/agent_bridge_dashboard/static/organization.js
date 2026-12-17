@@ -12,14 +12,87 @@
   const detail = (name, value) => `<p><strong>${esc(name)}</strong> ${esc(value || "Not recorded")}</p>`;
   const doc = path => `<button type="button" class="secondary" data-org-document="${esc(path)}">Open ${esc(path)}</button>`;
   const list = (items, render = esc) => items?.length ? `<ul>${items.map(x => `<li>${render(x)}</li>`).join("")}</ul>` : empty("None recorded");
-  const statusClass = value => { const text = String(value || "").toLowerCase(); return text.includes("complete") || text === "accepted" || text === "healthy" ? "good" : text.includes("block") || text.includes("fail") || text.includes("suspend") ? "bad" : text.includes("wait") || text.includes("review") || text.includes("assigned") ? "warn" : ""; };
+  const statusClass = value => { const text = String(value || "").toLowerCase(); return /complete|^accepted$|^healthy$|^applied$/.test(text) ? "good" : /block|fail|suspend|reject/.test(text) ? "bad" : /wait|review|assigned|ambiguous|uncertain|stale/.test(text) ? "warn" : ""; };
   const pill = value => `<span class="pill ${statusClass(value)}">${label(value || "Not recorded")}</span>`;
-  const roleLabel = role => ({chief_engineer: "Chief Engineer", engineering_manager: "Engineering Manager", worker_a: "Worker A", worker_b: "Worker B"}[role] || label(role));
+  const roleLabel = role => ({chief_engineer: "Chief Engineer", engineering_manager: "Engineering Manager", worker_a: "Worker A", worker_b: "Worker B", worker: "Worker (slot not reported)"}[role] || String(role || "Role not recorded").replaceAll("_", " "));
   const responsibility = row => row.responsibility || row;
   const isOpen = row => ["assigned", "acknowledged"].includes(responsibility(row).state);
-  const taskStages = {READY: "Ready (not queued)", QUEUED: "Queued (not running)", PENDING_DEPS: "Waiting for dependencies", AWAITING_REVIEW: "Awaiting review", AWAITING_INTEGRATION: "Awaiting Git integration", COMPLETED: "Task complete; see integration evidence"};
+  const lanes = {todo: "To do", progress: "In progress", review: "In review", integration: "Integration", done: "Done", attention: "Blocked", closed: "Cancelled", unknown: "Unclassified"};
+  const taskStages = {
+    PENDING_DEPS: ["todo", "Waiting for dependencies", "Resolve the task's dependencies before work can start."],
+    READY: ["todo", "Ready (not queued)", "No execution is confirmed by this state."],
+    QUEUED: ["todo", "Queued (not running)", "Waiting for execution capacity."],
+    RUNNING: ["progress", "Work in progress", "Live execution is not confirmed by the task lifecycle."],
+    CHANGES_REQUESTED: ["progress", "Changes requested", "Review the feedback and submit a corrected deliverable."],
+    AWAITING_REVIEW: ["review", "Awaiting review", "Review the submitted deliverable; it is not accepted yet."],
+    AWAITING_INTEGRATION: ["integration", "Awaiting Git integration", "Manager review is not confirmation that Git landing succeeded."],
+    COMPLETED: ["done", "Task complete", "Task completion is not Product Owner acceptance."],
+    BLOCKED: ["attention", "Blocked", "Check the task's dependencies and assigned responsibility."],
+    FAILED_ATTEMPTS: ["attention", "Attempts exhausted", "Review the failed attempts before deciding whether to retry."],
+    ESCALATED: ["attention", "Escalated", "An engineering decision is needed before work proceeds."],
+    CANCELLED: ["closed", "Cancelled", "No further work is expected for this task."],
+  };
+  const taskStage = status => Object.hasOwn(taskStages, status) ? taskStages[status] : ["unknown", status || "State not recorded", "No work status can be inferred."];
+  const countText = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
   const sectionLink = (state, view, title) => link(state.project, view, title);
+  const activationLabels = {claimed: "Claimed; dispatch not confirmed", sending: "Dispatch in flight; live execution not confirmed", ambiguous: "Delivery uncertain", completed: "Activation completed", failed: "Activation failed", stopped: "Activation stopped", superseded: "Activation superseded", running: "Execution reported running", rejected: "Activation rejected"};
+  const activationLabel = a => Object.hasOwn(activationLabels, a?.status) ? activationLabels[a.status] : a?.status || "No activation observed";
+  const isActive = a => ["claimed", "sending", "ambiguous", "running"].includes(a.status);
+  const activationRole = (state, a) => state.agents?.find(agent => (agent.principal_id && agent.principal_id === a.principal_id) || agent.activations?.some(item => item.activation_id === a.activation_id))?.role || (["a", "b"].includes(a.worker_slot) ? `worker_${a.worker_slot}` : a.role);
+  const newestFirst = (a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) || String(b.activation_id || "").localeCompare(String(a.activation_id || ""));
+  const timestamp = value => value == null || value === "" ? NaN : new Date(value).getTime();
   let current;
+
+  function activationProblem(a) {
+    if (!a) return null;
+    const receipt = a.action_receipt;
+    let outcome = a.outcome;
+    if (typeof outcome === "string") {
+      try { outcome = JSON.parse(outcome); } catch (_) { /* Unstructured outcomes are available in diagnostics. */ }
+    }
+    if (["rejected", "failed"].includes(receipt?.status)) return {
+      title: receipt.status === "rejected" ? "Action rejected" : "Action failed",
+      message: receipt.error || outcome?.diagnostic,
+      next: "Check the receipt and current responsibility. Correct the cause and verify the latest state before retrying.",
+    };
+    if (["failed", "rejected", "ambiguous"].includes(a.status)) return {
+      title: activationLabel(a), message: outcome?.diagnostic,
+      next: a.status === "ambiguous" ? "Check the bound session and task evidence before sending again." : "Inspect the diagnostic and current work state before deciding whether to retry.",
+    };
+    return null;
+  }
+
+  function activationDetails(a, key) {
+    const receipt = a.action_receipt;
+    const block = (title, value) => value != null && value !== "" ? `<h4>${title}</h4><pre>${esc(typeof value === "string" ? value : JSON.stringify(value, null, 2))}</pre>` : "";
+    return `<details class="org-diagnostic" data-preserve-key="${esc(key)}"><summary>Activation diagnostics</summary>${detail("Activation", a.activation_id)}${detail("Runtime status", a.status)}${detail("Principal", a.principal_id)}${detail("Responsibility", a.responsibility_id)}${detail("Session", a.session_id)}${detail("Endpoint", a.endpoint_key)}${detail("Observed model", a.model)}${detail("Claimed", stamp(a.created_at))}${a.sent_at ? detail("Dispatch recorded", stamp(a.sent_at)) : ""}${a.completed_at ? detail("Ended", stamp(a.completed_at)) : ""}${detail("Action receipt", receipt ? [receipt.action_kind, receipt.status].filter(Boolean).join(" · ") : "Not recorded")}${block("Receipt error", receipt?.error)}${block("Receipt result", receipt?.result)}${block("Runtime outcome", a.outcome)}</details>`;
+  }
+
+  function activeElapsed(state, a) {
+    const end = timestamp(state.refreshedAt);
+    const start = timestamp(a?.sent_at || a?.created_at);
+    if (!a || !isActive(a) || !Number.isFinite(end - start) || end < start) return "";
+    const seconds = Math.floor((end - start) / 1000);
+    const duration = seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
+    return `${duration} since ${a.sent_at ? "dispatch" : "claim"} at last observation`;
+  }
+
+  function observeActivations(state, agents, agentError, {activations, refreshedAt} = {}) {
+    // On a failed read keep the last timestamp and records, not an empty fresh-looking snapshot.
+    if (!agentError || !state.activationIndex) {
+      const records = new Map();
+      for (const a of [...(agents || []).flatMap(agent => agent.activations || []), ...(activations || [])]) {
+        if (a?.activation_id) records.set(a.activation_id, {...records.get(a.activation_id), ...a});
+      }
+      Object.assign(state, {agents, refreshedAt, activationIndex: records, activations: [...records.values()].sort(newestFirst)});
+    }
+    state.agentError = agentError;
+  }
+
+  function freshnessText(state) {
+    const observed = Number.isFinite(timestamp(state.refreshedAt)) ? stamp(state.refreshedAt) : "";
+    return state.agentError ? `Execution observation stale${observed ? `; last read ${observed}` : " or unavailable"}.` : observed ? `Execution observed ${observed}` : "Execution observation time not reported.";
+  }
 
   async function request(path, options) {
     const response = await fetch(path, {cache: "no-store", credentials: "same-origin", ...options});
@@ -39,23 +112,72 @@
   function overview(state, rows) {
     const active = state.active?.milestone || state.active;
     const metadata = state.projectData?.metadata || {};
-    const evidence = state.evidence?.find(item => item.milestone?.milestone_id === active?.milestone_id && isOpen(item));
+    const id = active?.milestone_id;
+    const evidence = id && state.evidence?.find(item => item.milestone?.milestone_id === id && isOpen(item) && item.responsibility?.evidence_id === item.evidence?.evidence_id && item.responsibility?.evidence_revision === item.evidence?.evidence_revision);
     const pending = (state.responsibilities || []).filter(row => isOpen(row) && ["review", "acceptance"].includes(responsibility(row).kind));
-    const verified = evidence && Object.keys(evidence.evidence.submission_revisions || {}).length;
+    const tasks = state.overviewTaskMilestone === id ? state.tasks : undefined;
+    const counts = state.active?.task_counts || tasks?.reduce((result, {task}) => {
+      result[task.state] = (result[task.state] || 0) + 1;
+      return result;
+    }, Object.create(null));
+    const countsExact = Boolean(state.active?.task_counts || (tasks && !state.cursors.tasks && !state.staleSections.has("tasks")));
+    const totals = Object.fromEntries(Object.keys(lanes).map(key => [key, 0]));
+    for (const [status, count] of Object.entries(counts || {})) totals[taskStage(status)[0]] += count;
+    const total = Object.values(totals).reduce((sum, count) => sum + count, 0);
+    const priority = ["attention", "review", "integration", "progress", "todo"];
+    const work = (tasks || []).filter(({task}) => priority.includes(taskStage(task.state)[0])).sort((a, b) => priority.indexOf(taskStage(a.task.state)[0]) - priority.indexOf(taskStage(b.task.state)[0]));
+    const latest = new Map();
+    for (const a of state.activations) {
+      const key = a.responsibility_id ? `responsibility:${a.responsibility_id}` : `role:${activationRole(state, a) || a.principal_id || a.activation_id}`;
+      if (!latest.has(key)) latest.set(key, a);
+    }
+    const issues = [...latest.values()].filter(activationProblem);
+    const chief = state.activations.find(a => a.role === "chief_engineer" && !a.responsibility_id);
+    const instruction = state.activations.find(a => a.role === "chief_engineer" && !a.responsibility_id && a.instruction)?.instruction;
+    const noMilestone = rows.length ? "No milestone is currently active; see the roadmap." : !chief ? "No Chief instruction or milestone has been observed. Submit an objective to the Chief Engineer to start." : chief.status === "completed"
+      ? chief.action_receipt?.status === "rejected" ? "The Chief model finished, but its engineering action was rejected. No milestone was created. Review the failure before sending a correction."
+        : chief.action_receipt?.status === "applied" ? "An applied action was recorded, but no milestone is visible in this read. Check the roadmap and refresh status."
+        : "The Chief model finished without a recorded milestone creation. Review the turn before sending another instruction."
+      : activationProblem(chief) ? "The Chief turn did not produce a milestone. Review the failure before retrying." : isActive(chief) ? "The Chief instruction is in flight. No milestone has been recorded yet." : "The latest Chief turn did not result in a recorded milestone.";
+    const status = state.active?.display_status || active?.status;
+    const acceptanceProgress = evidence ? `${countText(Object.keys(evidence.evidence.submission_revisions || {}).length, "deliverable revision")} in the evidence awaiting Product Owner decision` : active?.status === "awaiting_operator_acceptance" ? "Product Owner decision pending; the bound evidence was not found in the records shown." : "Milestone has not reached Product Owner acceptance.";
+    const objective = `<div class="cc-heading-row"><h4>${esc(active?.title || "No active milestone")}</h4>${active ? pill(status) : ""}</div><p>${esc(active?.objective || noMilestone)}</p>${instruction ? `<details data-preserve-key="operator-objective"><summary>Latest Product Owner instruction</summary><div class="session-message-text">${esc(instruction)}</div></details>${!active ? `<p>${esc(instruction.split(/\n\s*\n/).slice(0, 2).join(" ").slice(0, 420))}</p>` : ""}` : ""}${state.active?.waiting_reason || metadata.execution_suspension_reason ? detail("Waiting", state.active?.waiting_reason || metadata.execution_suspension_reason) : ""}${state.active?.next_action && state.active.next_action !== "None" ? detail("Next action", state.active.next_action) : ""}${active ? `${detail("Acceptance", acceptanceProgress)}<div class="org-links">${link(state.project, "roadmap", "Milestone scope", id)} ${link(state.project, "acceptance", "Verification and acceptance", id)}</div>` : ""}<div class="org-links">${link(state.project, "sessions", chief ? "Inspect or send a Chief instruction" : "Submit objective", "chief_engineer")}</div>`;
+    const progress = !active ? empty("Select a milestone on the roadmap to inspect its work.") : `${counts ? `<p class="org-coverage">${countText(total, "task")} ${countsExact ? "in this milestone" : "loaded; total not confirmed"}</p><div class="org-totals">${Object.entries(lanes).filter(([key]) => totals[key] > 0 || ["todo", "progress", "review", "integration", "done"].includes(key)).map(([key, title]) => `<div><strong>${totals[key]}</strong><span>${title}</span></div>`).join("")}</div>` : empty("Milestone task counts not observed.")}${work.slice(0, 4).map(({task, next_action, waiting_reason}) => `<div class="cc-mini"><span><strong>${esc(task.title)}</strong><small>${esc(next_action && next_action !== "None" ? next_action : waiting_reason || taskStage(task.state)[2])}</small></span>${pill(taskStage(task.state)[1])}</div>`).join("")}${state.staleSections.has("tasks") ? '<p class="muted">Task details could not be refreshed.</p>' : work.length > 4 || state.cursors.tasks ? '<p class="muted">Work list is a preview; see the board for task details.</p>' : ""}<div class="org-links">${link(state.project, "tasks", "Open task board", id)}</div>`;
+    const reviewsPartial = state.cursors.responsibilities || state.staleSections.has("responsibilities") || state.primaryStale;
+    const reviewCount = state.responsibilities ? `<p class="org-coverage">${countText(pending.length, "open review or acceptance decision")}${reviewsPartial ? " in records shown; total not confirmed" : ""}</p>` : empty("Review records not observed.");
+    const attention = `${issues.length ? `<p class="org-coverage">Latest issues in the activation records shown${state.agentError ? " (stale)" : ""}</p>${issues.slice(0, 5).map(a => `<article class="org-issue"><strong>${esc(roleLabel(activationRole(state, a)))}</strong>${problemSummary(a)}${activationDetails(a, `attention:${a.activation_id}`)}</article>`).join("")}${issues.length > 5 ? '<p class="muted">More issues in activation history.</p>' : ""}` : ""}${metadata.execution_suspended ? empty("Dispatch is suspended. This does not confirm any in-flight activation stopped.") : ""}${reviewCount}${pending.slice(0, 5).map(item => { const r = responsibility(item); return `<div class="cc-mini"><span><strong>${link(state.project, r.kind === "acceptance" ? "acceptance" : "tasks", r.kind === "acceptance" ? "Product Owner decision" : "Deliverable review", r.milestone_id)}</strong><small>${esc(item.next_action || r.owner_id)}</small></span>${pill(r.state)}</div>`; }).join("")}${pending.length > 5 || reviewsPartial ? `<div class="org-links">${sectionLink(state, "organization", "See responsibilities")}</div>` : ""}`;
     const communications = (state.communications || []).slice(-3).reverse();
-    return `<div class="cc-columns">${panel("Current engineering objective", `<div class="cc-heading-row"><h4>${esc(active?.title || "No active milestone")}</h4>${active ? pill(state.active.display_status || active.status) : ""}</div><p>${esc(active?.objective || "No active milestone objective has been recorded.")}</p>${active || metadata.suspension_reason ? detail("Waiting", state.active?.waiting_reason || metadata.suspension_reason) : ""}${active ? detail("Next action", state.active?.next_action) : ""}${verified != null ? detail("Verification", `${verified} deliverable revisions in the current evidence; Product Owner acceptance pending`) : ""}`, "cc-objective")}${panel("Operator attention", `${pending.map(item => { const r = responsibility(item); return `<div class="cc-mini"><strong>${label(r.kind)}</strong><span>${esc(r.owner_id)} · ${label(r.state)}</span></div>`; }).join("") || empty(state.responsibilities ? "No open reviews in the records shown." : "Review records not observed.")}${state.cursors?.responsibilities ? '<p class="muted">Showing a bounded slice of responsibilities.</p>' : ""}${sectionLink(state, "acceptance", "Review acceptance evidence")}`)}</div>${agents(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
+    return `${panel("Current engineering objective", objective, "cc-objective")}<div class="cc-columns">${panel("Milestone work", progress)}${panel("Operator attention", attention)}</div>${agents(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
+  }
+
+  function problemSummary(activation) {
+    const problem = activationProblem(activation);
+    if (!problem) return "";
+    const message = typeof problem.message === "string" ? problem.message : problem.message ? JSON.stringify(problem.message) : "";
+    return `<div class="org-problem">${pill(problem.title)}${message ? `<p>${esc(message.length > 240 ? `${message.slice(0, 240)}…` : message)}</p>` : ""}<p><strong>Next:</strong> ${esc(problem.next)}</p></div>`;
   }
 
   function agents(state) {
-    const observedRoles = [...new Set([...roles, ...(state.agents || []).map(agent => agent.role)])];
-    return panel("Engineering team", `<div class="cc-team">${observedRoles.map(role => {
+    const observedRoles = [...new Set([...roles, ...(state.agents || []).map(agent => agent.role), ...state.activations.map(a => activationRole(state, a)).filter(Boolean)])];
+    return panel("Engineering team", `<p class="org-coverage">${esc(freshnessText(state))}</p><div class="cc-team">${observedRoles.map(role => {
       const agent = state.agents?.find(item => item.role === role);
-      const activation = agent?.activations?.[0] || (state.activations || []).filter(item => item.role === role).sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+      const associated = new Set((agent?.activations || []).map(a => a.activation_id));
+      const records = state.activations.filter(a => associated.has(a.activation_id) || activationRole(state, a) === role);
+      const active = records.filter(isActive);
+      const activation = active[0] || records[0];
+      const issue = [records[0], activation].find(activationProblem);
       const principals = agent?.principal_id ? [agent.principal_id] : (state.principals || []).filter(p => p.role === role && !role.startsWith("worker")).map(p => p.principal_id);
       const rows = (state.responsibilities || []).filter(row => isOpen(row) && principals.includes(responsibility(row).owner_id));
-      const queuesKnown = principals.length && state.responsibilities && !state.cursors?.responsibilities;
+      const queuesKnown = principals.length && state.responsibilities && !state.cursors.responsibilities && !state.staleSections.has("responsibilities") && !state.primaryStale && (agent?.principal_id || (!state.cursors.principals && !state.staleSections.has("principals")));
+      const work = rows.find(row => responsibility(row).responsibility_id && responsibility(row).responsibility_id === activation?.responsibility_id) || rows.find(row => row.activation?.activation_id && row.activation?.activation_id === activation?.activation_id) || rows.find(row => responsibility(row).state === "acknowledged") || rows[0];
+      const r = work && responsibility(work);
       const endpoint = [agent?.endpoint_key || activation?.endpoint_key, agent?.inference_host].filter(Boolean).join(" · ");
-      return `<button class="cc-role" type="button" data-role-open="${esc(role)}"><span class="cc-role-title"><strong>${esc(role === "worker" ? "Worker (slot not reported)" : roleLabel(role))}</strong><span aria-hidden="true">↗</span></span><small>Configured model: ${esc(agent?.configured_model || "not reported")}</small>${activation?.model ? `<small>Observed model: ${esc(activation.model)}</small>` : ""}<span>${esc(state.agentError ? "Observation stale" : endpoint || "Execution endpoint not reported")}</span><small>Execution: ${esc(activation?.status || agent?.status || "not observed")}</small><small>${activation?.activation_id ? `Activation ${esc(activation.activation_id)} · ${activation.session_id ? `session ${esc(activation.session_id)}` : "session ID not recorded"}` : "No activation observed"}</small>${rows[0] ? `<small>${label(responsibility(rows[0]).kind)} · ${esc(responsibility(rows[0]).owner_id)}</small>` : ""}<small>${queuesKnown ? `${rows.filter(row => responsibility(row).state === "acknowledged").length} acknowledged · ${rows.filter(row => responsibility(row).state === "assigned").length} assigned · ${rows.filter(row => responsibility(row).kind === "review").length} open reviews` : role.startsWith("worker") && !principals.length ? "Worker principal mapping not reported" : "Queue totals not observed"}</small></button>`;
+      const elapsed = activeElapsed(state, activation);
+      const queue = `${rows.filter(row => responsibility(row).state === "acknowledged").length} acknowledged · ${rows.filter(row => responsibility(row).state === "assigned").length} assigned · ${rows.filter(row => ["review", "acceptance"].includes(responsibility(row).kind)).length} open reviews`;
+      const subject = (r?.task_id && state.taskTitles?.get(r.task_id)) || (r?.milestone_id && state.milestones?.get(r.milestone_id));
+      const objective = {planning: "Plan and delegate milestone work", work: "Implement and submit the deliverable", review: "Review the submitted deliverable", consolidation: "Consolidate accepted deliverables", package_review: "Review the consolidated package"};
+      const workText = r ? `${objective[r.kind] || label(r.kind)}${subject ? `: ${subject}` : ""}` : activation?.instruction ? activation.instruction.split(/\n+/).find(line => line.trim())?.slice(0, 160) : queuesKnown ? "Idle: no open assignment" : "No linked open responsibility in records shown";
+      return `<article class="org-role-card${issue ? " org-role-issue" : ""}"><button class="cc-role" type="button" data-role-open="${esc(role)}"><span class="cc-role-title"><strong>${esc(roleLabel(role))}</strong><span aria-hidden="true">↗</span></span><span>${esc(workText)}</span>${work?.next_action ? `<small>Next: ${esc(work.next_action)}</small>` : ""}<small>${queuesKnown ? queue : role.startsWith("worker") && !principals.length ? "Worker principal mapping not reported" : principals.length && state.responsibilities ? `${queue} in records shown; totals not confirmed` : "Queue totals not observed"}</small><small>${state.agentError ? "Last known: " : ""}${esc(activationLabel(activation))}${active.length > 1 ? ` · ${active.length} active records shown` : ""}</small>${elapsed ? `<small>${esc(elapsed)}</small>` : ""}</button>${issue ? problemSummary(issue) : ""}<details class="org-diagnostic" data-preserve-key="role:${esc(role)}"><summary>Role details</summary>${detail("Configured model", agent?.configured_model)}${detail("Configured endpoint / host", endpoint)}${detail("Mapped principals", principals.join(", "))}${[...new Set([activation, issue].filter(Boolean))].map(a => activationDetails(a, `role-activation:${role}:${a.activation_id}`)).join("") || empty("No activation details observed.")}</details></article>`;
     }).join("")}</div>`);
   }
 
@@ -68,19 +190,29 @@
   }
 
   function taskCards(state, rows) {
-    return panel("Tasks & deliverables", rows.length ? rows.map(row => {
-      const {task, responsibility: assigned, activation, submissions, decisions, integrations} = row;
-      const stage = taskStages[task.state] || task.state;
-      return `<details class="cc-row org-record" data-preserve-key="task:${esc(task.task_id)}"><summary><strong>${esc(task.title)}</strong> ${pill(stage)}</summary><div class="cc-stack">
+    const grouped = Object.fromEntries(Object.keys(lanes).map(key => [key, []]));
+    for (const row of rows) {
+      const {task, responsibility: assigned, submissions, decisions, integrations} = row;
+      const activation = state.activationIndex.get(row.activation?.activation_id) || row.activation;
+      const problem = activationProblem(activation);
+      const [lane, stage, explanation] = taskStage(task.state);
+      const next = row.next_action && row.next_action !== "None" ? row.next_action : "";
+      const milestone = state.milestones?.get(task.milestone_id) || task.milestone_id;
+      const owner = assigned?.owner_id || submissions?.[0]?.worker_id;
+      const role = state.agents?.find(a => owner && a.principal_id === owner)?.role || assigned?.owner_role || (owner ? "worker" : "");
+      grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(stage)} · ${esc(role ? roleLabel(role) : "Unassigned")}</small><small>${esc(row.waiting_reason || explanation)}</small>${row.waiting_reason && lane !== "todo" ? `<small>${esc(explanation)}</small>` : ""}${next && !problem ? `<small>Next: ${esc(next)}</small>` : ""}${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
         ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
-        ${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}${detail("Runtime activation", activation ? `${activation.status} (${activation.activation_id})` : "Not observed")}
-        ${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}
+        ${detail("Task lifecycle", task.state)}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
+        ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : detail("Runtime activation", "Not observed")}
+        ${detail("Waiting", row.waiting_reason)}${detail("Next action", next)}
         <h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}
         <h4>Submissions</h4>${list(submissions, s => `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`)}
         <h4>Manager decisions</h4>${list(decisions, d => `${label(d.verdict)}: ${esc(d.feedback)} <small>${esc(d.submission_id)}</small>`)}
         <h4>Git integration</h4>${list(integrations, i => `${pill(i.status)} <small>${esc(i.integration_id)} · submission ${esc(i.submission_id)}</small>${i.merged_commit && i.status === "merged" ? detail("Landed commit", i.merged_commit) : i.candidate_commit ? detail("Candidate commit (not confirmed landed)", i.candidate_commit) : ""}`)}
-        <p>${link(state.project, "acceptance", "Milestone verification and Product Owner acceptance", task.milestone_id)}</p></div></details>`;
-    }).join("") : empty("No milestone tasks recorded."));
+        <p>${link(state.project, "acceptance", "Milestone verification and Product Owner acceptance", task.milestone_id)}</p></div></details>`);
+    }
+    const coverage = `${countText(rows.length, "task")} ${state.cursor ? "loaded; more available" : "in scope"}`;
+    return panel("Tasks & deliverables", `<div class="org-links"><span class="org-coverage">${coverage}${state.primaryStale ? " (last read)" : ""}</span>${state.milestone ? `${esc(state.milestones?.get(state.milestone) || state.milestone)} · ${sectionLink(state, "tasks", "Show all milestones")}` : ""}</div>${state.agentError ? `<p class="org-coverage">${esc(freshnessText(state))}</p>` : ""}${rows.length ? `<div class="org-board" role="region" aria-label="Task Kanban" tabindex="0">${Object.entries(lanes).filter(([key]) => !["closed", "unknown"].includes(key) || grouped[key].length).map(([key, title]) => `<section class="org-lane" data-lane="${key}" aria-label="${title}"><h4>${title} <span class="org-count">${grouped[key].length}${state.cursor ? " loaded" : ""}</span></h4>${grouped[key].join("") || empty(state.cursor ? "None loaded" : "No tasks")}</section>`).join("")}</div>` : empty("No milestone tasks recorded.")}`);
   }
 
   function activity(state, rows) {
@@ -124,13 +256,23 @@
     if (!force && html === state.lastHtml) return;
     const open = new Map([...state.body.querySelectorAll("details[data-preserve-key]")].map(item => [item.dataset.preserveKey, item.open]));
     const focused = document.activeElement;
-    const filter = ["data-org-activity-role", "data-org-activity-milestone"].find(name => focused?.hasAttribute(name));
+    const focusAttrs = ["data-org-activity-role", "data-org-activity-milestone", "data-org-more", "data-role-open", "data-org-document", "href"];
+    const focusAttr = focusAttrs.find(name => focused?.hasAttribute(name));
+    const focusRecord = focused?.closest("details[data-preserve-key]")?.dataset.preserveKey;
+    const hadFocus = state.body.contains(focused);
+    const boardScroll = state.body.querySelector(".org-board")?.scrollLeft;
     state.body.innerHTML = html;
     state.lastHtml = html;
     // Bind the visible controls to the exact response that rendered them.
     state.body.querySelectorAll("form[data-org-accept]").forEach(form => { form._evidenceRow = rows[Number(form.dataset.orgAccept)]; });
     state.body.querySelectorAll("details[data-preserve-key]").forEach(item => { if (open.has(item.dataset.preserveKey)) item.open = open.get(item.dataset.preserveKey); else if (item.querySelector("form[data-org-accept]")) item.open = true; });
-    if (filter) state.body.querySelector(`[${filter}]`)?.focus({preventScroll: true});
+    const board = state.body.querySelector(".org-board");
+    if (board && boardScroll != null) board.scrollLeft = boardScroll;
+    if (hadFocus) {
+      const record = focusRecord ? [...state.body.querySelectorAll("details[data-preserve-key]")].find(item => item.dataset.preserveKey === focusRecord) : state.body;
+      const target = focusAttr ? [...(record?.querySelectorAll(`[${focusAttr}]`) || [])].find(item => item.getAttribute(focusAttr) === focused.getAttribute(focusAttr)) : focused.matches("summary") ? record?.querySelector(":scope > summary") : focused.matches(".org-board") ? board : null;
+      (target || (focused.hasAttribute("data-org-more") ? board : null))?.focus({preventScroll: true});
+    }
   }
 
   async function load(state, append = false) {
@@ -153,34 +295,61 @@
     try {
       const section = sections[state.view];
       const extra = ({overview: ["principals", "responsibilities", "communications", "evidence"], organization: ["principals", "roadmap"], activity: ["principals", "roadmap"], tasks: ["roadmap"], roadmap: ["evidence"]}[state.view] || []);
-      const supplementary = Promise.allSettled(extra.map(name => projectSection(state, name)));
-      let data = await projectSection(state, section, append ? state.cursor : "", state.milestone);
+      const supplementary = extra.map(name => projectSection(state, name));
+      // Attach rejection handlers before awaiting the primary projection.
+      const related = Promise.allSettled(supplementary);
+      const pages = state.pages + (append && state.cursor ? 1 : 0);
+      let data = await projectSection(state, section, "", state.milestone);
       const primary = data;
-      let rows = append ? [...state.rows, ...data.items] : [...data.items];
-      if (append) state.pages++;
-      else for (let page = 1; page < state.pages && data.next_cursor && valid(state); page++) {
+      const rows = [...data.items];
+      for (let page = 1; page < pages && data.next_cursor && valid(state); page++) {
         data = await projectSection(state, section, data.next_cursor, state.milestone);
         rows.push(...data.items);
       }
-      const extras = await supplementary;
+      const taskMilestone = state.view === "overview" && (primary.active_milestone?.milestone || primary.active_milestone)?.milestone_id;
+      const scopedTasks = taskMilestone ? Promise.allSettled([projectSection(state, "tasks", "", taskMilestone)]) : [];
+      const [extras, [taskResult]] = await Promise.all([related, scopedTasks]);
       if (!valid(state)) return;
+      state.primaryStale = false;
       state.projectData = primary.project;
       state.active = primary.active_milestone;
       state.rows = rows;
+      state.pages = pages;
       state.cursor = data.next_cursor;
       if (section === "responsibilities") { state.responsibilities = rows; state.cursors.responsibilities = data.next_cursor; }
       if (section === "roadmap") state.milestones = new Map(rows.map(row => [row.milestone.milestone_id, row.milestone.title]));
       extras.forEach((item, index) => {
-        if (item.status !== "fulfilled") return;
         const name = extra[index];
+        if (item.status !== "fulfilled") { state.staleSections.add(name); return; }
+        state.staleSections.delete(name);
         state.cursors[name] = item.value.next_cursor;
         if (name === "roadmap") state.milestones = new Map(item.value.items.map(row => [row.milestone.milestone_id, row.milestone.title]));
         else state[name] = item.value.items;
       });
+      if (state.view === "overview") {
+        if (state.overviewTaskMilestone !== taskMilestone) {
+          state.tasks = undefined;
+          state.cursors.tasks = undefined;
+          state.taskTitles = undefined;
+        }
+        state.overviewTaskMilestone = taskMilestone;
+        if (taskResult?.status === "fulfilled") {
+          state.tasks = taskResult.value.items;
+          state.cursors.tasks = taskResult.value.next_cursor;
+          state.taskTitles = new Map(state.tasks.map(({task}) => [task.task_id, task.title]));
+        }
+        if (taskResult?.status === "rejected") state.staleSections.add("tasks");
+        else state.staleSections.delete("tasks");
+      }
       window.controlCenter?.observeProject(primary.project);
       draw(state);
-      state.status.textContent = extras.some(item => item.status === "rejected") ? "Some related records are unavailable; earlier observations are retained." : "";
-    } catch (error) { if (valid(state)) state.status.textContent = `Engineering records unavailable: ${error.message}`; }
+      state.status.textContent = state.staleSections.size ? "Some related records could not be refreshed. Any earlier observations shown are stale." : "";
+    } catch (error) {
+      if (!valid(state)) return;
+      state.primaryStale = true;
+      if (state.projectData) draw(state);
+      state.status.textContent = state.projectData ? `Engineering records are stale: ${error.message}. Showing the last successful read.` : `Engineering records unavailable: ${error.message}`;
+    }
   }
 
   async function action(state, name, payload) {
@@ -191,10 +360,15 @@
   window.organizationView = {
     supports: view => Boolean(sections[view]), openDocument: (...args) => window.controlCenterDocuments.openDocument(...args),
     refresh(root) { if (current?.root === root) load(current); },
-    mount(root, project, view, milestone, agents, agentError = "") {
-      if (current?.root === root) { Object.assign(current, {agents, agentError}); if (current.projectData && ["overview", "organization"].includes(view)) draw(current); return; }
+    mount(root, project, view, milestone, agents, agentError = "", observation = {}) {
+      if (current?.root === root) {
+        observeActivations(current, agents, agentError, observation);
+        if (current.projectData && ["overview", "organization", "tasks"].includes(view)) draw(current);
+        return;
+      }
       root.innerHTML = '<p class="cc-notice" role="status" data-org-status></p><div data-org-body></div>';
-      const state = current = {root, project, view, milestone, agents, agentError, hash: location.hash, rows: [], pages: 1, cursors: {}, pending: new Map(), body: root.querySelector("[data-org-body]"), status: root.querySelector("[data-org-status]")};
+      const state = current = {root, project, view, milestone, hash: location.hash, rows: [], pages: 1, cursors: {}, staleSections: new Set(), pending: new Map(), body: root.querySelector("[data-org-body]"), status: root.querySelector("[data-org-status]")};
+      observeActivations(state, agents, agentError, observation);
       root.addEventListener("change", event => { if (event.target.matches("[data-org-activity-role]")) { state.activityRole = event.target.value; draw(state); } if (event.target.matches("[data-org-activity-milestone]")) { state.activityMilestone = event.target.value; draw(state); } });
       root.addEventListener("input", event => event.target.closest("form[data-org-accept]")?.setAttribute("data-dirty", ""));
       root.addEventListener("click", event => { const target = event.target.closest("button"); if (target?.matches("[data-org-more]")) load(state, true); if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument); });

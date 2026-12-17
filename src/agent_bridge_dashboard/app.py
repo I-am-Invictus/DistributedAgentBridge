@@ -500,7 +500,9 @@ class DashboardState:
                         self.operator_store.complete_prompt(request_id, reconciled)
                         return reconciled
             return previous
-        self._authorized_project(project_id)
+        # In scoped mode the runtime authorizes the project; its repository is private.
+        if not self.session_config.get("_v2_scoped"):
+            self._authorized_project(project_id)
         self._assert_execution_allowed(project_id)
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 12000:
             raise ValueError("instruction must contain 1 to 12,000 characters")

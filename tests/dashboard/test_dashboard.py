@@ -315,6 +315,70 @@ def test_v2_chief_turn_uses_server_bound_runtime_principal(tmp_path, monkeypatch
     assert state.operator_store.sessions_for_project("project", "chief_engineer") == set()
 
 
+def test_scoped_chief_turn_http_does_not_stat_runtime_repository(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from agent_bridge_dashboard.app import RuntimeClient
+
+    repo = tmp_path / "runtime-private" / "repo"
+    original_stat = Path.stat
+
+    def confined_stat(path, *args, **kwargs):
+        if path == repo:
+            raise PermissionError(13, "Permission denied", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", confined_stat)
+    state = DashboardState("live", RuntimeClient("http://runtime", ""), session_config={
+        "_v2_projects": ["project"], "_v2_scoped": True,
+        "_v2_owner_token": "owner-token", "_v2_chief_token": "chief-token",
+    })
+    calls = []
+
+    def owner_rpc(op, params=None):
+        if op == "v2_visible_projects":
+            return {"result": {"projects": [{"project_id": "project", "repo_path": str(repo)}]}}
+        assert (op, params["project_id"]) == ("v2_project_projection", "project")
+        return {"result": {"project": {"metadata": {}}}}
+
+    def chief_mutate(op, params):
+        calls.append((state.v2_chief.token, op, params))
+        return {"result": {"activation": {"activation_id": "act-1"}}}
+
+    monkeypatch.setattr(state.v2_owner, "rpc", owner_rpc)
+    monkeypatch.setattr(state.v2_chief, "mutate", chief_mutate)
+    config = {"mode": "live", "username": "operator", "password": "secret", "token": "",
+              "secret": "test-secret", "auth_disabled": False}
+    with DashboardServer(("127.0.0.1", 0), state, config) as instance:
+        thread = threading.Thread(target=instance.serve_forever, daemon=True)
+        thread.start()
+        client = HTTPConnection("127.0.0.1", instance.server_port, timeout=3)
+        try:
+            client.request("POST", "/api/login", json.dumps({"username": "operator", "password": "secret"}))
+            login = client.getresponse()
+            assert login.status == 200
+            cookie = login.getheader("Set-Cookie").split(";", 1)[0]
+            login.read()
+            client.request("GET", "/api/session-mutation-token", headers={"Cookie": cookie})
+            token = json.loads(client.getresponse().read())["csrf_token"]
+            body = {"project_id": "project", "instruction": "Disposable test instruction"}
+            client.request("POST", "/api/v2/chief-turn", json.dumps(body), {
+                "Cookie": cookie, "X-CSRF-Token": token, "Idempotency-Key": "request-1",
+                "Origin": f"http://127.0.0.1:{instance.server_port}", "Content-Type": "application/json",
+            })
+            response = client.getresponse()
+            assert response.status == 200
+            payload = json.loads(response.read())
+            assert payload["accepted"] is True
+            assert payload["activation"]["activation_id"] == "act-1"
+            assert calls == [("chief-token", "v2_start_chief_turn", {**body, "request_id": "request-1"})]
+        finally:
+            client.close()
+            instance.shutdown()
+            thread.join()
+
+
 def test_scoped_snapshot_routes_health_and_projects_through_owner_client_only(monkeypatch):
     from agent_bridge_dashboard.app import RuntimeClient
 

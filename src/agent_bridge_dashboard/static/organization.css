@@ -106,6 +106,34 @@
 .cc-portfolio-actions { flex-wrap: wrap; }
 .cc-portfolio-actions button.primary { width: auto; }
 .org-document pre, .cc-workspace pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.org-coverage { color: var(--muted); font-size: 12px; }
+.org-totals { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 8px; }
+.org-totals > div { flex: 1 0 70px; display: grid; gap: 1px; padding: 6px 8px; background: var(--bg); border-radius: 6px; }
+.org-totals strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.org-totals span, .org-count { color: var(--muted); font-size: 11px; }
+.org-role-card { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; }
+.org-role-card > .cc-role { width: 100%; border: 0; }
+.org-role-card > :not(button) { margin: 8px 10px; }
+.org-role-issue { border-inline-start: 3px solid var(--danger); }
+.org-diagnostic { font-size: 12px; }
+.org-diagnostic > summary { color: var(--accent); cursor: pointer; padding-block: 3px; }
+.org-diagnostic .org-diagnostic { padding-inline-start: 8px; }
+.org-issue { border-inline-start: 3px solid var(--danger); background: var(--bg); padding: 8px 10px; margin-block: 7px; border-radius: 6px; }
+.org-issue > strong, .org-problem > .pill { display: inline-block; margin-block: 2px; }
+.org-problem p { font-size: 12px; }
+.org-board { display: grid; grid-auto-columns: minmax(175px, 1fr); grid-auto-flow: column; align-items: start; gap: 8px; overflow-x: auto; padding: 3px 3px 10px; scrollbar-width: thin; }
+.org-lane { min-width: 0; border: 1px solid var(--line); border-block-start: 3px solid var(--muted); border-radius: 7px; background: var(--bg); padding: 7px; }
+.org-lane[data-lane="progress"], .org-lane[data-lane="done"] { border-block-start-color: var(--accent); }
+.org-lane[data-lane="review"], .org-lane[data-lane="integration"] { border-block-start-color: var(--warning); }
+.org-lane[data-lane="attention"] { border-block-start-color: var(--danger); }
+.org-lane > h4 { display: flex; justify-content: space-between; align-items: baseline; gap: 5px; padding: 2px 2px 6px; font-size: 12px; }
+.org-count { flex: none; font-variant-numeric: tabular-nums; }
+.org-task { border: 1px solid var(--line); background: var(--panel); padding: 7px; border-radius: 6px; margin-bottom: 5px; }
+.org-task > summary { justify-content: flex-start; gap: 5px; }
+.org-task > summary small { margin-top: 3px; }
+.org-task > summary .pill { margin-top: 5px; }
+.org-task [data-org-document] { white-space: normal; text-align: start; }
+.org-task ul { padding-inline-start: 16px; }
 @media (max-width: 1150px) { .cc-team { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 900px) { .main { margin-left: 0; } }
 @media (max-width: 680px) {
@@ -115,4 +143,5 @@
   .cc-project-tabs a { padding-inline: 9px; }
   .cc-chat { height: max(440px, calc(100dvh - 215px)); }
   .cc-feed header { flex-wrap: wrap; }
+  .org-board { grid-auto-flow: row; grid-auto-columns: minmax(0, 1fr); }
 }

@@ -1,0 +1,131 @@
+"""Exercise the organization mount seam in Chromium without a runtime or model."""
+
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from playwright.sync_api import expect, sync_playwright
+
+STATIC = Path(__file__).resolve().parents[2] / "src/agent_bridge_dashboard/static"
+
+
+@pytest.fixture
+def workspace():
+    pages = {}
+    requests = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(service_workers="block", viewport={"width": 375, "height": 812})
+
+        def serve(route):
+            url = urlsplit(route.request.url)
+            if url.path == "/":
+                return route.fulfill(content_type="text/html", body='<main class="cc-workspace"><div id="root"></div></main>')
+            assert url.path == "/api/organization" and route.request.method == "GET"
+            query = parse_qs(url.query)
+            key = query["section"][0], query.get("after", [""])[0]
+            requests.append(query)
+            response = pages.get(key, {"items": [], "next_cursor": None})
+            if response is None:
+                return route.fulfill(status=503, json={"message": "Fixture unavailable"})
+            return route.fulfill(json={"project": {"project_id": "fixture"}, **response})
+
+        page.route("**/*", serve)
+        page.goto("http://organization.test/")
+        page.add_style_tag(path=STATIC / "app.css")
+        page.add_style_tag(path=STATIC / "organization.css")
+        page.add_script_tag(path=STATIC / "organization.js")
+        page.evaluate("""() => {
+            window.mount = (view, agents = [], error = '', observation = {}, milestone) =>
+                window.organizationView.mount(document.querySelector('#root'), 'fixture', view,
+                    milestone, agents, error, observation);
+        }""")
+        yield page, pages, requests
+        browser.close()
+
+
+def task(task_id, title, state, **fields):
+    return {"task": {"task_id": task_id, "title": title, "state": state, "milestone_id": "m"}, **fields}
+
+
+def test_kanban_counts_and_preserves_open_card_on_paging_and_refresh(workspace):
+    page, pages, _ = workspace
+    first = task("1", "Implement parser", "RUNNING", responsibility={
+        "owner_id": "worker-1", "kind": "work", "state": "acknowledged",
+    })
+    last = task("2", "Write tests", "AWAITING_INTEGRATION", integrations=[{
+        "status": "open", "candidate_commit": "candidate-sha",
+    }])
+    pages["tasks", ""] = {"items": [first], "next_cursor": "cursor"}
+    pages["tasks", "cursor"] = {"items": [last], "next_cursor": None}
+    page.evaluate("mount('tasks')")
+    expect(page.get_by_text("1 task loaded; more available")).to_be_visible()
+    running = page.get_by_role("region", name="In progress", exact=True)
+    expect(running).to_contain_text("Live execution is not confirmed")
+    summary = running.get_by_text("Implement parser", exact=True)
+    summary.click()
+    expect(running.get_by_text("Current responsibility", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Load more records").click()
+    expect(page.get_by_text("2 tasks in scope")).to_be_visible()
+    expect(running.get_by_text("Current responsibility", exact=True)).to_be_visible()
+    page.get_by_text("Write tests", exact=True).click()
+    expect(page.get_by_text("Candidate commit (not confirmed landed)")).to_be_visible()
+    assert page.locator("body").evaluate("el => el.scrollWidth") <= 375
+    page.set_viewport_size({"width": 1440, "height": 900})
+    assert page.locator("body").evaluate("el => el.scrollWidth") <= 1440
+
+    running.locator("summary").focus()
+    first["task"]["state"] = "AWAITING_REVIEW"
+    page.evaluate("organizationView.refresh(document.querySelector('#root'))")
+    review = page.get_by_role("region", name="In review", exact=True)
+    expect(review.get_by_text("Current responsibility", exact=True)).to_be_visible()
+    expect(review.locator("summary")).to_be_focused()
+
+
+def test_overview_uses_milestone_counts_and_shows_rejected_receipt_separately(workspace):
+    page, pages, requests = workspace
+    milestone = {"milestone_id": "m", "title": "Build a parser", "objective": "Parse the fixture", "status": "executing"}
+    pages["roadmap", ""] = {
+        "items": [{"milestone": milestone}], "next_cursor": None,
+        "active_milestone": {"milestone": milestone, "task_counts": {"COMPLETED": 20, "READY": 3}},
+    }
+    pages["tasks", ""] = {"items": [task("t", "Add validation", "READY")], "next_cursor": "more"}
+    pages["responsibilities", ""] = {"items": [{"responsibility": {
+        "responsibility_id": "r", "owner_id": "worker-1", "state": "acknowledged", "kind": "work", "task_id": "t",
+    }}], "next_cursor": None}
+    agents = [{"role": "worker_a", "principal_id": "worker-1", "configured_model": "local-configured"}]
+    observation = {"refreshedAt": "2026-12-17T12:02:07Z", "activations": [
+        {"activation_id": "rejected", "role": "chief_engineer", "status": "completed", "created_at": "2026-12-17T12:01:00Z",
+         "action_receipt": {"action_kind": "start_execution", "status": "rejected", "error": "Revision mismatch", "result": {"detail": "<not-markup>"}}},
+        {"activation_id": "in-flight", "role": "worker", "principal_id": "worker-1", "responsibility_id": "r",
+         "status": "sending", "created_at": "2026-12-17T11:59:00Z", "sent_at": "2026-12-17T12:00:00Z"},
+    ]}
+    page.evaluate("([agents, obs]) => mount('overview', agents, '', obs)", [agents, observation])
+    expect(page.get_by_text("23 tasks in this milestone", exact=True)).to_be_visible()
+    assert any(query["section"] == ["tasks"] and query["milestone_id"] == ["m"] for query in requests)
+    worker = page.get_by_role("button", name="Worker A", exact=False)
+    expect(worker).to_contain_text("1 acknowledged · 0 assigned · 0 open reviews")
+    expect(worker).to_contain_text("Add validation")
+    expect(worker).to_contain_text("2m 7s since dispatch at last observation")
+    issue = page.locator(".org-issue")
+    expect(issue).to_contain_text("Action rejected")
+    expect(issue).to_contain_text("Revision mismatch")
+    expect(issue).to_contain_text("verify the latest state before retrying")
+    issue.get_by_text("Activation diagnostics", exact=True).click()
+    expect(issue.get_by_text("<not-markup>", exact=False)).to_be_visible()
+    page.evaluate("mount('overview', [], 'offline', {activations: []})")
+    expect(page.get_by_text("Execution observation stale", exact=False)).to_be_visible()
+    expect(issue.get_by_text("<not-markup>", exact=False)).to_be_visible()
+    expect(worker).to_contain_text("2m 7s since dispatch at last observation")
+
+    pages["responsibilities", ""] = None
+    page.evaluate("organizationView.refresh(document.querySelector('#root'))")
+    expect(worker).to_contain_text("in records shown; totals not confirmed")
+    expect(page.get_by_text("23 tasks in this milestone", exact=True)).to_be_visible()
+
+    del pages["roadmap", ""]["active_milestone"]["task_counts"]
+    page.evaluate("organizationView.refresh(document.querySelector('#root'))")
+    expect(page.get_by_text("1 task loaded; total not confirmed", exact=True)).to_be_visible()
+    pages["tasks", ""]["next_cursor"] = None
+    page.evaluate("organizationView.refresh(document.querySelector('#root'))")
+    expect(page.get_by_text("1 task in this milestone", exact=True)).to_be_visible()

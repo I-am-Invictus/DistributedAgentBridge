@@ -141,7 +141,7 @@ def test_chief_turn_reconciles_only_confirmed_completion_on_poll(accepted, initi
         nonlocal activation
         assert route.request.post_data_json == {"project_id": PROJECT_ID, "instruction": instruction}
         activation = {"activation_id": "turn-1", "origin_id": route.request.headers["idempotency-key"],
-                      "project_id": PROJECT_ID, "role": "chief_engineer", "instruction": instruction, "status": initial}
+                      "project_id": PROJECT_ID, "role": "chief_engineer", "status": initial}
         route.fulfill(json={"accepted": accepted, "activation": activation})
 
     def overview(route):
@@ -167,7 +167,11 @@ def test_chief_turn_reconciles_only_confirmed_completion_on_poll(accepted, initi
                 box = page.locator("#project-conversation")
                 composer.fill(instruction)
                 send.click()
-                expect(status).to_contain_text(f"Chief activation {initial}. Draft retained")
+                expect(status).to_contain_text(f"Chief activation {initial}.")
+                delivered = accepted and initial == "sending"
+                expect(status).to_contain_text("Instruction delivered" if delivered else "Draft retained")
+                expect(composer).to_have_value("" if delivered else instruction)
+                box.get_by_text("Technical evidence", exact=True).click()
                 expect(box.get_by_text("Activation: turn-1", exact=False)).to_be_visible()
                 if edit is not None:
                     composer.fill("Interim edit")
@@ -177,17 +181,24 @@ def test_chief_turn_reconciles_only_confirmed_completion_on_poll(accepted, initi
                 if observed == "completed":
                     # The production wire format puts the versioned reply JSON inside outcome.result.
                     activation["outcome"] = {"result": r'{"version":1,"kind":"reply","payload":{"message":"Exact <reply>&\n  Indented second line."}}'}
+                    if not accepted:
+                        activation["instruction"] = instruction
+                if observed == "failed":
+                    activation["outcome"] = json.dumps({"diagnostic": "Model output token limit reached; narrow the objective."})
                 page.clock.run_for(12000)
                 expect(box.locator("section", has_text="Runtime activation").locator(".session-message-text")).to_contain_text(observed)
-                completed = accepted and initial == "sending" and observed == "completed"
-                expect(status).to_have_text(f"Chief activation {observed}." if completed else
-                                            f"Chief activation {observed}. Draft retained; check evidence before sending again.")
-                expected_draft = "" if completed and edit is None else (edit or instruction)
+                delivered = delivered or not accepted
+                if observed == "failed":
+                    expect(status).to_contain_text("Model output token limit reached; narrow the objective.")
+                else:
+                    expect(status).to_contain_text("No applied engineering action is recorded")
+                expect(status).to_contain_text("Instruction delivered" if delivered else "Draft retained")
+                expected_draft = "" if delivered and edit is None else (edit or instruction)
                 expect(composer).to_have_value(expected_draft)
                 expect(composer).to_be_focused()
                 if expected_draft:
                     assert composer.evaluate("el => [el.selectionStart, el.selectionEnd, el.selectionDirection]") == [2, 7, "backward"]
-                assert page.evaluate("key => localStorage.getItem(key) === null", f"ecc:prompt-uncertain:{PROJECT_ID}") == completed
+                assert page.evaluate("key => localStorage.getItem(key) === null", f"ecc:prompt-uncertain:{PROJECT_ID}") == delivered
                 if observed == "completed":
                     reply = box.locator("section", has_text="Recorded model reply").locator(".session-message-text")
                     expect(reply).to_be_visible()

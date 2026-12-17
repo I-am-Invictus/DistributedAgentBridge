@@ -145,9 +145,12 @@
       state.chiefConfigured = view.chief_turn_configured;
       state.activationError = view.activations_unavailable === true;
       state.rolesError = view.execution_roles_unavailable === true;
+      if (!state.activationError) state.activationRefresh = view.observed_at || new Date().toISOString();
       state.agentError = "";
       if (state.session) syncSession(state);
-      else window.organizationView.mount(state.body, state.id, state.view, state.filter, state.agents);
+      else window.organizationView.mount(state.body, state.id, state.view, state.filter, state.agents,
+        state.activationError ? "Activation history unavailable" : state.rolesError ? "Execution role configuration unavailable" : "",
+        {activations: state.activations, refreshedAt: state.activationRefresh});
     }).catch(error => {
       if (!mounted(state)) return;
       state.agentError = error.message;
@@ -326,13 +329,11 @@
       button.setAttribute("aria-pressed", String(selected));
     }
     s.at("[data-cc-session-title]").textContent = loadedSession?.title || item?.title || roleName(s.role);
-    const endpoint = s.activation?.endpoint_key || agent?.endpoint_key;
     s.at("[data-cc-session-model]").textContent = state.isolated
-      ? ["Isolated execution", endpoint || "Endpoint key not reported", agent?.endpoint_key === endpoint && agent?.inference_host,
-         `Configured: ${!state.rolesError && agent?.configured_model || "not reported"}`, `Observed: ${s.activation?.model || "not reported"}`].filter(Boolean).join(" | ")
+      ? "Runtime-recorded history; live model output is not streamed"
       : `${state.agentError ? "Endpoint observation stale" : endpointLabel(agent)} | Configured: ${agent?.configured_model || "not reported"} | Observed: ${loadedSession?.model || item?.model || "not reported"}`;
     const choices = state.isolated
-      ? [["", "No activation selected"], ...records.map(record => [record.activation_id, `${record.status || "unknown"} · ${record.session_id || "No session ID"} · ${record.activation_id}`])]
+      ? [["", "No activation selected"], ...records.map(record => [record.activation_id, `${record.created_at ? new Date(record.created_at).toLocaleString() : "Time not recorded"} · ${record.status || "unknown"}`])]
       : [["", "No session selected"], ...(agent?.sessions || []).map(session => [session.id, session.title || session.id])];
     if (s.selected && !choices.some(([id]) => id === s.selected)) choices.push([s.selected, loadedSession?.title || s.selected]);
     s.select.setAttribute("aria-label", state.isolated ? "Runtime activation history" : "Authorized session");
@@ -348,14 +349,18 @@
     send.disabled = Boolean(blocked || sending.has(state.id));
     s.at("[data-compose-policy]").textContent = blocked || "Starts a new runtime turn, not a reply to the selected session.";
     const pending = read(uncertaintyKey(state), null);
-    if (pending && !sending.has(state.id)) {
+    if (pending && !sending.has(state.id) && !state.agentError && !state.activationError) {
       const id = pending.id ?? pending;
       const activation = state.activations?.find(item => item.origin_id === id && (!pending.activationId || item.activation_id === pending.activationId));
       if (activation) {
-        const completed = !state.agentError && !state.activationError && pending.activationId
-          && activation.status === "completed" && finishChiefTurn(state, id);
-        s.at("[data-compose-status]").textContent = chiefTurnStatus(activation, completed);
+        const delivered = activation.instruction != null && !["ambiguous", "stopped"].includes(activation.status)
+          && finishChiefTurn(state, id);
+        if (delivered) s.deliveredActivation = activation.activation_id;
+        s.at("[data-compose-status]").textContent = chiefTurnStatus(activation, delivered);
       }
+    } else if (s.deliveredActivation && !sending.has(state.id) && !state.activationError && !state.agentError) {
+      const saved = state.activations?.find(item => item.activation_id === s.deliveredActivation);
+      if (saved) s.at("[data-compose-status]").textContent = chiefTurnStatus(saved, true);
     }
     if (state.isolated) { syncActivationHistory(state); return; }
     if (!s.messages.size) {
@@ -369,13 +374,36 @@
     if (state.project.metadata?.execution_suspended) return "Project execution is suspended.";
     if (state.project.metadata?.activation_enabled !== true) return "Activation is disabled for this project.";
     if (state.chiefConfigured !== true) return "Chief turn access is not configured or has not been observed.";
+    if (state.activations?.some(item => item.role === "chief_engineer" && !item.responsibility_id && ["claimed", "sending"].includes(item.status))) return "A Chief instruction is already in flight. Wait for its recorded outcome before starting another turn.";
     return "";
   }
 
   const activationSummary = activation => activation?.status
     ? `Chief activation ${activation.status}.`
     : "Chief activation status was not confirmed.";
-  const chiefTurnStatus = (activation, completed) => `${activationSummary(activation)}${completed ? "" : " Draft retained; check evidence before sending again."}`;
+  const activationDiagnostic = activation => {
+    let outcome = activation?.outcome;
+    if (typeof outcome === "string") {
+      try { outcome = JSON.parse(outcome); } catch (_) { return ""; }
+    }
+    return typeof outcome?.diagnostic === "string" ? outcome.diagnostic : "";
+  };
+  function actionSummary(activation) {
+    const receipt = activation?.action_receipt;
+    const kind = receipt?.action_kind?.replaceAll("_", " ");
+    if (receipt?.status === "rejected") return `Engineering action rejected${kind && kind !== "invalid" ? ` (${kind})` : ""}: ${receipt.error || "reason not recorded"}. No change was applied by this action. Review the evidence before sending a correction.`;
+    if (receipt?.status === "applied") return kind === "create milestone"
+      ? "Milestone created. Check Overview for planning and delegation."
+      : `Engineering action applied (${kind || "kind not reported"}). Check Overview for the next step.`;
+    return activation?.status === "completed" ? "Model execution completed. No applied engineering action is recorded for this turn." : "";
+  }
+
+  const chiefTurnStatus = (activation, delivered) => {
+    const diagnostic = activation?.status === "failed" ? activationDiagnostic(activation) : "";
+    const next = activation?.status === "sending" ? " Execution requested; waiting for recorded output." : activation?.status === "claimed" ? " Queued for execution." : "";
+    return [delivered ? "Instruction delivered." : "", activationSummary(activation), diagnostic, next.trim(),
+      actionSummary(activation), delivered ? "" : "Draft retained; check evidence before sending again."].filter(Boolean).join(" ");
+  };
 
   function finishChiefTurn(state, id) {
     const uncertainty = uncertaintyKey(state), pending = read(uncertainty, null);
@@ -439,13 +467,14 @@
       activation.responsibility_id && `Responsibility: ${activation.responsibility_id}`].filter(Boolean).join("\n");
     const following = nearLatest(s.box), top = s.box.scrollTop;
     const saved = scrolls.get(entryKey(state, s));
-    s.box.innerHTML = block("Runtime activation", summary)
-      + (s.role === "chief_engineer" ? block("Operator instruction", typeof activation.instruction === "string" && activation.instruction.trim() ? activation.instruction : "Instruction not recorded in the public activation.") : "")
-      + (reply ? block("Recorded model reply", reply) : "")
-      + (result != null ? block("Runtime result", result) : "")
-      + (output != null ? block("Runtime output", output) : "")
-      + (structured && outcome.diagnostic != null ? block("Runtime diagnostic", outcome.diagnostic) : "")
-      + (!reply && result == null && output == null && !(structured && outcome.diagnostic != null) ? block("Recorded output", "No reply or diagnostic recorded.") : "");
+    const previousDetails = s.box.querySelector("details")?.open && s.box.dataset.activationId === activation.activation_id;
+    s.box.dataset.activationId = activation.activation_id;
+    s.box.innerHTML = block("Execution state", activationSummary(activation))
+       + (structured && outcome.diagnostic != null ? block("Runtime diagnostic", outcome.diagnostic) : "")
+       + (s.role === "chief_engineer" ? block("Operator instruction", typeof activation.instruction === "string" && activation.instruction.trim() ? activation.instruction : "Instruction not recorded in the public activation.") : "")
+       + (reply ? block("Recorded model reply", reply) : "")
+       + (actionSummary(activation) ? block("Engineering action", actionSummary(activation)) : "")
+       + `<details ${previousDetails ? "open" : ""}><summary>Technical evidence</summary>${block("Runtime activation", summary)}${result != null ? block("Runtime result", result) : ""}${output != null ? block("Runtime output", output) : ""}</details>`;
     s.box.scrollTop = s.loaded ? (following ? s.box.scrollHeight : top) : saved?.top || 0;
     s.loaded = true;
   }
@@ -550,17 +579,16 @@
       if (read(uncertainty, null) !== id) throw new Error("Storage unavailable");
     } catch (_) { status.textContent = "Browser storage is needed to track delivery uncertainty."; return; }
     sending.add(state.id);
+    s.deliveredActivation = null;
     syncSession(state);
     status.textContent = "Requesting a Chief turn...";
     try {
       const result = await mutate("v2/chief-turn", {project_id: state.id, instruction: text}, id);
       const activation = result.activation;
-      const completed = result.accepted === true && activation?.status === "completed" && finishChiefTurn(state, id);
-      // Only an acknowledged in-flight activation can resolve uncertainty by polling.
-      if (result.accepted === true && activation?.activation_id && ["claimed", "sending"].includes(activation.status) && read(uncertainty, null) === id) {
-        save(uncertainty, {id, activationId: activation.activation_id});
-      }
-      status.textContent = chiefTurnStatus(activation, completed);
+      const delivered = result.accepted === true && activation?.activation_id && activation.origin_id === id
+        && ["claimed", "sending", "completed", "failed"].includes(activation.status) && finishChiefTurn(state, id);
+      if (delivered) s.deliveredActivation = activation.activation_id;
+      status.textContent = chiefTurnStatus(activation, delivered);
       if (activation?.activation_id && mounted(state) && s.role === "chief_engineer") {
         // Select once the record appears in the project-scoped activation list.
         s.pendingActivation = activation.activation_id;

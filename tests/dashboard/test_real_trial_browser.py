@@ -23,7 +23,7 @@ from playwright.sync_api import sync_playwright
 
 PROJECT = "live-trial"
 ROOT = Path("/tmp/opencode")
-RUNTIME = ROOT / "dab-real-trial"
+RUNTIME = Path(os.environ.get("DAB_REAL_BROWSER_RUNTIME", ROOT / "dab-real-trial"))
 DASHBOARD = Path(__file__).resolve().parents[2]
 
 
@@ -56,6 +56,9 @@ def browser_run(url, password, instruction, screenshots, db, repo):
         print(f"Browser objective HTTP {response.status}: {payload}", flush=True)
         shot("02-chief-submitted")
         assert response.ok and payload["accepted"]
+        page.get_by_text("Instruction delivered.", exact=False).wait_for(timeout=5000)
+        assert page.locator("[data-project-prompt]").input_value() == ""
+        tab("overview", "Current engineering objective")
 
         def rows(query):
             with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
@@ -64,6 +67,7 @@ def browser_run(url, password, instruction, screenshots, db, repo):
         deadline = monotonic() + float(os.getenv("DAB_REAL_BROWSER_WAIT_SECONDS", "325"))
         wait_started = datetime.now(timezone.utc)
         previous = None
+        captured_tasks = False
         while monotonic() < deadline:
             state = [rows(query) for query in (
                 "select status from milestones",
@@ -74,11 +78,20 @@ def browser_run(url, password, instruction, screenshots, db, repo):
             if state != previous:
                 print(f"Lifecycle: {json.dumps(state)}", flush=True)
                 previous = state
+            if not captured_tasks and rows("SELECT state FROM tasks WHERE state = 'RUNNING'"):
+                tab("organization", "Engineering team")
+                shot("03-active-roles")
+                tab("tasks", "Tasks & deliverables")
+                page.locator(".org-task").first.wait_for(timeout=10000)
+                shot("04-board-in-progress")
+                tab("overview", "Current engineering objective")
+                shot("05-populated-overview")
+                captured_tasks = True
             if state[0] == [("awaiting_operator_acceptance",)]:
                 break
             if (any(row[2] in ("failed", "ambiguous", "stopped") for row in state[1])
                     or any(row[2] == "rejected" for row in state[2])
-                    or any(row[0] not in ("v2_requested", "merged") for row in state[3])):
+                    or any(row[0] not in ("v2_requested", "v2_landing", "merged") for row in state[3])):
                 break
             page.wait_for_timeout(750)
         observed = datetime.now(timezone.utc)
