@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -287,7 +288,19 @@ class ActivationCoordinator:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._wake_task = loop.create_task(self.scan_and_dispatch())
+        self._wake_task = loop.create_task(self._reconcile_and_dispatch())
+
+    async def _reconcile_and_dispatch(self) -> None:
+        try:
+            handoffs = getattr(self.service, "handoffs", None)
+            if handoffs is not None:
+                await handoffs.reconcile()
+            await self.scan_and_dispatch()
+        except sqlite3.ProgrammingError:
+            # Embedded callers may close the store directly.  No durable work
+            # can be reconciled after that boundary, and the task must not
+            # leak an unhandled exception during teardown.
+            return
 
     async def scan_and_dispatch(self) -> None:
         try:
@@ -359,6 +372,9 @@ class ActivationCoordinator:
                         logger.info("stale activation result retained: %s", activation.activation_id)
             except Exception:
                 logger.exception("could not observe persisted activation %s", activation.activation_id)
+        handoffs = getattr(self.service, "handoffs", None)
+        if handoffs is not None:
+            await handoffs.reconcile()
 
     async def shutdown(self) -> None:
         if self._wake_task is not None and not self._wake_task.done():

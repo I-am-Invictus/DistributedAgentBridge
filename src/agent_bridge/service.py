@@ -168,7 +168,9 @@ class BridgeService:
         self._task_store = TaskStore(self._store)
         from .organization_live import ActivationCoordinator
         self._live = ActivationCoordinator(self)
-        self.organization.set_commit_hook(lambda _project_id: self._live.wakeup())
+        from .organization_live_handoff import EngineeringHandoffCoordinator
+        self._handoffs = EngineeringHandoffCoordinator(self)
+        self.organization.set_commit_hook(lambda _project_id: (self._handoffs.wakeup(), self._live.wakeup()))
         self._tasks = TaskManager(self._task_store, self._manager)
         #: Phase 4D: cost-first telemetry counters (shares the JobStore
         #: connection/lock; additive to the existing event log).
@@ -312,6 +314,10 @@ class BridgeService:
     @property
     def live(self) -> ActivationCoordinator:
         return self._live
+
+    @property
+    def handoffs(self):
+        return self._handoffs
 
     def register_live_binding(self, binding: Any, adapter: Any) -> None:
         """Register an operator-configured V2 role binding for this runtime."""
@@ -1012,6 +1018,7 @@ class BridgeService:
             self._lease_task = None
         self._release_lease()
         await self._live.shutdown()
+        await self._handoffs.shutdown()
         await self._scheduler.shutdown()
         self._store.close()
 
