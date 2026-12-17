@@ -1,16 +1,18 @@
-"""Opt-in Chromium coverage for the isolated V2 control-center fixture.
+"""Chromium regressions and opt-in acceptance for the V2 control center.
 
-This module deliberately uses the running dashboard and its fixture-backed
-records.  It does not fabricate engineering responses or send prompts.
+Local regressions use transport doubles and do not send prompts to the runtime.
 """
 
 import json
 import os
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
+
+from agent_bridge_dashboard.app import DashboardServer, DashboardState, RuntimeClient
 
 
 FIXTURE_ENV = "DAB_CC_FIXTURE"
@@ -50,6 +52,151 @@ def _login(page, url: str, password: str) -> None:
     page.locator(f'[data-project-open="{PROJECT_ID}"]').click(timeout=15000)
 
 
+def test_isolated_activation_history_preserves_exact_text_and_selection_on_poll(monkeypatch):
+    state = DashboardState("mock", RuntimeClient("http://unused", "read"), session_config={
+        "_v2_projects": [PROJECT_ID], "_v2_owner_token": "owner",
+    })
+    project = {**state.fixture["projects"][0], "project_id": PROJECT_ID}
+    state.fixture["projects"] = [project]
+    observed = 0
+    reply = "Exact <reply>&\n  Indented second line."
+    records = [
+        {"activation_id": "turn-2", "status": "completed", "session_id": "session-2",
+         "instruction": "Report progress", "outcome": json.dumps({"result": {"stdout": json.dumps({
+             "type": "text", "part": {"type": "text", "text": reply},
+         })}})},
+        {"activation_id": "turn-1", "status": "failed", "session_id": None,
+         "outcome": {"result": "no_output", "diagnostic": "Runner exited before producing a reply."}},
+    ]
+
+    def rpc(operation, params):
+        nonlocal observed
+        if operation == "v2_activation_list":
+            observed += 1
+            return {"result": {"activations": [dict(record, project_id=PROJECT_ID, principal_id="chief-1",
+                role="chief_engineer", model="test/observed", endpoint_key="systemd-s1-opencode-a") for record in records]}}
+        if operation == "v2_execution_roles":
+            return {"result": {"roles": [{"principal_id": "chief-1", "role": "chief_engineer",
+                "model": "test/configured", "endpoint_key": "systemd-s1-opencode-a", "inference_host": "host-a"}]}}
+        assert operation == "v2_project_projection"
+        return {"result": {"project": project, "items": []}}
+
+    monkeypatch.setattr(state.v2_owner, "rpc", rpc)
+    config = {"mode": "mock", "username": "operator", "password": "secret", "secret": "test-secret", "auth_disabled": False}
+    with DashboardServer(("127.0.0.1", 0), state, config) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                page = browser.new_page(service_workers="block")
+                monitor_requests = []
+                page.on("request", lambda request: monitor_requests.append(request.url) if "/api/session-monitor" in request.url else None)
+                _login(page, f"http://127.0.0.1:{server.server_port}", "secret")
+                page.locator('[data-project-tab="sessions"]').click()
+                box = page.locator("#project-conversation")
+                model_text = box.locator("section", has_text="Recorded model reply").locator(".session-message-text")
+                assert model_text.text_content() == reply
+                assert box.get_by_text("Report progress", exact=True).is_visible()
+                picker = page.get_by_label("Runtime activation history")
+                picker.select_option("turn-1")
+                assert box.get_by_text("Instruction not recorded in the public activation.").is_visible()
+                assert box.get_by_text("Runner exited before producing a reply.").is_visible()
+                assert model_text.count() == 0
+                composer = page.locator("[data-project-prompt]")
+                composer.fill("Preserve this draft")
+                composer.evaluate("el => { el.focus(); el.setSelectionRange(2, 7); }")
+                box.evaluate("el => { window.record = el.firstElementChild; }")
+                before = observed
+                with page.expect_response(lambda response: "/api/session-overview?" in response.url, timeout=15000):
+                    pass
+                assert observed > before
+                assert picker.input_value() == "turn-1"
+                assert box.evaluate("el => el.firstElementChild === window.record")
+                assert composer.evaluate("el => el.value === 'Preserve this draft' && el === document.activeElement && el.selectionStart === 2 && el.selectionEnd === 7")
+                assert monitor_requests == []
+                browser.close()
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.parametrize(("accepted", "initial", "observed", "edit"), [
+    (True, "sending", "completed", None),
+    (True, "sending", "completed", "New draft"),
+    (True, "sending", "completed", "Report progress"),
+    (True, "sending", "failed", None),
+    (True, "ambiguous", "completed", None),
+    (False, "sending", "completed", None),
+], ids=["completed", "edited", "edited-back", "failed", "ambiguous", "rejected"])
+def test_chief_turn_reconciles_only_confirmed_completion_on_poll(accepted, initial, observed, edit):
+    state = DashboardState("mock", RuntimeClient("http://unused", "read"), session_config={
+        "_v2_projects": [PROJECT_ID],
+    })
+    project = {**state.fixture["projects"][0], "project_id": PROJECT_ID, "metadata": {"activation_enabled": True}}
+    state.fixture["projects"] = [project]
+    config = {"mode": "mock", "username": "operator", "password": "secret", "secret": "test-secret", "auth_disabled": False}
+    instruction = "Report progress"
+    activation = None
+
+    def turn(route):
+        nonlocal activation
+        assert route.request.post_data_json == {"project_id": PROJECT_ID, "instruction": instruction}
+        activation = {"activation_id": "turn-1", "origin_id": route.request.headers["idempotency-key"],
+                      "project_id": PROJECT_ID, "role": "chief_engineer", "instruction": instruction, "status": initial}
+        route.fulfill(json={"accepted": accepted, "activation": activation})
+
+    def overview(route):
+        records = [activation] if activation else []
+        route.fulfill(json={"isolated": True, "chief_turn_configured": True, "activations": records,
+                            "agents": [{"role": "chief_engineer", "activations": records}]})
+
+    with DashboardServer(("127.0.0.1", 0), state, config) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                page = browser.new_page(service_workers="block")
+                page.clock.install()
+                page.route("**/api/session-overview?*", overview)
+                page.route("**/api/organization?*", lambda route: route.fulfill(json={"project": project, "items": []}))
+                page.route("**/api/v2/chief-turn", turn)
+                _login(page, f"http://127.0.0.1:{server.server_port}", "secret")
+                page.locator('[data-project-tab="sessions"]').click()
+                composer = page.locator("[data-project-prompt]")
+                send = page.get_by_role("button", name="Start Chief turn")
+                status = page.locator("[data-compose-status]")
+                box = page.locator("#project-conversation")
+                composer.fill(instruction)
+                send.click()
+                expect(status).to_contain_text(f"Chief activation {initial}. Draft retained")
+                expect(box.get_by_text("Activation: turn-1", exact=False)).to_be_visible()
+                if edit is not None:
+                    composer.fill("Interim edit")
+                    composer.fill(edit)
+                composer.evaluate("el => { el.focus(); el.setSelectionRange(2, 7, 'backward'); }")
+                activation = {**activation, "status": observed}
+                if observed == "completed":
+                    # The production wire format puts the versioned reply JSON inside outcome.result.
+                    activation["outcome"] = {"result": r'{"version":1,"kind":"reply","payload":{"message":"Exact <reply>&\n  Indented second line."}}'}
+                page.clock.run_for(12000)
+                expect(box.locator("section", has_text="Runtime activation").locator(".session-message-text")).to_contain_text(observed)
+                completed = accepted and initial == "sending" and observed == "completed"
+                expect(status).to_have_text(f"Chief activation {observed}." if completed else
+                                            f"Chief activation {observed}. Draft retained; check evidence before sending again.")
+                expected_draft = "" if completed and edit is None else (edit or instruction)
+                expect(composer).to_have_value(expected_draft)
+                expect(composer).to_be_focused()
+                if expected_draft:
+                    assert composer.evaluate("el => [el.selectionStart, el.selectionEnd, el.selectionDirection]") == [2, 7, "backward"]
+                assert page.evaluate("key => localStorage.getItem(key) === null", f"ecc:prompt-uncertain:{PROJECT_ID}") == completed
+                if observed == "completed":
+                    reply = box.locator("section", has_text="Recorded model reply").locator(".session-message-text")
+                    expect(reply).to_be_visible()
+                    assert reply.text_content() == "Exact <reply>&\n  Indented second line."
+                browser.close()
+        finally:
+            server.shutdown()
+
+
 @pytest.mark.skipif(not os.getenv(FIXTURE_ENV), reason="isolated V2 control-center fixture is opt-in")
 def test_control_center_v2_views_documents_responsive_and_session_stability():
     """Exercise read-only V2 views against real fixture-backed records."""
@@ -82,7 +229,15 @@ def test_control_center_v2_views_documents_responsive_and_session_stability():
         page.get_by_role("heading", name="Tasks & deliverables", exact=True).wait_for()
         page.get_by_text("Write regression.txt", exact=True).click()
         page.get_by_text("Document the regression check and expected result.", exact=False).wait_for()
+        task = page.locator("details[data-preserve-key^='task:'][open]")
+        task.get_by_text("Landed commit", exact=True).wait_for()
+        task.get_by_text("Current responsibility", exact=True).wait_for()
         page.screenshot(path=screenshots / "task-review.png", full_page=True)
+
+        page.locator('[data-project-tab="activity"]').click()
+        message = page.locator("[data-communication]").filter(has_text="The checklist is awaiting Product Owner acceptance.")
+        message.get_by_text("Delivery", exact=True).wait_for()
+        message.get_by_text("acknowledged by manager", exact=False).wait_for()
 
         page.locator('[data-project-tab="sessions"]').click()
         page.locator("[data-session-role]").first.wait_for(timeout=15000)
@@ -92,6 +247,8 @@ def test_control_center_v2_views_documents_responsive_and_session_stability():
         page.locator('[data-session-role="chief_engineer"]').click()
         composer = page.locator("[data-project-prompt]")
         composer.wait_for(timeout=15000)
+        assert page.get_by_role("button", name="Start Chief turn").is_disabled()
+        page.get_by_text("Activation is disabled for this project.", exact=True).wait_for()
         draft = "preserve this first line\n" + ("historical polling draft\n" * 120)
         composer.fill(draft)
         composer.evaluate("el => { window.__ccComposer = el; el.focus(); el.setSelectionRange(9, 24); }")
@@ -119,6 +276,45 @@ def test_control_center_v2_views_documents_responsive_and_session_stability():
         empty.goto(url + "/#project/control-center-empty/overview", wait_until="domcontentloaded")
         empty.get_by_text("No active milestone", exact=True).wait_for()
         empty.screenshot(path=screenshots / "overview-empty.png", full_page=True)
+        browser.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv(FIXTURE_ENV) or os.getenv("DAB_CC_DESTRUCTIVE_FIXTURE") != "1",
+    reason="registration mutations require explicit disposable-fixture opt-in",
+)
+def test_register_and_configure_project_through_portfolio():
+    root = _fixture_root()
+    url = os.environ[URL_ENV]
+    assert urlsplit(url).hostname == "127.0.0.1"
+    password = json.loads((root / "operator.json").read_text())["password"]
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        _login(page, url, password)
+        page.get_by_role("link", name="Projects /").click()
+        page.get_by_role("button", name="Register Project", exact=True).click()
+        dialog = page.get_by_role("dialog", name="Register project")
+        dialog.get_by_label("Project name").fill("Trial registration")
+        dialog.get_by_label("Repository path").fill(str(root / "repo"))
+        page.wait_for_timeout(5200)
+        assert dialog.get_by_label("Project name").input_value() == "Trial registration"
+        with page.expect_response(lambda r: r.url.endswith("/api/projects/register")) as response:
+            dialog.get_by_role("button", name="Register project", exact=True).click()
+        assert response.value.ok, response.value.text()
+        project_id = response.value.json()["project"]["project_id"]
+        dialog.get_by_role("link", name="Open project").wait_for()
+        dialog.get_by_role("button", name="Close").click()
+        page.get_by_role("button", name="Configure mode").click()
+        dialog = page.get_by_role("dialog", name="Configure orchestration mode")
+        dialog.get_by_label("Project", exact=True).select_option(project_id)
+        dialog.get_by_label("Orchestration mode").select_option("hierarchical")
+        with page.expect_response(lambda r: r.url.endswith("/api/projects/mode")) as response:
+            dialog.get_by_role("button", name="Save mode").click()
+        assert response.value.ok, response.value.text()
+        assert response.value.json()["project"]["metadata"]["orchestration_mode"] == "hierarchical"
+        dialog.get_by_role("link", name="Open project").click()
+        page.wait_for_url(f"**/#project/{project_id}/overview")
         browser.close()
 
 
@@ -215,6 +411,46 @@ def test_historical_scrolling_with_session_transport_double():
         page.get_by_role("button", name="Close", exact=True).click()
         assert box.evaluate("el => el.scrollTop") == position
         page.screenshot(path=_screenshot_dir() / "sessions-history.png", full_page=True)
+        browser.close()
+
+
+@pytest.mark.skipif(not os.getenv(FIXTURE_ENV), reason="isolated V2 control-center fixture is opt-in")
+def test_chief_turn_keeps_draft_when_delivery_is_ambiguous():
+    root = _fixture_root()
+    url = os.environ[URL_ENV]
+    assert urlsplit(url).hostname == "127.0.0.1"
+    password = json.loads((root / "operator.json").read_text())["password"]
+    turns = []
+
+    def turn(route):
+        turns.append(route.request.post_data_json)
+        route.fulfill(json={"accepted": True, "activation": {"status": "ambiguous"}})
+
+    def projection(route):
+        response = route.fetch()
+        payload = response.json()
+        payload["project"]["metadata"]["activation_enabled"] = True
+        route.fulfill(response=response, json=payload)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(service_workers="block")
+        # No Chief POST can reach the runtime in this test.
+        page.route("**/api/v2/chief-turn", turn)
+        page.route("**/api/organization?*", projection)
+        _login(page, url, password)
+        page.locator('[data-project-tab="sessions"]').click()
+        composer = page.locator("[data-project-prompt]")
+        composer.fill("Check the trial workflow.")
+        page.locator('[data-session-role="worker_a"]').click()
+        page.locator('[data-session-role="chief_engineer"]').click()
+        assert composer.input_value() == "Check the trial workflow."
+        page.get_by_text("Starts a new runtime turn, not a reply to the selected session.").wait_for()
+        assert turns == []
+        page.get_by_role("button", name="Start Chief turn").click()
+        page.get_by_text("Chief activation ambiguous. Draft retained", exact=False).wait_for()
+        assert composer.input_value() == "Check the trial workflow."
+        assert turns == [{"project_id": PROJECT_ID, "instruction": "Check the trial workflow."}]
         browser.close()
 
 

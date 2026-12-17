@@ -35,7 +35,7 @@
 
   function projectLanding() {
     const projects = snapshot?.projects || [];
-    return `<div class="workspace-heading"><div><p class="eyebrow">ENGINEERING PORTFOLIO</p><h2>Projects</h2><p class="muted">Productive engineering work, organized by authoritative runtime project.</p></div><button class="primary" style="width:auto!important;max-width:max-content;padding:9px 14px;font-size:13px;white-space:nowrap" data-register-project>Register Project</button></div><div class="project-grid">${projects.map(project => {
+    return `<div class="workspace-heading"><div><p class="eyebrow">ENGINEERING PORTFOLIO</p><h2>Projects</h2><p class="muted">Productive engineering work, organized by authoritative runtime project.</p></div>${snapshot.mode === "live" ? `<div class="org-links cc-portfolio-actions">${projects.length ? '<button class="secondary" data-configure-project>Configure mode</button>' : ""}<button class="primary" data-register-project>Register Project</button></div>` : ""}</div><div class="project-grid">${projects.map(project => {
       const tasks = tasksFor(project), jobs = jobsFor(project), blocked = tasks.filter(task => task.state === "BLOCKED").length;
       const done = tasks.filter(task => task.state === "COMPLETED").length;
       return `<button class="project-card project-card-link" data-project-open="${escText(project.project_id)}"><div class="project-card-top"><div><p class="eyebrow">${escText(project.metadata?.orchestration_mode || "ACTIVE PROJECT")}</p><h3>${escText(project.name || project.project_id)}</h3></div><span class="status good">${escText(project.status || "active")}</span></div><p>${escText(project.objective || "Current engineering objective unavailable")}</p><div class="project-card-meta"><span>${escText(project.milestone || "Milestone not registered")}</span><span>${done}/${tasks.length || 0} tasks complete</span></div><div class="progress-line"><i style="width:${tasks.length ? Math.round(done * 100 / tasks.length) : 0}%"></i></div><div class="project-card-foot"><span>${jobs.filter(job => job.state === "RUNNING").length} running</span><span class="${blocked ? "attention-text" : ""}">${blocked} blocked</span><span>${fmtText(project.last_activity)}</span></div></button>`;
@@ -222,5 +222,11 @@
   window.__projectWorkspace = {renderCustom};
   window.addEventListener("hashchange", syncProjectNav);
   setTimeout(syncProjectNav, 100);
-  document.addEventListener("click", async event => { if (!event.target.closest?.("[data-register-project]")) return; event.stopImmediatePropagation(); const name = window.prompt("Project name"); const repo_path = name && window.prompt("Authorized repository path"); if (!name || !repo_path) return; const mode = window.prompt("Orchestration mode", "hierarchical") || "hierarchical"; const token = await fetch("/api/session-mutation-token", {credentials: "same-origin"}).then(response => response.json()); const response = await fetch("/api/projects/register", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json", "X-CSRF-Token": token.csrf_token, "Idempotency-Key": id()}, body: JSON.stringify({name, repo_path, mode})}); if (!response.ok) { const error = await response.json(); window.alert(error.error?.message || "Registration failed"); return; } location.reload(); }, true);
+   document.addEventListener("click", event => {
+     const button = event.target.closest?.("[data-register-project], [data-configure-project]");
+     if (!button) return;
+     event.stopImmediatePropagation();
+     if (snapshot?.mode !== "live") return;
+     window.controlCenter.openProjectSetup(button.hasAttribute("data-configure-project") ? snapshot.projects : null);
+   }, true);
  })();

@@ -99,6 +99,12 @@
 .cc-doc-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; position: sticky; top: 0; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .cc-doc-header h3 { margin: 0; }
 .cc-doc-body { padding: 0 14px 14px; }
+.cc-project-form { display: grid; gap: 10px; padding-top: 14px; }
+.cc-project-form label { display: grid; gap: 5px; }
+.cc-project-form p { margin: 0; }
+.cc-project-form button { justify-self: start; }
+.cc-portfolio-actions { flex-wrap: wrap; }
+.cc-portfolio-actions button.primary { width: auto; }
 .org-document pre, .cc-workspace pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 @media (max-width: 1150px) { .cc-team { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 900px) { .main { margin-left: 0; } }

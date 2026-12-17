@@ -25,6 +25,24 @@ Three isolated `openai/gpt-5.6-luna` sessions provided the record renderers, doc
 - Only the Chief Engineer can start or receive operator instructions using the existing authenticated endpoint. Other roles can inspect authorized session history where bound. Project suspension blocks dispatch; it is not confirmation that in-flight sessions stopped. Future R1–R5 integration can enrich execution state and session binding without changing these conclusions.
 - Markdown rendering is a safe subset; raw download and copy preserve the original content. Older Chromium-compatible browsers may support the HTTP clipboard fallback; others get an explicit failure message.
 
+## Trial workflow audit
+
+- **Project setup:** authenticated `POST /api/projects/register` takes `{name, repo_path, mode}` and calls `project_create` followed, if needed, by `project_set_mode`. A successful create followed by an unconfirmed mode change returns `{accepted: true, project, mode_confirmed: false, mode_error}`. Use **Configure mode**, which calls `POST /api/projects/mode` with `{project_id, mode}`, instead of registering again. Neither route provisions V2 principals or enables V2 dispatch.
+- **Chief composer:** the draft belongs to the project, not the selected history. The explicit send is a new runtime turn, not a session reply. The browser keeps drafts for ambiguous/non-completed results and checks the bounded activation list by request origin without re-sending. An activation record alone is not proof of delivery. Session switches clear the previous session's Git evidence.
+- **Read models:** a task's current responsibility, activation, Manager decision, Git candidate/landed commit, and Product Owner acceptance are distinct. The Activity view separates delivery from receipt acknowledgement and labels the scope of its filters.
+
+### Runtime handoff
+
+| Workflow not closed by the dashboard | Required runtime contract |
+| --- | --- |
+| Recover a project create whose reply was lost, and provision a new project for V2 | `project_create` currently accepts only `{name, repo_path}`. A scoped bootstrap mutation should accept `{request_id, name, repo_path, mode, principal_bindings}` and return `{project, provisioning_status, bound_principals, activation_enabled: false}`. Same principal/key/payload must return the same project after restart; a changed payload for that key must conflict. Bind only existing, permitted principal IDs on the runtime side. No dispatch. Dashboard V2 admission also needs to consume the resulting authorization rather than assume the new ID is on its static allowlist. |
+| Exact read-back after an ambiguous Chief request | A project- and principal-scoped read by `{project_id, origin_id: request_id}` that returns `{activation: {activation_id, status, session_id, sent_at, outcome}}` or explicit not-found. Existing `v2_activation_status` requires an activation ID; the bounded `v2_activation_list` is not proof that an origin is absent. |
+| Associate Worker A/B history with the correct live activation | An authorized projection of `{project_id, principal_id, role, endpoint_key, activation_id, session_id, status}` plus a stable configured endpoint-to-role binding. A role label, assignment acknowledgement, or guessed recency is not authorization to inspect a session. |
+
+V2 integration configuration is **not** a missing RPC: `v2_configure_integration` accepts `{project_id, request_id, target_branch, verification_command}` under a `runtime_service` principal and returns an updated `Project`. It was not exposed through the Product Owner or Chief browser credentials; shell-command configuration requires a separate authorization decision. The existing activation and suspension controls remain the V2 policy controls in the workspace.
+
+Trial evidence: the ECC Chromium suite exercises real project registration/mode, task and communication records, and acceptance against the disposable local fixture. The ambiguous Chief POST is intercepted in Chromium; no model is called. Cost-first principles 1, 4, 5, 6 and 14 are preserved by explicit mutations and read-only polling; 8 and 9 remain partial (bounded reads and client-side uncertainty, not durable runtime create deduplication); 3 remains partial (explicit authorization unchanged); 10 preserves runtime-owned model selection; 15 is covered by fixture and regression tests. Principles 2, 7, 11, 12 and 13 are unchanged and outside this dashboard patch.
+
 ## Cost-first compliance
 
 | Principle | Status and evidence |

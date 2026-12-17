@@ -2,6 +2,7 @@
 (() => {
   const tabs = {overview: "Overview", roadmap: "Roadmap", organization: "Organization", tasks: "Tasks", activity: "Activity", acceptance: "Acceptance", sessions: "Sessions"};
   const roles = {chief_engineer: "Chief Engineer", engineering_manager: "Engineering Manager", worker_a: "Worker A", worker_b: "Worker B"};
+  const roleName = role => Object.hasOwn(roles, role) ? roles[role] : role === "worker" ? "Worker (slot not reported)" : role;
   const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const query = (path, params) => `/api/${path}?${new URLSearchParams(params)}`;
   const route = (id, view, role = "") => `#project/${encodeURIComponent(id)}/${view}${role ? `/${encodeURIComponent(role)}` : ""}`;
@@ -9,19 +10,84 @@
   const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {} };
   const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
   let active;
-  const mounted = state => active === state && state.root.isConnected && state.hash === location.hash;
+  const mounted = state => Boolean(state && active === state && state.root.isConnected && state.hash === location.hash);
   const scrolls = new Map();
+  const sending = new Set();
+  const uncertaintyKey = state => `ecc:prompt-uncertain:${state.id}`;
 
   async function request(url, options) {
     const response = await fetch(url, {cache: "no-store", credentials: "same-origin", ...options});
     const value = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(value.error?.message || `Request failed (${response.status})`);
+    if (!response.ok) throw Object.assign(new Error(value.error?.message || `Request failed (${response.status})`), {status: response.status});
     return value;
   }
 
   async function mutate(name, body, key = requestId()) {
     const {csrf_token} = await request("/api/session-mutation-token");
     return request(`/api/${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": key}, body: JSON.stringify(body)});
+  }
+
+  function openProjectSetup(projects) {
+    if (document.querySelector("[data-cc-project-setup][open]")) return;
+    const configuring = Boolean(projects);
+    const title = configuring ? "Configure orchestration mode" : "Register project";
+    const dialog = document.createElement("dialog");
+    dialog.className = "org-document";
+    dialog.dataset.ccProjectSetup = "";
+    dialog.setAttribute("aria-labelledby", "cc-project-setup-title");
+    dialog.innerHTML = `<header class="cc-doc-header"><h3 id="cc-project-setup-title">${title}</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form">${configuring ? '<label>Project <select name="project_id" required></select></label><p data-current-mode></p>' : '<label>Project name <input name="name" required maxlength="200"></label><label>Repository path <input name="repo_path" required placeholder="/absolute/path/to/repository"></label><p>Register an existing repository on the runtime host. Registration does not provision a V2 workspace or start agents.</p>'}<label>Orchestration mode <select name="mode"><option value="direct">Direct</option><option value="hierarchical">Hierarchical</option><option value="graph-autonomous">Graph-autonomous</option></select></label><button class="primary">${configuring ? "Save mode" : "Register project"}</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
+    const form = dialog.querySelector("form"), submit = form.querySelector("button"), close = dialog.querySelector("header button");
+    const status = form.querySelector("[data-setup-status]"), link = form.querySelector("[data-setup-link]");
+    let pending = false;
+    if (configuring) {
+      const select = form.elements.project_id;
+      select.setAttribute("aria-label", "Project");
+      select.replaceChildren(new Option("Choose a project", ""), ...projects.map(project => new Option(project.name || project.project_id, project.project_id)));
+      select.onchange = () => {
+        const mode = projects.find(project => project.project_id === select.value)?.metadata?.orchestration_mode;
+        form.querySelector("[data-current-mode]").textContent = `Current mode: ${mode || "not reported"}`;
+        if (mode) form.elements.mode.value = mode;
+      };
+    }
+    close.onclick = () => dialog.close();
+    dialog.addEventListener("cancel", event => { if (pending) event.preventDefault(); });
+    dialog.addEventListener("close", () => dialog.remove());
+    link.onclick = () => dialog.close();
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (pending || submit.disabled) return;
+      const body = Object.fromEntries(new FormData(form));
+      if (!configuring && (!body.name.trim() || !body.repo_path.startsWith("/"))) {
+        status.textContent = "Enter a project name and an absolute repository path.";
+        return;
+      }
+      pending = true;
+      for (const field of form.elements) field.disabled = true;
+      close.disabled = true;
+      status.textContent = configuring ? "Saving mode…" : "Registering project…";
+      let confirmed = false;
+      try {
+        const result = await mutate(configuring ? "projects/mode" : "projects/register", body);
+        if (!result.accepted || !result.project?.project_id) throw new Error("No project acknowledgement received");
+        confirmed = true;
+        status.textContent = configuring ? "Orchestration mode saved." : result.mode_confirmed === false
+          ? `Project registered. Requested mode not confirmed: ${result.mode_error || "check configuration"}. Use Configure mode rather than registering again.`
+          : "Project registered.";
+        await load();
+        if (data?.projects?.some(project => project.project_id === result.project.project_id)) {
+          link.href = route(result.project.project_id, "overview");
+          link.hidden = false;
+        } else status.textContent += " The refreshed portfolio does not list it yet.";
+      } catch (error) {
+        status.textContent = `${error.message}. ${configuring ? "Check the current mode before retrying." : "Check the Projects list before retrying registration."}`;
+      } finally {
+        pending = false;
+        close.disabled = false;
+        if (!confirmed) for (const field of form.elements) field.disabled = false;
+      }
+    };
+    document.querySelector("#app").append(dialog);
+    dialog.showModal();
   }
 
   function updateChrome(snapshot) {
@@ -71,9 +137,14 @@
     state.observing = true;
     const operations = [request(query("session-overview", {project_id: state.id})).then(view => {
       if (!mounted(state)) return;
-      state.agents = view.agents || [];
-      state.v2 = view.v2 === true;
-      state.activations = view.activations || [];
+      state.isolated = view.isolated === true;
+      if (!view.activations_unavailable || !state.activations) {
+        state.agents = view.agents || [];
+        state.activations = view.activations || [];
+      }
+      state.chiefConfigured = view.chief_turn_configured;
+      state.activationError = view.activations_unavailable === true;
+      state.rolesError = view.execution_roles_unavailable === true;
       state.agentError = "";
       if (state.session) syncSession(state);
       else window.organizationView.mount(state.body, state.id, state.view, state.filter, state.agents);
@@ -83,7 +154,7 @@
       if (state.session) syncSession(state);
       else window.organizationView.mount(state.body, state.id, state.view, state.filter, state.agents, state.agentError);
     })];
-    if (state.session) operations.push(observeExecution(state));
+    if (state.session) operations.push(observeExecution(state), pollHistory(state));
     await Promise.all(operations);
     state.observing = false;
   }
@@ -93,25 +164,24 @@
       const result = await request(query("organization", {project_id: state.id, section: "roadmap"}));
       if (mounted(state)) observeProject(result.project);
     } catch (_) {
-      if (mounted(state)) { state.projectError = true; syncHeader(state); }
+      if (mounted(state)) { state.projectError = true; syncHeader(state); if (state.session) syncSession(state); }
     }
   }
 
   function mount(project, target) {
     if (active?.hash === location.hash && mounted(active)) return;
     const hash = location.hash, id = project.project_id, view = Object.hasOwn(tabs, target.view) ? target.view : "overview";
-    const previous = active?.id === id ? active : null;
     const root = document.createElement("div");
     root.className = "cc-workspace";
      root.innerHTML = `<div class="cc-workspace-top"><header class="cc-project-header"><div class="cc-project-identity"><a href="#projects" class="cc-breadcrumb">Projects /</a><h2>${esc(project.name || id)}</h2></div><div class="cc-project-actions"><span class="pill" data-project-execution-status></span><span class="pill" data-cc-connection></span><button class="secondary" data-cc-activation disabled>Enable activation</button><button class="secondary" data-cc-suspension disabled>Suspend execution</button><details class="cc-project-menu"><summary class="secondary">Project details</summary><div><strong>Repository</strong><code>${esc(project.repo_path || "Not reported")}</code><button class="secondary" data-cc-document="README.md">Open README.md</button></div></details></div></header><nav class="cc-project-tabs" aria-label="Project sections">${Object.entries(tabs).map(([key, label]) => `<a href="${route(id, key)}" data-project-tab="${key}" ${key === view ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav><p class="cc-notice" data-cc-action-status role="status" hidden></p></div><div class="cc-view"></div>`;
     document.querySelector("#content").replaceChildren(root);
     document.querySelector("#page-title").textContent = "Project workspace";
-    const state = active = {id, hash, root, view, filter: target.milestone, project: previous?.project || project, projectObserved: previous?.projectObserved, agents: previous?.agents, body: root.querySelector(".cc-view")};
+    const state = active = {id, hash, root, view, filter: target.milestone, project, isolated: true, body: root.querySelector(".cc-view")};
     syncHeader(state);
     root.addEventListener("click", async event => {
       const button = event.target.closest("button");
       if (!button) return;
-      if (button.dataset.roleOpen && Object.hasOwn(roles, button.dataset.roleOpen)) {
+      if (button.dataset.roleOpen) {
         event.stopPropagation();
         location.hash = route(id, "sessions", button.dataset.roleOpen);
       }
@@ -150,28 +220,43 @@
   const endpointLabel = agent => agent?.endpoint_reachable === true || agent?.status === "available" ? "Endpoint reachable" : agent?.endpoint_reachable === false || agent?.status === "disconnected" ? "Endpoint unreachable" : "Endpoint not observed";
   const entryKey = (state, session) => `${state.id}:${session.role}:${session.selected || "new"}`;
   const viewAgent = state => state.agents?.find(agent => agent.role === state.session.role);
-  const draftKey = state => `ecc:cc-draft:${entryKey(state, state.session)}`;
+  const draftKey = state => `ecc:cc-chief-instruction:${state.id}`;
+
+  function saveDraft(state, revision = requestId()) {
+    const s = state.session;
+    s.draftRevision = revision;
+    save(draftKey(state), {text: s.input.value, revision});
+  }
 
   function mountSession(state) {
     const settingsKey = `ecc:cc-session:${state.id}`;
     const settings = read(settingsKey, {});
-    const role = Object.hasOwn(roles, state.filter) ? state.filter : Object.hasOwn(roles, settings.role) ? settings.role : "chief_engineer";
-    const session = state.session = {role, selected: settings[role], settings, settingsKey, messages: new Map(), editor: new Map()};
+    const role = state.filter || settings.role || "chief_engineer";
+     const session = state.session = {role, selected: settings[role], settings, settingsKey, messages: new Map()};
     state.body.innerHTML = `<section class="cc-chat" aria-label="Project conversation"><nav class="cc-role-nav" aria-label="Session roles">${Object.entries(roles).map(([key, name]) => `<button type="button" class="cc-segment" data-session-role="${key}">${name}</button>`).join("")}</nav><header class="cc-chat-header"><div><h3 data-cc-session-title></h3><small data-cc-session-model></small></div><div class="cc-chat-actions"><select data-session-select aria-label="Authorized session"></select><button class="secondary" data-cc-new>New draft</button><button class="secondary" data-cc-stop hidden>Stop agent</button><button class="secondary" data-cc-evidence aria-controls="cc-evidence-panel" aria-expanded="false">Evidence</button></div></header><p class="cc-notice" role="status" data-cc-history-status hidden></p><div class="cc-chat-main"><div class="cc-transcript"><div class="cc-chat-tools"><button class="secondary" data-project-older hidden>Load older messages</button><button class="secondary" data-project-new-activity hidden>New activity / Jump to latest</button></div><div id="project-conversation" class="project-conversation" role="log" aria-label="Conversation history" aria-live="off" tabindex="0"></div></div><aside id="cc-evidence-panel" class="cc-evidence" hidden><h4>Session evidence</h4><button class="secondary" data-cc-document="README.md">Open README.md</button><div data-cc-git></div></aside></div><form class="cc-composer" data-project-composer><label for="project-prompt">Chief Engineer instruction</label><textarea id="project-prompt" data-project-prompt rows="3" maxlength="20000" placeholder="Write an instruction. Enter adds a new line."></textarea><footer><p role="status" data-compose-status></p><select data-compose-model aria-label="Model"></select><button class="primary" data-send-project>Send instruction</button></footer></form><p class="cc-readonly" hidden>This role workspace is read-only.</p></section>`;
     const at = selector => state.body.querySelector(selector);
-    Object.assign(session, {at, box: at("#project-conversation"), input: at("textarea"), model: at("[data-compose-model]"), select: at("[data-session-select]")});
-    session.input.addEventListener("input", event => { event.stopPropagation(); save(draftKey(state), session.input.value); });
+    Object.assign(session, {at, box: at("#project-conversation"), input: at("textarea"), select: at("[data-session-select]")});
+    at("[data-compose-model]").remove();
+    at("[data-cc-new]").hidden = true;
+    at("[data-project-composer] label").textContent = "New Chief Engineer turn (project-wide)";
+    at("[data-compose-status]").insertAdjacentHTML("beforebegin", '<p data-compose-policy></p>');
+    at("[data-cc-history-status]").insertAdjacentHTML("afterend", '<p class="cc-notice" role="status" data-cc-stop-status hidden></p>');
+    session.input.maxLength = 12000;
+    const draft = read(draftKey(state), read(`ecc:cc-draft:${entryKey(state, session)}`, read(`ecc:project-state:${state.id}`, {}).text || ""));
+    session.input.value = typeof draft === "string" ? draft : draft.text ?? "";
+    session.draftRevision = draft.revision;
+    session.input.addEventListener("input", event => { event.stopPropagation(); saveDraft(state); });
     session.box.addEventListener("scroll", () => {
       if (!session.loaded) return;
       scrolls.set(entryKey(state, session), {top: session.box.scrollTop, follow: nearLatest(session.box)});
       if (nearLatest(session.box)) at("[data-project-new-activity]").hidden = true;
     });
-    session.select.addEventListener("change", () => selectSession(state, session.role, session.select.value));
+    session.select.addEventListener("change", event => { event.stopPropagation(); selectSession(state, session.role, session.select.value); });
+    session.select.addEventListener("blur", () => syncSession(state));
     state.body.addEventListener("click", event => {
       const button = event.target.closest("button");
       if (!button) return;
       if (button.dataset.sessionRole && button.dataset.sessionRole !== session.role) selectSession(state, button.dataset.sessionRole, session.settings[button.dataset.sessionRole]);
-      if (button.matches("[data-cc-new]")) selectSession(state, "chief_engineer", "");
       if (button.matches("[data-cc-stop]")) stopSession(state);
       if (button.matches("[data-cc-evidence]")) { const panel = at(".cc-evidence"); panel.hidden = !panel.hidden; button.setAttribute("aria-expanded", String(!panel.hidden)); }
       if (button.matches("[data-project-older]")) { event.stopPropagation(); pollHistory(state, true); }
@@ -185,7 +270,6 @@
   function selectSession(state, role, selected, initial = false) {
     const s = state.session;
     if (!initial && s.role === role && s.selected === selected) return;
-    if (!initial) s.editor.set(entryKey(state, s), [s.input.selectionStart, s.input.selectionEnd, s.input.selectionDirection]);
     s.role = role;
     s.selected = selected;
     s.settings.role = role;
@@ -200,52 +284,175 @@
     s.box.replaceChildren();
     s.at("[data-project-new-activity]").hidden = true;
     s.at("[data-cc-history-status]").hidden = true;
+    s.at("[data-cc-stop-status]").hidden = true;
+    s.at("[data-cc-git]").replaceChildren();
+    s.at("[data-cc-git]")._evidence = null;
     s.at("[data-project-older]").hidden = true;
-    s.at("[data-compose-status]").textContent = "";
-    s.input.value = read(draftKey(state), !selected && role === "chief_engineer" ? read(`ecc:project-state:${state.id}`, {}).text || "" : "");
-    const selection = s.editor.get(entryKey(state, s));
-    if (selection) s.input.setSelectionRange(...selection);
     syncSession(state);
     pollHistory(state);
   }
 
   function syncSession(state) {
-     const s = state.session, agent = viewAgent(state), item = agent?.sessions?.find(session => session.id === s.selected);
-     s.activation = [...(state.activations || []), ...(agent?.activations || [])].find(activation => activation.session_id === s.selected) || null;
-    if (s.selected === undefined && agent?.sessions?.length) { selectSession(state, s.role, agent.sessions[0].id); return; }
+    const s = state.session, agent = viewAgent(state), item = agent?.sessions?.find(session => session.id === s.selected);
+    const records = (agent?.activations || []).filter(record => record.activation_id);
+    if (state.isolated && s.role === "chief_engineer" && records.some(record => record.activation_id === s.pendingActivation)) {
+      const id = s.pendingActivation;
+      s.pendingActivation = null;
+      if (id !== s.selected) { selectSession(state, s.role, id); return; }
+    }
+    s.activation = s.selected ? (state.isolated ? records.find(record => record.activation_id === s.selected) : state.activations?.find(record => record.role === s.role && record.session_id === s.selected)) : null;
+    if (state.isolated && records.length && (s.selected === undefined || (s.selected && !s.activation && !s.loaded && !state.activationError))) {
+      selectSession(state, s.role, records[0].activation_id); return;
+    }
+    if (!state.isolated && s.selected === undefined && agent?.sessions?.length) { selectSession(state, s.role, agent.sessions[0].id); return; }
     const chief = s.role === "chief_engineer", loadedSession = s.monitor?.session;
+    const nav = s.at(".cc-role-nav");
+    const extraRoles = [...new Set([...(state.agents || []).map(item => item.role), s.role])].filter(role => !Object.hasOwn(roles, role));
+    const signature = JSON.stringify(extraRoles);
+    if (nav.dataset.extraRoles !== signature) {
+      nav.querySelectorAll("[data-extra-role]").forEach(button => button.remove());
+      for (const role of extraRoles) {
+        const button = document.createElement("button");
+        Object.assign(button, {type: "button", className: "cc-segment", textContent: roleName(role)});
+        button.dataset.sessionRole = role;
+        button.dataset.extraRole = "";
+        nav.append(button);
+      }
+      nav.dataset.extraRoles = signature;
+    }
     for (const button of state.body.querySelectorAll("[data-session-role]")) {
       const selected = button.dataset.sessionRole === s.role;
       button.classList.toggle("active", selected);
       button.setAttribute("aria-pressed", String(selected));
     }
-    s.at("[data-cc-session-title]").textContent = loadedSession?.title || item?.title || roles[s.role];
-    s.at("[data-cc-session-model]").textContent = `${state.agentError ? "Endpoint observation stale" : endpointLabel(agent)} | Configured: ${agent?.configured_model || "not reported"} | Observed: ${loadedSession?.model || item?.model || "not reported"}`;
-    const choices = [["", "No session selected"], ...(agent?.sessions || []).map(session => [session.id, session.title || session.id])];
+    s.at("[data-cc-session-title]").textContent = loadedSession?.title || item?.title || roleName(s.role);
+    const endpoint = s.activation?.endpoint_key || agent?.endpoint_key;
+    s.at("[data-cc-session-model]").textContent = state.isolated
+      ? ["Isolated execution", endpoint || "Endpoint key not reported", agent?.endpoint_key === endpoint && agent?.inference_host,
+         `Configured: ${!state.rolesError && agent?.configured_model || "not reported"}`, `Observed: ${s.activation?.model || "not reported"}`].filter(Boolean).join(" | ")
+      : `${state.agentError ? "Endpoint observation stale" : endpointLabel(agent)} | Configured: ${agent?.configured_model || "not reported"} | Observed: ${loadedSession?.model || item?.model || "not reported"}`;
+    const choices = state.isolated
+      ? [["", "No activation selected"], ...records.map(record => [record.activation_id, `${record.status || "unknown"} · ${record.session_id || "No session ID"} · ${record.activation_id}`])]
+      : [["", "No session selected"], ...(agent?.sessions || []).map(session => [session.id, session.title || session.id])];
     if (s.selected && !choices.some(([id]) => id === s.selected)) choices.push([s.selected, loadedSession?.title || s.selected]);
+    s.select.setAttribute("aria-label", state.isolated ? "Runtime activation history" : "Authorized session");
     setChoices(s.select, choices, s.selected || "");
-    const models = (agent?.models || []).map(item => [item.id, item.name || item.id]);
-    if (!models.length) models.push(["", "Model inventory unavailable"]);
-    setChoices(s.model, models, s.model.value && models.some(([id]) => id === s.model.value) ? s.model.value : models.find(([id]) => id === (loadedSession?.model || agent?.default_model))?.[0] || models[0][0]);
     s.at("[data-project-composer]").hidden = !chief;
     s.at(".cc-readonly").hidden = chief;
-    s.at("[data-cc-new]").hidden = !chief || !s.selected;
     const stop = s.at("[data-cc-stop]");
-    stop.hidden = !s.selected || !s.loaded;
-    stop.disabled = Boolean(s.stopping);
+    stop.hidden = !s.activation || !["claimed", "sending", "ambiguous"].includes(s.activation.status);
+    stop.disabled = Boolean(s.stopping || state.agentError || state.activationError);
     const send = s.at("[data-send-project]");
-    send.textContent = s.selected ? "Send instruction" : "Start & send";
-     send.disabled = (state.v2 ? false : !s.model.value) || !!s.sending || state.project.metadata?.execution_suspended === true;
-     if (state.v2) s.at("[data-compose-model]").hidden = true;
+    const blocked = chiefTurnBlock(state);
+    send.textContent = "Start Chief turn";
+    send.disabled = Boolean(blocked || sending.has(state.id));
+    s.at("[data-compose-policy]").textContent = blocked || "Starts a new runtime turn, not a reply to the selected session.";
+    const pending = read(uncertaintyKey(state), null);
+    if (pending && !sending.has(state.id)) {
+      const id = pending.id ?? pending;
+      const activation = state.activations?.find(item => item.origin_id === id && (!pending.activationId || item.activation_id === pending.activationId));
+      if (activation) {
+        const completed = !state.agentError && !state.activationError && pending.activationId
+          && activation.status === "completed" && finishChiefTurn(state, id);
+        s.at("[data-compose-status]").textContent = chiefTurnStatus(activation, completed);
+      }
+    }
+    if (state.isolated) { syncActivationHistory(state); return; }
     if (!s.messages.size) {
       const text = s.selected ? s.loaded ? "No messages in this authorized session." : "Waiting for authorized session history." : state.agentError || agent?.status === "disconnected" ? "Session availability could not be verified." : chief ? "No session selected. Choose a session or start one by sending a Chief Engineer instruction." : "No authorized project session selected for this role.";
       if (s.box.firstElementChild?.textContent !== text) s.box.innerHTML = `<p class="cc-empty">${esc(text)}</p>`;
     }
   }
 
+  function chiefTurnBlock(state) {
+    if (!state.projectObserved || state.projectError || state.agentError) return "Current execution policy is unavailable.";
+    if (state.project.metadata?.execution_suspended) return "Project execution is suspended.";
+    if (state.project.metadata?.activation_enabled !== true) return "Activation is disabled for this project.";
+    if (state.chiefConfigured !== true) return "Chief turn access is not configured or has not been observed.";
+    return "";
+  }
+
+  const activationSummary = activation => activation?.status
+    ? `Chief activation ${activation.status}.`
+    : "Chief activation status was not confirmed.";
+  const chiefTurnStatus = (activation, completed) => `${activationSummary(activation)}${completed ? "" : " Draft retained; check evidence before sending again."}`;
+
+  function finishChiefTurn(state, id) {
+    const uncertainty = uncertaintyKey(state), pending = read(uncertainty, null);
+    if ((pending?.id ?? pending) !== id) return false;
+    try { localStorage.removeItem(uncertainty); } catch (_) { return false; }
+    const key = draftKey(state), draft = read(key, null);
+    // A revision distinguishes the submitted draft from edits that restore the same text.
+    if (draft?.revision === id) {
+      save(key, "");
+      const s = mounted(active) && active.id === state.id && active.session;
+      if (s && s.draftRevision === id && s.input.value === draft.text) s.input.value = "";
+    }
+    return true;
+  }
+
+  function syncActivationHistory(state) {
+    const s = state.session, activation = s.activation;
+    const notice = s.at("[data-cc-history-status]");
+    const error = state.activationError || state.agentError;
+    const noticeText = error ? "Runtime activation history is unavailable. Showing the last successful observation if available." : "";
+    notice.hidden = !noticeText;
+    if (notice.textContent !== noticeText) notice.textContent = noticeText;
+    const git = s.at("[data-cc-git]");
+    const reason = "No OpenCode session server or live worktree evidence for isolated roles.";
+    if (git.textContent !== reason) git.textContent = reason;
+
+    const signature = JSON.stringify([s.role, activation]);
+    if (s.activationSignature === signature && s.box.firstElementChild) return;
+    s.activationSignature = signature;
+    if (!activation) {
+      s.box.innerHTML = `<p class="cc-empty">${s.selected ? "This activation is not in the runtime history shown." : "No runtime activation selected for this role."}</p>`;
+      return;
+    }
+    let outcome = activation.outcome;
+    if (typeof outcome === "string") {
+      try { outcome = JSON.parse(outcome); } catch (_) { /* Preserve an unstructured outcome verbatim. */ }
+    }
+    const structured = outcome !== null && typeof outcome === "object" && !Array.isArray(outcome);
+    const result = structured ? outcome.result : outcome;
+    const output = structured ? outcome.output ?? outcome.stdout : null;
+    let envelope = result;
+    if (typeof result === "string") {
+      try { envelope = JSON.parse(result); } catch (_) { /* Not a versioned envelope. */ }
+    }
+    const message = envelope?.version === 1 && envelope.kind === "reply" ? envelope.payload?.message : null;
+    let reply = [message, outcome?.reply, outcome?.reply_text, outcome?.assistant_text, outcome?.model_text,
+                   result?.reply, result?.reply_text, result?.assistant_text, result?.model_text]
+      .find(value => typeof value === "string" && value.trim());
+    if (!reply) {
+      // OpenCode JSON output interleaves model text with non-conversation events.
+      const stream = result?.stdout ?? result?.output ?? output ?? result;
+      const events = typeof stream === "string" ? stream.split("\n").map(line => {
+        try { return JSON.parse(line); } catch (_) { return null; }
+      }) : Array.isArray(stream) ? stream : [stream];
+      const parts = events.filter(event => event?.type === "text" && event.part?.type === "text" && typeof event.part.text === "string");
+      if (parts.length) reply = parts.map(event => event.part.text).join("");
+    }
+    const block = (label, value) => `<section class="session-message cc-message"><header><strong>${esc(label)}</strong></header><div class="session-message-text">${esc(typeof value === "string" ? value : JSON.stringify(value, null, 2))}</div></section>`;
+    const summary = [activation.status, activation.principal_id && `Principal: ${activation.principal_id}`,
+      `Activation: ${activation.activation_id}`, `Session: ${activation.session_id || "not recorded"}`,
+      activation.responsibility_id && `Responsibility: ${activation.responsibility_id}`].filter(Boolean).join("\n");
+    const following = nearLatest(s.box), top = s.box.scrollTop;
+    const saved = scrolls.get(entryKey(state, s));
+    s.box.innerHTML = block("Runtime activation", summary)
+      + (s.role === "chief_engineer" ? block("Operator instruction", typeof activation.instruction === "string" && activation.instruction.trim() ? activation.instruction : "Instruction not recorded in the public activation.") : "")
+      + (reply ? block("Recorded model reply", reply) : "")
+      + (result != null ? block("Runtime result", result) : "")
+      + (output != null ? block("Runtime output", output) : "")
+      + (structured && outcome.diagnostic != null ? block("Runtime diagnostic", outcome.diagnostic) : "")
+      + (!reply && result == null && output == null && !(structured && outcome.diagnostic != null) ? block("Recorded output", "No reply or diagnostic recorded.") : "");
+    s.box.scrollTop = s.loaded ? (following ? s.box.scrollHeight : top) : saved?.top || 0;
+    s.loaded = true;
+  }
+
   function setChoices(select, choices, value) {
     const signature = JSON.stringify(choices);
-    if (select.dataset.choices !== signature && select !== document.activeElement) {
+    if (select.dataset.choices !== signature && (select !== document.activeElement || !select.options.length)) {
       select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
       select.dataset.choices = signature;
     }
@@ -289,7 +496,7 @@
 
   async function pollHistory(state, older = false) {
     const s = state.session;
-    if (!s?.selected || s.inFlight || (older && !s.history?.has_older)) return;
+    if (state.isolated !== false || !s?.selected || s.inFlight || (older && !s.history?.has_older)) return;
     const context = s.context, current = () => mounted(state) && context === s.context;
     const status = s.at("[data-cc-history-status]"), button = s.at("[data-project-older]");
     const params = {role: s.role, session_id: s.selected, project_id: state.id};
@@ -317,63 +524,57 @@
   }
 
   async function stopSession(state) {
-    const s = state.session, context = s.context, status = s.at("[data-cc-history-status]"), button = s.at("[data-cc-stop]");
-    if (!s.selected || s.stopping || !confirm(`Request a stop for this ${roles[s.role]} session?`)) return;
+    const s = state.session, context = s.context, status = s.at("[data-cc-stop-status]"), button = s.at("[data-cc-stop]");
+    if (!s.activation || button.hidden || button.disabled || !confirm(`Request a stop for this ${roleName(s.role)} activation?`)) return;
     s.stopping = button.disabled = true;
     try {
-       const result = state.v2 && s.activation
-         ? await mutate("v2/activation-stop", {project_id: state.id, activation_id: s.activation.activation_id})
-         : await mutate("agents/stop", {role: s.role, session_id: s.selected, project_id: state.id});
+      const result = await mutate("v2/activation-stop", {project_id: state.id, activation_id: s.activation.activation_id});
       if (!mounted(state) || s.context !== context) return;
       status.hidden = false;
        const outcome = result.outcome || result.activation?.status;
-       status.textContent = ["stopped", "STOPPED", "cancelled", "CANCELLED"].includes(outcome) ? "Stop confirmed." : "Stop requested; termination not confirmed.";
+      status.textContent = outcome === "stopped" ? "Runtime recorded the activation as stopped." : "Stop requested; termination not confirmed.";
+      observe(state);
     } catch (error) { if (mounted(state) && s.context === context) { status.hidden = false; status.textContent = `${error.message}. Stop not confirmed.`; } }
     finally { s.stopping = false; if (mounted(state)) syncSession(state); }
   }
 
   async function sendInstruction(state) {
-    const s = state.session, context = s.context, text = s.input.value, model = s.model.value;
-    const status = s.at("[data-compose-status]"), uncertainty = `ecc:prompt-uncertain:${state.id}`, key = draftKey(state);
-    const current = () => mounted(state) && s.context === context;
-    if (s.sending || s.role !== "chief_engineer" || (!state.v2 && !model) || state.project.metadata?.execution_suspended) return;
+    const s = state.session, text = s.input.value, uncertainty = uncertaintyKey(state);
+    const status = s.at("[data-compose-status]"), id = requestId();
+    if (sending.has(state.id) || s.role !== "chief_engineer" || chiefTurnBlock(state)) return;
     if (!text.trim()) { status.textContent = "Enter an instruction first."; return; }
     try {
-      if (localStorage.getItem(uncertainty) && !confirm("A previous instruction may have been delivered. Check history before sending again. Send anyway?")) return;
-      localStorage.setItem(uncertainty, "pending");
+      if (localStorage.getItem(uncertainty) && !confirm("A previous turn may have been delivered. Check its evidence before starting a new turn. Continue?")) return;
+      saveDraft(state, id);
+      save(uncertainty, id);
+      if (read(uncertainty, null) !== id) throw new Error("Storage unavailable");
     } catch (_) { status.textContent = "Browser storage is needed to track delivery uncertainty."; return; }
-    s.sending = true;
+    sending.add(state.id);
     syncSession(state);
-    status.textContent = "Delivering instruction...";
-    let sessionId = s.selected;
+    status.textContent = "Requesting a Chief turn...";
     try {
-      if (!current()) { localStorage.removeItem(uncertainty); return; }
-      const result = state.v2
-        ? await mutate("v2/chief-turn", {project_id: state.id, instruction: text})
-        : await (async () => {
-            if (!sessionId) sessionId = (await mutate("chief-engineer/session", {project_id: state.id, model})).session.id;
-            return mutate("chief-engineer/prompt", {project_id: state.id, session_id: sessionId, model, text});
-          })();
-      if (result.accepted !== true) throw new Error("Delivery not acknowledged");
-      localStorage.removeItem(uncertainty);
-      if (read(key, "") === text) save(key, "");
-      if (current()) {
-        if (!state.v2 && !s.selected) selectSession(state, "chief_engineer", sessionId);
-        else if (s.input.value === text) s.input.value = "";
-        status.textContent = "Instruction acknowledged.";
-         if (state.v2) { status.textContent = result.activation?.status === "completed" ? "Chief activation completed." : "Chief activation accepted."; observe(state); }
-         else pollHistory(state);
+      const result = await mutate("v2/chief-turn", {project_id: state.id, instruction: text}, id);
+      const activation = result.activation;
+      const completed = result.accepted === true && activation?.status === "completed" && finishChiefTurn(state, id);
+      // Only an acknowledged in-flight activation can resolve uncertainty by polling.
+      if (result.accepted === true && activation?.activation_id && ["claimed", "sending"].includes(activation.status) && read(uncertainty, null) === id) {
+        save(uncertainty, {id, activationId: activation.activation_id});
+      }
+      status.textContent = chiefTurnStatus(activation, completed);
+      if (activation?.activation_id && mounted(state) && s.role === "chief_engineer") {
+        // Select once the record appears in the project-scoped activation list.
+        s.pendingActivation = activation.activation_id;
       }
     } catch (error) {
-      if (current()) {
-        if (!s.selected && sessionId) { save(`ecc:cc-draft:${state.id}:chief_engineer:${sessionId}`, s.input.value); selectSession(state, "chief_engineer", sessionId); }
-        status.textContent = `${error.message}. Delivery not confirmed; check history before retrying. Draft preserved.`;
-      }
-    } finally { s.sending = false; if (mounted(state)) syncSession(state); }
+      status.textContent = `${error.message}. Delivery not confirmed; check evidence before retrying. Draft retained.`;
+    } finally {
+      sending.delete(state.id);
+      if (active?.session && active.id === state.id && mounted(active)) { syncSession(active); observe(active); }
+    }
   }
 
   setInterval(() => { if (active && mounted(active)) pollHistory(active); }, 5000);
   setInterval(() => { if (active && mounted(active)) observe(active); }, 12000);
   document.querySelector("#logout").addEventListener("click", () => { active = null; scrolls.clear(); });
-  window.controlCenter = {mount, observeProject, updateChrome};
+  window.controlCenter = {mount, observeProject, updateChrome, openProjectSetup};
 })();

@@ -312,7 +312,72 @@ def test_v2_chief_turn_uses_server_bound_runtime_principal(tmp_path, monkeypatch
     result = state.v2_start_chief_turn("project", "define the milestone", "request-1", "now")
     assert result["accepted"] is True
     assert calls == [("chief-token", "v2_start_chief_turn", {"project_id": "project", "request_id": "request-1", "instruction": "define the milestone"})]
-    assert state.operator_store.sessions_for_project("project", "chief_engineer") == {"session-1"}
+    assert state.operator_store.sessions_for_project("project", "chief_engineer") == set()
+
+
+def test_confined_overview_uses_only_project_runtime_roles_and_activations(tmp_path, monkeypatch):
+    from agent_bridge_dashboard.app import RuntimeClient, RuntimeRejection
+
+    state = DashboardState("live", RuntimeClient("http://runtime", "read-token"), session_config={
+        "_v2_projects": ["confined"], "_v2_owner_token": "owner-token",
+        "_chief_projects": [{"project_id": "confined", "directory": str(tmp_path)}],
+        "chief_engineer": {"url": "http://shared", "credentials_file": "unused"},
+    })
+    class ForbiddenSessionClient:
+        def __getattr__(self, method):
+            __import__("pytest").fail(f"Confined project called legacy OpenCode {method}")
+
+    state.session_clients["chief_engineer"] = ForbiddenSessionClient()
+    state.operator_store.save_session("chief_engineer", "confined", str(tmp_path), "legacy/model", "old-id", "now")
+    activation = {"activation_id": "turn-1", "project_id": "confined", "principal_id": "chief-1",
+                  "role": "chief_engineer", "endpoint_key": "systemd-s1-opencode-a", "status": "completed",
+                  "model": "runtime/model", "session_id": "runtime-session", "responsibility_id": "r1",
+                  "instruction": "Report progress", "outcome": '{"result":{"reply":"Exact <reply>\\nsecond line"}}'}
+
+    def transport(method, path, body):
+        request = __import__("json").loads(body)
+        if request["op"] == "v2_execution_roles":
+            assert request["params"] == {"project_id": "confined"}
+            return {"result": {"roles": [
+                {"principal_id": "chief-1", "role": "chief_engineer", "worker_slot": None,
+                 "model": "configured/model", "endpoint_key": "systemd-s1-opencode-a", "inference_host": None},
+                {"principal_id": "impl-2", "role": "worker", "worker_slot": "b",
+                 "model": "worker/model", "endpoint_key": "systemd-s1-opencode-b", "inference_host": "thor-b"},
+            ]}}
+        assert request["op"] == "v2_activation_list"
+        assert request["params"] == {"project_id": "confined", "limit": 100}
+        return {"result": {"activations": [activation, {**activation, "project_id": "other"}, {
+            **activation, "activation_id": "turn-2", "role": "worker", "principal_id": "impl-2",
+            "session_id": None, "status": "sending",
+        }]}}
+
+    monkeypatch.setattr(state.v2_owner, "_request", transport)
+    overview = state.session_overview("confined")
+    agents = {agent["role"]: agent for agent in overview["agents"]}
+    assert overview["isolated"] is True
+    assert agents["chief_engineer"]["configured_model"] == "configured/model"
+    assert agents["chief_engineer"]["activations"] == [activation]
+    assert agents["worker_b"]["inference_host"] == "thor-b"
+    assert agents["worker_b"]["activations"][0]["activation_id"] == "turn-2"
+    assert all(not agent["sessions"] for agent in agents.values())
+    for action in (
+        lambda: state.session_monitor("chief_engineer", "old-id", project_id="confined"),
+        lambda: state.session_monitor("chief_engineer", "old-id"),
+        lambda: state.chief_preflight("confined", "legacy/model"),
+        lambda: state.stop_agent("chief_engineer", "confined", "old-id", "stop", "now"),
+    ):
+        with __import__("pytest").raises(RuntimeRejection, match="runtime activation"):
+            action()
+
+    def missing_role_rpc(method, path, body):
+        if __import__("json").loads(body)["op"] == "v2_execution_roles":
+            raise RuntimeRejection(404, "unknown operation")
+        return transport(method, path, body)
+
+    monkeypatch.setattr(state.v2_owner, "_request", missing_role_rpc)
+    fallback = state.session_overview("confined")
+    assert fallback["execution_roles_unavailable"] is True
+    assert next(agent for agent in fallback["agents"] if agent["role"] == "chief_engineer")["activations"] == [activation]
 
 
 def test_v2_unknown_turn_reconciles_without_resubmission(tmp_path, monkeypatch):
@@ -372,6 +437,25 @@ def test_project_registration_uses_authenticated_narrow_runtime_mutations():
         assert result["accepted"] is True
         assert [call[0] for call in calls] == ["project_create", "project_set_mode"]
         assert state.register_project("New", "/tmp/new", "hierarchical", "req-1", "later") == result
+
+
+def test_registration_reports_created_project_when_mode_update_fails():
+    calls = []
+
+    class Runtime:
+        def mutate(self, operation, params):
+            calls.append(operation)
+            if operation == "project_create":
+                return {"result": {"project_id": "proj-new", "metadata": {"orchestration_mode": "direct"}}}
+            raise RuntimeErrorState("mode unavailable")
+
+    state = DashboardState("live", Runtime())
+    result = state.register_project("New", "/tmp/new", "hierarchical", "req-1", "now")
+    assert result["accepted"] is True
+    assert result["project"]["project_id"] == "proj-new"
+    assert result["mode_confirmed"] is False
+    assert state.register_project("New", "/tmp/new", "hierarchical", "req-1", "later") == result
+    assert calls == ["project_create", "project_set_mode"]
 
 
 def test_usage_totals_deduplicate_cumulative_session_snapshots():

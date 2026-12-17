@@ -17,7 +17,7 @@
   const roleLabel = role => ({chief_engineer: "Chief Engineer", engineering_manager: "Engineering Manager", worker_a: "Worker A", worker_b: "Worker B"}[role] || label(role));
   const responsibility = row => row.responsibility || row;
   const isOpen = row => ["assigned", "acknowledged"].includes(responsibility(row).state);
-  const kind = task => ({RUNNING: "Active work", READY: "Ready & queued", QUEUED: "Ready & queued", PENDING_DEPS: "Waiting", AWAITING_REVIEW: "Pending review", AWAITING_INTEGRATION: "Waiting", BLOCKED: "Blocked", COMPLETED: "Completed"}[task.state] || label(task.state));
+  const taskStages = {READY: "Ready (not queued)", QUEUED: "Queued (not running)", PENDING_DEPS: "Waiting for dependencies", AWAITING_REVIEW: "Awaiting review", AWAITING_INTEGRATION: "Awaiting Git integration", COMPLETED: "Task complete; see integration evidence"};
   const sectionLink = (state, view, title) => link(state.project, view, title);
   let current;
 
@@ -47,14 +47,15 @@
   }
 
   function agents(state) {
-    return panel("Engineering team", `<div class="cc-team">${roles.map(role => {
+    const observedRoles = [...new Set([...roles, ...(state.agents || []).map(agent => agent.role)])];
+    return panel("Engineering team", `<div class="cc-team">${observedRoles.map(role => {
       const agent = state.agents?.find(item => item.role === role);
-      const activation = [...(state.activations || []), ...(agent?.activations || [])].filter(item => item.role === role).sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
-      const people = (state.principals || []).filter(p => p.role === role && !role.startsWith("worker_"));
-      const rows = (state.responsibilities || []).filter(row => isOpen(row) && people.some(p => p.principal_id === responsibility(row).owner_id));
-      const queuesKnown = people.length && state.responsibilities && !state.cursors?.responsibilities;
-      const endpoint = state.agentError ? "Observation stale" : agent?.endpoint_reachable === true || agent?.status === "available" ? "Endpoint reachable" : agent?.endpoint_reachable === false || agent?.status === "disconnected" ? "Endpoint unreachable" : "Endpoint not observed";
-       return `<button class="cc-role" type="button" data-role-open="${role}"><span class="cc-role-title"><strong>${roleLabel(role)}</strong><span aria-hidden="true">↗</span></span><small>${esc(agent?.configured_model || activation?.model || "Configured model not reported")}</small><span>${esc(endpoint)}</span><small>Execution: ${esc(activation?.status || "not observed")}</small><small>${activation?.session_id ? `Activation ${esc(activation.activation_id)} · session ${esc(activation.session_id)}` : agent?.sessions?.length ? "Authorized session available" : endpoint === "Endpoint reachable" ? "No bound session" : "Session availability unknown"}</small>${rows[0] ? `<small>${label(responsibility(rows[0]).kind)} · ${esc(responsibility(rows[0]).owner_id)}</small>` : ""}<small>${queuesKnown ? `${rows.filter(row => responsibility(row).state === "acknowledged").length} acknowledged · ${rows.filter(row => responsibility(row).state === "assigned").length} assigned · ${rows.filter(row => responsibility(row).kind === "review").length} open reviews` : role.startsWith("worker_") ? "Worker principal mapping not reported" : "Queue totals not observed"}</small></button>`;
+      const activation = agent?.activations?.[0] || (state.activations || []).filter(item => item.role === role).sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+      const principals = agent?.principal_id ? [agent.principal_id] : (state.principals || []).filter(p => p.role === role && !role.startsWith("worker")).map(p => p.principal_id);
+      const rows = (state.responsibilities || []).filter(row => isOpen(row) && principals.includes(responsibility(row).owner_id));
+      const queuesKnown = principals.length && state.responsibilities && !state.cursors?.responsibilities;
+      const endpoint = [agent?.endpoint_key || activation?.endpoint_key, agent?.inference_host].filter(Boolean).join(" · ");
+      return `<button class="cc-role" type="button" data-role-open="${esc(role)}"><span class="cc-role-title"><strong>${esc(role === "worker" ? "Worker (slot not reported)" : roleLabel(role))}</strong><span aria-hidden="true">↗</span></span><small>Configured model: ${esc(agent?.configured_model || "not reported")}</small>${activation?.model ? `<small>Observed model: ${esc(activation.model)}</small>` : ""}<span>${esc(state.agentError ? "Observation stale" : endpoint || "Execution endpoint not reported")}</span><small>Execution: ${esc(activation?.status || agent?.status || "not observed")}</small><small>${activation?.activation_id ? `Activation ${esc(activation.activation_id)} · ${activation.session_id ? `session ${esc(activation.session_id)}` : "session ID not recorded"}` : "No activation observed"}</small>${rows[0] ? `<small>${label(responsibility(rows[0]).kind)} · ${esc(responsibility(rows[0]).owner_id)}</small>` : ""}<small>${queuesKnown ? `${rows.filter(row => responsibility(row).state === "acknowledged").length} acknowledged · ${rows.filter(row => responsibility(row).state === "assigned").length} assigned · ${rows.filter(row => responsibility(row).kind === "review").length} open reviews` : role.startsWith("worker") && !principals.length ? "Worker principal mapping not reported" : "Queue totals not observed"}</small></button>`;
     }).join("")}</div>`);
   }
 
@@ -67,7 +68,19 @@
   }
 
   function taskCards(state, rows) {
-    return panel("Tasks & deliverables", rows.length ? rows.map((row, index) => { const task = row.task || row; const decisions = row.decisions || row.reviews || []; return `<details class="cc-row org-record" data-preserve-key="task:${esc(task.task_id || index)}"><summary><strong>${esc(task.title)}</strong> ${pill(task.state)}</summary><div class="cc-stack">${detail("Specification", task.spec)}<small>${esc(task.task_id)}</small>${detail("Assigned to", row.responsibility?.owner_id || row.current_responsibility?.owner_id)}${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}<h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}<h4>Submissions</h4>${list(row.submissions, item => { const s = item.submission || item; return `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`; })}<h4>Manager decisions</h4>${list(decisions, d => `${label(d.verdict)}: ${esc(d.feedback)} <small>${esc(d.submission_id)}</small>`)}<h4>Git integration</h4>${list(row.integrations, item => { const result = item.integration || item; return `${label(result.status)} <code>${esc(result.merged_commit || item.candidate_commit || result.integration_id)}</code>`; })}<p>${link(state.project, "acceptance", "Milestone verification and acceptance", task.milestone_id)}</p></div></details>`; }).join("") : empty("No milestone tasks recorded."));
+    return panel("Tasks & deliverables", rows.length ? rows.map(row => {
+      const {task, responsibility: assigned, activation, submissions, decisions, integrations} = row;
+      const stage = taskStages[task.state] || task.state;
+      return `<details class="cc-row org-record" data-preserve-key="task:${esc(task.task_id)}"><summary><strong>${esc(task.title)}</strong> ${pill(stage)}</summary><div class="cc-stack">
+        ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
+        ${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}${detail("Runtime activation", activation ? `${activation.status} (${activation.activation_id})` : "Not observed")}
+        ${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}
+        <h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}
+        <h4>Submissions</h4>${list(submissions, s => `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`)}
+        <h4>Manager decisions</h4>${list(decisions, d => `${label(d.verdict)}: ${esc(d.feedback)} <small>${esc(d.submission_id)}</small>`)}
+        <h4>Git integration</h4>${list(integrations, i => `${pill(i.status)} <small>${esc(i.integration_id)} · submission ${esc(i.submission_id)}</small>${i.merged_commit && i.status === "merged" ? detail("Landed commit", i.merged_commit) : i.candidate_commit ? detail("Candidate commit (not confirmed landed)", i.candidate_commit) : ""}`)}
+        <p>${link(state.project, "acceptance", "Milestone verification and Product Owner acceptance", task.milestone_id)}</p></div></details>`;
+    }).join("") : empty("No milestone tasks recorded."));
   }
 
   function activity(state, rows) {
@@ -76,7 +89,12 @@
     const principalRole = id => state.principals?.find(item => item.principal_id === id)?.role;
     const filtered = rows.filter(row => { const c = row.communication || row; return (!role || principalRole(c.sender_id) === role || principalRole(c.recipient_id) === role) && (!milestone || c.milestone_id === milestone); });
     const milestones = [...new Set(rows.map(row => (row.communication || row).milestone_id).filter(Boolean))];
-    return panel("Engineering activity", `<div class="org-links"><label>Role <select data-org-activity-role><option value="">All roles</option>${[...new Set((state.principals || []).map(item => item.role))].map(item => `<option value="${esc(item)}" ${role === item ? "selected" : ""}>${roleLabel(item)}</option>`).join("")}</select></label><label>Milestone <select data-org-activity-milestone><option value="">All milestones shown</option>${milestones.map(item => `<option value="${esc(item)}" ${milestone === item ? "selected" : ""}>${esc(state.milestones?.get(item) || item)}</option>`).join("")}</select></label><a href="#jobs-events">Raw jobs & events</a></div><div class="cc-feed">${filtered.length ? filtered.map(row => { const c = row.communication || row; return `<article class="cc-row org-record" data-communication="${esc(c.communication_type)}"><header><strong>${esc(c.sender_id)} <small>${label(principalRole(c.sender_id) || "role unknown")}</small> → ${esc(c.recipient_id)} <small>${label(principalRole(c.recipient_id) || "role unknown")}</small></strong><time>${esc(stamp(c.created_at))}</time></header><p>${pill(c.communication_type)} ${pill(c.delivery_state)}</p><div class="session-message-text">${esc(c.content)}</div><small>${[state.milestones?.get(c.milestone_id) || c.milestone_id, c.task_id, c.evidence_id].filter(Boolean).map(esc).join(" · ")} · Event ${esc(c.related_event_id)} · Receipt ${c.receipt_acknowledged_at ? "acknowledged" : "not acknowledged"}</small></article>`; }).join("") : empty("No durable communications match these filters.")}</div>`);
+    return panel("Engineering activity", `<div class="org-links"><label>Role <select data-org-activity-role><option value="">All roles</option>${[...new Set((state.principals || []).map(item => item.role))].map(item => `<option value="${esc(item)}" ${role === item ? "selected" : ""}>${roleLabel(item)}</option>`).join("")}</select></label>${state.milestone ? link(state.project, "activity", "Clear milestone scope") : `<label>Milestone <select data-org-activity-milestone><option value="">All milestones shown</option>${milestones.map(item => `<option value="${esc(item)}" ${milestone === item ? "selected" : ""}>${esc(state.milestones?.get(item) || item)}</option>`).join("")}</select></label>`}<a href="#jobs-events">Raw jobs & events</a></div>
+      ${state.milestone ? detail("Milestone scope", state.milestones?.get(state.milestone) || state.milestone) : ""}${state.cursor ? empty("Filters apply to loaded records. Load more to search the next page.") : ""}
+      <div class="cc-feed">${filtered.length ? filtered.map(c => `<article class="cc-row org-record" data-communication="${esc(c.communication_type)}"><header><strong>${esc(c.sender_id)} <small>${label(principalRole(c.sender_id) || "role unknown")}</small> → ${esc(c.recipient_id)} <small>${label(principalRole(c.recipient_id) || "role unknown")}</small></strong><time>${esc(stamp(c.created_at))}</time></header>
+        <p>${pill(c.communication_type)}</p><div class="session-message-text">${esc(c.content)}</div>
+        ${detail("Delivery", `${c.delivery_state || "not reported"}${c.delivered_at ? ` at ${stamp(c.delivered_at)}` : ""}`)}${detail("Receipt", c.receipt_acknowledged_at ? `acknowledged by ${c.receipt_acknowledged_by || "unreported recipient"} at ${stamp(c.receipt_acknowledged_at)}` : "not acknowledged")}
+        ${c.last_error ? detail("Last delivery error", c.last_error) : ""}<small>${[state.milestones?.get(c.milestone_id) || c.milestone_id, c.task_id, c.evidence_id, `Event ${c.related_event_id}`].filter(Boolean).map(esc).join(" · ")}</small></article>`).join("") : empty("No loaded communications match these filters.")}</div>`);
   }
 
   function acceptance(state, rows) {

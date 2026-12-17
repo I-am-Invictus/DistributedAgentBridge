@@ -16,10 +16,11 @@ and the Chief Engineer invocation. Browser requests contain only the selected
 authorized project, instruction, and an idempotency key. The browser cannot
 choose a runtime principal or create a standalone V2 session.
 
-The returned activation and session identities are retained in the operator
-store and are used to authorize later session-history reads. Unknown delivery
-is persisted against the original request identity; a later refresh reconciles
-an activation with the same runtime origin instead of submitting a replacement.
+For confined projects, history comes from the project-scoped
+`v2_activation_list` (latest 100 records). A session ID is runtime metadata, not
+an authorization to query a shared OpenCode server. Unknown delivery is persisted
+against the original request identity and can be reconciled with a runtime
+activation with the same origin, without submitting a replacement.
 
 The dashboard exposes explicit activation enable/disable, project suspension
 and resume, and activation/session stop requests. Suspension is shown as a
@@ -35,8 +36,13 @@ does not convert a completed session or model response into milestone
 completion. Exact evidence and revision checks remain runtime-owned.
 
 Role cards and session views display configured and observed values separately.
-Endpoint reachability is not treated as proof of execution, and an endpoint or
-provider alias is not used to infer a physical inference host.
+Configured role, worker slot, endpoint key, model, and inference host come
+from `v2_execution_roles`. If that RPC is not yet available, observed records
+remain visible; the dashboard does not infer a worker slot or host from the
+endpoint key. The Sessions tab shows activation status and recorded output,
+not a live transcript. Explicit reply text is labeled separately from runner
+results and diagnostics. An absent public Chief instruction is labeled as
+not recorded; the dashboard does not substitute a local draft.
 
 ## Usability and security
 
@@ -120,10 +126,28 @@ source was modified.
 
 - The dashboard must receive `_v2_owner_token` and `_v2_chief_token` from the
   deployment's server-side principal configuration.
-- Session-history inspection for fake adapter activations remains bounded by
-  the fixture adapter: activation/session identities are authoritative, while
-  production OpenCode message transport still requires configured role session
-  endpoints.
+- Confined roles have no OpenCode session server. Live acceptance of the new
+  role inventory and public instruction fields requires the runtime update.
 - Production Worker B connectivity, credential isolation, confinement,
   capability policy, deployment authorization, and T2 acceptance remain
   outside D2 and are not deployed by this branch.
+
+## Isolated History Cost Check
+
+| Principle | Evidence for this follow-up |
+| --- | --- |
+| 1 | `_v2_session_overview` uses deterministic, read-only runtime calls. |
+| 2 | No change to runtime model selection or scheduling. |
+| 3 | Existing explicit Chief action and runtime authorization are unchanged. |
+| 4 | Activation browsing needs runtime read access, not provider credentials. |
+| 5 | The overview poll never invokes inference. |
+| 6 | Polling does not activate any role. |
+| 7 | No change to runtime decision scheduling. |
+| 8 | The existing 100-record limit remains; the UI reuses the overview poll without fetching another transcript. |
+| 9 | Existing request identity and reconciliation are retained; browsing never resubmits. |
+| 10 | Models and endpoints are reported by runtime records rather than pinned by the dashboard. |
+| 11 | No routing policy was introduced. |
+| 12 | No usage or costs are inferred from activation output. |
+| 13 | No budget or provider controls changed. |
+| 14 | There is no automatic retry or expensive-model escalation. |
+| 15 | Server and Chromium regressions cover isolation, exact output, and poll stability. |
