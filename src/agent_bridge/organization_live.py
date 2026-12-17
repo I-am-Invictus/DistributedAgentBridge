@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -39,6 +40,8 @@ from .organization_activation import (
 from .runtime.identity import EngineeringPrincipal, authorize
 from . import organization as org
 from .organization_agent_actions import EngineeringActionProcessor, action_protocol
+from .verified_git import VerifiedGit
+from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +109,10 @@ class ActivationCoordinator:
         self._wake_task: Optional[asyncio.Task[None]] = None
         self._wake_pending = False
         self._dispatch_lock = asyncio.Lock()
+        self._assignment_worktrees = WorktreeManager(
+            worktree_root=os.path.join(os.path.dirname(os.path.abspath(service.store.db_path)), "v2-worker-worktrees"),
+            store=service.store,
+        )
         # Small coordinator fakes used by the transport tests do not expose
         # the organization boundary; real BridgeService instances always do.
         self.actions = (EngineeringActionProcessor(service)
@@ -301,15 +308,18 @@ class ActivationCoordinator:
             # can be reconciled after that boundary, and the task must not
             # leak an unhandled exception during teardown.
             return
+        except Exception:
+            logger.exception("live handoff or activation reconciliation is blocked")
 
     async def scan_and_dispatch(self) -> None:
         try:
             async with self._dispatch_lock:
                 rows = self.service.store.connection.execute(
-                    "SELECT responsibility_id, project_id, owner_id, owner_role, revision "
+                    "SELECT responsibility_id, project_id, owner_id, owner_role, revision, task_id "
                     "FROM engineering_responsibilities WHERE state IN ('assigned','acknowledged') "
                     "ORDER BY created_at, responsibility_id LIMIT 200"
                 ).fetchall()
+                pending = []
                 for row in rows:
                     item = self._bindings.get(row["owner_id"])
                     if item is None or item[0].role != row["owner_role"]:
@@ -321,19 +331,11 @@ class ActivationCoordinator:
                     if principal is None:
                         continue
                     try:
-                        context = self.service.organization.role_context(
-                            principal,
-                            org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
-                        )
-                        if hasattr(context, "model_dump"):
-                            context = context.model_dump(mode="json")
-                        instruction = json.dumps({"responsibility": context, "directive": "execute the assigned responsibility"}, sort_keys=True, separators=(",", ":"))
-                        await self._claim_and_dispatch(item[0], item[1], project_id=row["project_id"],
-                                                       origin_id=row["responsibility_id"], origin_revision=row["revision"],
-                                                       instruction=instruction, responsibility_id=row["responsibility_id"],
-                                                       expected_revision=row["revision"])
+                        pending.append(self._dispatch_responsibility(row, principal, item))
                     except (ActivationConflict, PermissionError, KeyError, ValueError):
                         continue
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
         finally:
             current = asyncio.current_task()
             if self._wake_task is current:
@@ -341,6 +343,42 @@ class ActivationCoordinator:
             if self._wake_pending:
                 self._wake_pending = False
                 self.wakeup()
+
+    async def _dispatch_responsibility(self, row, principal, item) -> None:
+        binding, adapter = item
+        if row["owner_role"] == "worker":
+            project = self.service.organization._project(row["project_id"])
+            target = project.metadata.get("integration_target_branch")
+            git = VerifiedGit(project.repo_path)
+            base = git.ref(target) if isinstance(target, str) and target.startswith("refs/heads/") else None
+            if not base:
+                base = git.run("rev-parse", "HEAD").stdout.decode().strip()
+            info = self._assignment_worktrees.create_for_assignment(
+                project.repo_path, row["responsibility_id"], base,
+            )
+            binding = LiveRoleBinding(
+                principal_id=binding.principal_id, role=binding.role,
+                endpoint_key=binding.endpoint_key, working_directory=info.path,
+                capabilities=binding.capabilities, context_budget=binding.context_budget,
+            )
+        context = self.service.organization.role_context(
+            principal,
+            org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
+        )
+        if hasattr(context, "model_dump"):
+            context = context.model_dump(mode="json")
+        instruction = json.dumps({
+            "responsibility": context,
+            "responsibility_record": dict(self.service.organization._responsibility(
+                row["project_id"], row["responsibility_id"])),
+            "directive": "execute the assigned responsibility and return exactly one typed engineering action",
+        }, sort_keys=True, separators=(",", ":"))
+        await self._claim_and_dispatch(
+            binding, adapter, project_id=row["project_id"],
+            origin_id=row["responsibility_id"], origin_revision=row["revision"],
+            instruction=instruction, responsibility_id=row["responsibility_id"],
+            expected_revision=row["revision"],
+        )
 
     async def startup_recovery(self) -> None:
         """Observe persisted sessions; never create a replacement session."""
@@ -374,7 +412,10 @@ class ActivationCoordinator:
                 logger.exception("could not observe persisted activation %s", activation.activation_id)
         handoffs = getattr(self.service, "handoffs", None)
         if handoffs is not None:
-            await handoffs.reconcile()
+            try:
+                await handoffs.reconcile()
+            except Exception:
+                logger.exception("startup handoff reconciliation is blocked")
 
     async def shutdown(self) -> None:
         if self._wake_task is not None and not self._wake_task.done():

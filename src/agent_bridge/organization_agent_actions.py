@@ -116,7 +116,8 @@ _SCHEMAS = {
 }
 
 ROLE_ACTIONS = {
-    "chief_engineer": frozenset({"create_milestone", "advance_milestone", "review_consolidation"}),
+    "chief_engineer": frozenset({"create_milestone", "advance_milestone",
+                                  "acknowledge_responsibility", "review_consolidation"}),
     "engineering_manager": frozenset({"acknowledge_responsibility", "start_execution",
                                        "review_deliverable", "consolidate_deliverables"}),
     "worker": frozenset({"acknowledge_responsibility", "submit_deliverable"}),

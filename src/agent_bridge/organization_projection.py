@@ -58,6 +58,16 @@ def project_projection(org, principal, params):
             action = "Acknowledge assignment" if row["state"] == "assigned" else ACTIONS.get(row["kind"], "Review the bound engineering package")
             return {"waiting_reason": f"Waiting for {row['owner_id']}", "next_action": f"{row['owner_id']}: {action}"}
 
+        def activation(row):
+            activation = conn.execute(
+                "SELECT activation_id, status, principal_id, role, endpoint_key, model, session_id, "
+                "created_at, updated_at, sent_at, completed_at, outcome "
+                "FROM v2_activations WHERE project_id = ? AND responsibility_id = ? "
+                "ORDER BY created_at DESC, activation_id DESC LIMIT 1",
+                (pid, row["responsibility_id"]),
+            ).fetchone()
+            return dict(activation) if activation else None
+
         def roadmap(row):
             milestone = TaskStore._row_to_milestone(row)
             deps = org._dependencies(milestone.milestone_id)
@@ -105,7 +115,7 @@ def project_projection(org, principal, params):
                 if params.section == "roadmap":
                     item = roadmap(row)
                 elif params.section == "responsibilities":
-                    item = {"responsibility": item, **waiting(row)}
+                    item = {"responsibility": item, "activation": activation(row), **waiting(row)}
                 elif params.section == "communications":
                     item = org._communication(pid, row["communication_id"]).model_dump(mode="json")
                     item.pop("idempotency_key", None)
@@ -117,7 +127,7 @@ def project_projection(org, principal, params):
                     integrations = [dict(i) for i in conn.execute("SELECT i.status,i.integration_id,i.merged_commit,v.candidate_commit,v.submission_id FROM v2_integration_intents v JOIN integrations i USING(integration_id) WHERE v.project_id=? AND v.task_id=? ORDER BY v.updated_at DESC LIMIT 20", (pid, task_id))]
                     item = {"task": TaskStore._row_to_task(row).model_dump(mode="json"), "submissions": submissions, "decisions": decisions, "integrations": integrations}
                     if r:
-                        item.update(responsibility=dict(r), **waiting(r))
+                        item.update(responsibility=dict(r), activation=activation(r), **waiting(r))
                     elif row["state"] == "AWAITING_INTEGRATION":
                         item.update(waiting_reason="Manager accepted the deliverable; Git landing is not yet verified", next_action="Chief Engineer: review the consolidated package and authorize integration")
                     elif row["state"] == "COMPLETED":
