@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,6 +79,34 @@ async def test_completed_activation_applies_and_replays_one_action(tmp_path):
         assert first == second
         assert service.store.connection.execute("SELECT count(*) FROM milestones").fetchone()[0] == 1
         assert service.store.connection.execute("SELECT status FROM v2_action_receipts").fetchone()[0] == "applied"
+    finally:
+        service.store.close()
+
+
+def test_completed_activation_cannot_apply_after_lease_loss(tmp_path):
+    config = tmp_path / "workers.yaml"
+    config.write_text("workers: []\n")
+    principal = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+    service = BridgeService(str(tmp_path / "runtime.db"), str(config), engineering_principals=(principal,))
+    try:
+        TaskStore(service.store).insert_project(Project(
+            project_id="p", name="P", repo_path=str(tmp_path), metadata={"activation_enabled": True}
+        ))
+        activation = service.live.ledger.claim(
+            project_id="p", slot_kind="chief_turn", origin_id="turn", origin_revision=0,
+            principal_id="chief", role="chief_engineer", context_digest="a" * 64,
+            endpoint_key="local", model="local/model")
+        service.live.ledger.mark_sending(activation.activation_id, session_id="session")
+        service.live.ledger.mark_completed(
+            activation.activation_id, outcome=json.dumps({"state": "succeeded"}))
+        service.live.lease = SimpleNamespace(generation=activation.lease_generation, owns=lambda: False)
+        processor = EngineeringActionProcessor(service)
+        with pytest.raises(ActionError, match="lease"):
+            processor.apply(activation.activation_id, json.dumps({
+                "version": 1, "kind": "create_milestone",
+                "payload": {"title": "Blocked", "objective": "No stale mutation", "scope": ["tests"]},
+            }))
+        assert service.store.connection.execute("SELECT count(*) FROM milestones").fetchone()[0] == 0
     finally:
         service.store.close()
 

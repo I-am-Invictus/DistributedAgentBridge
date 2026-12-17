@@ -172,6 +172,8 @@ class EngineeringActionProcessor:
             raise ActionError("completed activation has no durable outcome")
         if activation.lease_generation != self.service.live.lease.generation:
             raise ActionError("activation belongs to a stale runtime generation")
+        if not self.service.live.lease.owns():
+            raise ActionError("runtime lease is not owned")
         principal = self.organization._principals.get(activation.principal_id)
         if principal is None or principal.role != activation.role or activation.project_id not in principal.projects:
             raise ActionError("activation principal or project binding is no longer authorized")
