@@ -133,7 +133,6 @@ R4 actions, live dispatch, and organization workflow suites. The new R5
 replay test verifies one communication, stable cursor advancement, and no
 duplicate after cursor rewind.
 
-Known limitation: this branch does not claim the requested full automatic
-fixture, runtime-owned command execution orchestration after package approval,
-or production deployment. Those remain deployment/integration work requiring
-explicit operator authorization.
+R5B completes the fake-adapter autonomous workflow described in
+`docs/v2-r5-completion.md`. Production deployment, real Worker B connectivity,
+and OS-level role isolation remain separately authorized deployment work.
