@@ -312,6 +312,9 @@ class SecureExecution:
             self._save(directory, "failure.json", canonical({"exit_code": code, "failure": failure,
                    "stderr": err.decode(errors="replace")}))
             message = f'isolated {role} did not finish successfully ({failure or code}); inspect execution {identity}'
+            if verb == 'opencode' and code == 1 and failure is None and b'DAB_S1_MODEL_OUTPUT_LIMIT' in err.splitlines():
+                message = (f'Model output token limit reached; no final engineering response was accepted. '
+                           f'Narrow the request to one decision before retrying. Execution: {identity}.')
             if code is not None:
                 if (directory / 'cancelled').exists() and failure is None:
                     raise IsolatedTurnCancelled('isolated broker returned after cancellation')

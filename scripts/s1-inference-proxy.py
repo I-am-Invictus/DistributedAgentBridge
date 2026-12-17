@@ -35,7 +35,7 @@ def route_config(route):
     return config["port"], frozenset(config["models"])
 
 
-def chat_body(raw, models):
+def chat_body(raw, models, *, no_thinking=False):
     data = json.loads(raw)
     if (not isinstance(data, dict) or data.keys() - CHAT_FIELDS or data.get("model") not in models
             or not isinstance(data.get("messages"), list) or not data["messages"]):
@@ -71,6 +71,10 @@ def chat_body(raw, models):
         if type(data[key]) is not int or data[key] < 1:
             raise ValueError("invalid token limit")
         data[key] = min(data[key], MAX_TOKENS)
+    if no_thinking:
+        data["chat_template_kwargs"] = {"enable_thinking": False}
+        # Decision-only turns (including Chief replies) use one JSON envelope.
+        data["response_format"] = {"type": "json_object"}
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
@@ -101,7 +105,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise ValueError("truncated request")
-            body = chat_body(raw, self.server.models)
+            body = chat_body(raw, self.server.models,
+                             no_thinking=self.headers.get("X-DAB-Structured-Decision") == "1")
         except (ValueError, TypeError, RecursionError):
             self.send_error(400, "unsupported chat request or model")
             return

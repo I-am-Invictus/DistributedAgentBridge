@@ -194,3 +194,34 @@ async def test_activation_list_without_project_filter_respects_grants(tmp_path):
         assert response.activations[0]["project_id"] == "p"
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_sees_action_rejection_separately_from_completed_activation(tmp_path):
+    store = JobStore(tmp_path / "runtime.db")
+    try:
+        seed_project(store)
+        service = FakeService(store)
+        service.live = ActivationCoordinator(service)
+        ledger = service.live.ledger
+        activation = ledger.claim(project_id="p", slot_kind="chief_turn", origin_id="trial",
+                                  origin_revision=0, principal_id="chief", role="chief_engineer",
+                                  context_digest="c" * 64, endpoint_key="chief", model="local/model")
+        aid = activation.activation_id
+        ledger.mark_sending(aid, session_id="s")
+        ledger.mark_completed(aid, outcome='{"state":"succeeded"}')
+        store.connection.execute("INSERT INTO v2_action_receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                 (f"{aid}:0", aid, "p", "chief", "chief_engineer", None, None, "invalid",
+                                  "d" * 64, "rejected", None, "action output is not JSON",
+                                  activation.created_at, activation.created_at))
+        store.connection.commit()
+        params = V2ActivationListParams(project_id="p")
+        owner = EngineeringPrincipal("owner", "product_owner", frozenset({"p"}))
+        records = (await _op_v2_activation_list(service, params, owner)).activations
+        assert records[0]["status"] == "completed"
+        assert records[0]["action_receipt"] == {"action_kind": "invalid", "status": "rejected",
+                                               "error": "action output is not JSON", "result": None}
+        chief = EngineeringPrincipal("chief", "chief_engineer", frozenset({"p"}))
+        assert "action_receipt" not in (await _op_v2_activation_list(service, params, chief)).activations[0]
+    finally:
+        store.close()

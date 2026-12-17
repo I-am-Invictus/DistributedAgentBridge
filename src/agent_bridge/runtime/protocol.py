@@ -840,6 +840,18 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
         for record in records:
             if record['activation_id'] in instructions:
                 record['instruction'] = instructions[record['activation_id']]
+    if params.project_id is not None and principal.role == "product_owner" and records:
+        ids = [record["activation_id"] for record in records]
+        placeholders = ",".join("?" for _ in ids)
+        receipts = {
+            row["activation_id"]: {"action_kind": row["action_kind"], "status": row["status"],
+                                   "error": row["error"], "result": json.loads(row["result"]) if row["result"] else None}
+            for row in service.store.connection.execute(
+                "SELECT activation_id, action_kind, status, error, result FROM v2_action_receipts "
+                f"WHERE project_id = ? AND activation_id IN ({placeholders})", (params.project_id, *ids))
+        }
+        for record in records:
+            record["action_receipt"] = receipts.get(record["activation_id"])
     return V2ActivationListResponse(activations=records, count=len(rows))
 
 

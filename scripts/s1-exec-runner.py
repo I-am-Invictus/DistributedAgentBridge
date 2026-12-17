@@ -21,6 +21,10 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 ROLES = {"worker", "chief_engineer", "engineering_manager"}
 
 
+class ModelOutputLimit(ValueError):
+    pass
+
+
 def check_opencode(data, route):
     fields = {"revision", "instruction", "role", "model", "route"}
     worker = data.get("role") == "worker"
@@ -56,7 +60,10 @@ def final_text(events):
             part = event["part"]
             parts[part["id"]] = part["text"]
         elif kind == "step_finish":
-            final = "\n".join(parts.values()).strip() if event["part"]["reason"] == "stop" else None
+            reason = event["part"]["reason"]
+            if reason == "length":
+                raise ModelOutputLimit("model output token limit reached")
+            final = "\n".join(parts.values()).strip() if reason == "stop" else None
             parts.clear()
     if not final or parts or len(final) > 6000 or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
         raise ValueError("no bounded final OpenCode text")
@@ -92,6 +99,9 @@ def run_opencode(data, repo, env):
             # OpenCode prepends a step-limit reminder on the last allowed step.
             "agent": {f"dab-{role}": {"mode": "primary", "steps": 16 if worker else 2}},
         }
+        if role != "worker":
+            # Leave room for the strict action envelope within the existing output budget.
+            config["provider"]["dab-local"]["options"]["headers"] = {"X-DAB-Structured-Decision": "1"}
         permissions = {"*": "deny"}
         if worker:
             permissions.update(dict.fromkeys(("read", "glob", "grep", "list", "bash", "edit"), "allow"))
@@ -190,7 +200,11 @@ def main():
     if verb == "opencode":
         if worker and git("rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE).stdout.strip() != revision.encode():
             raise ValueError("candidate checkout does not match the requested base")
-        sys.stdout.buffer.write(run_opencode(data, repo if worker else None, env))
+        try:
+            sys.stdout.buffer.write(run_opencode(data, repo if worker else None, env))
+        except ModelOutputLimit:
+            print("DAB_S1_MODEL_OUTPUT_LIMIT", file=sys.stderr)
+            return 1
         return 0
     return subprocess.run(data["argv"], cwd=repo, env=env, input=data["instruction"].encode()).returncode
 
