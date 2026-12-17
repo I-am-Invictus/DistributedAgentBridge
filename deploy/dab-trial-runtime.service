@@ -1,0 +1,25 @@
+[Unit]
+Description=DistributedAgentBridge S1 trial runtime (system unit)
+AssertPathExists=/etc/dab-trial/runtime.approved
+BindsTo=var-lib-private-dab\x2ds1.mount var-lib-dab\x2dtrial\x2dquarantine.mount
+After=var-lib-private-dab\x2ds1.mount var-lib-dab\x2dtrial\x2dquarantine.mount network.target
+
+[Service]
+Type=exec
+User=dab-runtime
+Group=dab-runtime
+UMask=0077
+WorkingDirectory=/var/lib/dab-trial-runtime
+Environment=HOME=/var/lib/dab-trial-runtime PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/dab-trial/runtime.env
+EnvironmentFile=/etc/dab-trial/storage.conf
+ExecStartPre=/usr/bin/test -s /var/lib/dab-trial-runtime/runtime.sqlite3
+ExecStartPre=/usr/bin/test -x /opt/dab-trial/runtime/venv/bin/python
+ExecStartPre=+/usr/bin/python3 -I /opt/dab-s1/storage-check.py /var/lib/private/dab-s1 ${DAB_STATE_UUID} 0 0 1073741824 32768
+ExecStartPre=+/usr/bin/python3 -I /opt/dab-s1/storage-check.py /var/lib/dab-trial-quarantine ${DAB_QUARANTINE_UUID} ${DAB_RUNTIME_UID} ${DAB_RUNTIME_GID} 268435456 8192
+# The fixed broker uses sudo; do not apply NoNewPrivileges or a filesystem
+# namespace to this service without revalidating the broker and mount gates.
+ExecStart=/usr/bin/env /opt/dab-trial/runtime/venv/bin/python -m agent_bridge.runtime --host 127.0.0.1 --port 4310 --db /var/lib/dab-trial-runtime/runtime.sqlite3 --config /etc/dab-trial/workers.yaml --principal-credentials /etc/dab-trial/runtime-private/principals.json
+Restart=no
+LimitCORE=0
+TimeoutStopSec=210s

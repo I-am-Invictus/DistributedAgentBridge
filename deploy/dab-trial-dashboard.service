@@ -1,0 +1,28 @@
+[Unit]
+Description=DistributedAgentBridge S1 trial dashboard (system unit)
+AssertPathExists=/etc/dab-trial/dashboard.approved
+Requisite=dab-trial-runtime.service
+After=dab-trial-runtime.service
+PartOf=dab-trial-runtime.service
+
+[Service]
+Type=exec
+User=dab-dashboard
+Group=dab-dashboard
+UMask=0077
+WorkingDirectory=/var/lib/dab-trial-dashboard
+Environment=HOME=/var/lib/dab-trial-dashboard PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/dab-trial/dashboard.env
+ExecStartPre=/usr/bin/test -s /var/lib/dab-trial-dashboard/v2-operator.sqlite3
+ExecStartPre=/usr/bin/test -x /opt/dab-trial/dashboard/venv/bin/python
+# Keep the endpoint and database fixed even if the credentials file sets them.
+ExecStart=/usr/bin/env DASHBOARD_MODE=live DASHBOARD_HOST=127.0.0.1 DASHBOARD_PORT=4390 DASHBOARD_ALLOWED_NETWORKS=127.0.0.0/8 AGENT_BRIDGE_RUNTIME_URL=http://127.0.0.1:4310 DASHBOARD_OPERATOR_DB=/var/lib/dab-trial-dashboard/v2-operator.sqlite3 DASHBOARD_BOUND_SESSIONS_ONLY=1 /opt/dab-trial/dashboard/venv/bin/python -m agent_bridge_dashboard.app
+Restart=no
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dab-trial-dashboard
+PrivateTmp=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

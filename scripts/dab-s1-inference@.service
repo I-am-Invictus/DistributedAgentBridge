@@ -1,0 +1,29 @@
+[Unit]
+Description=DAB S1 local inference proxy (route %i)
+
+[Service]
+ExecStart=/usr/bin/python3 -I /opt/dab-s1/inference-proxy.py %i
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+UMask=0077
+CPUQuota=100%
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=12
+LimitCORE=0
+LimitNOFILE=64
+TimeoutStopSec=2s

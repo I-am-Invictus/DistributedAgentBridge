@@ -1,0 +1,9 @@
+# Syntax fixture only. Never install or start.
+[Unit]
+AssertPathExists=/dev/null/dab-verify-only
+
+[Mount]
+What=/dev/null
+Where=/var/lib/dab-trial-quarantine
+Type=ext4
+Options=nodev,nosuid,noexec

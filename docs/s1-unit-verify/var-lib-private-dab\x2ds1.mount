@@ -1,0 +1,9 @@
+# Syntax fixture only. Never install or start.
+[Unit]
+AssertPathExists=/dev/null/dab-verify-only
+
+[Mount]
+What=/dev/null
+Where=/var/lib/private/dab-s1
+Type=ext4
+Options=nodev,nosuid

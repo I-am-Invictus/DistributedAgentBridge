@@ -1,0 +1,13 @@
+[Unit]
+Description=DAB S1 local inference socket (route %i)
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/dab-s1-inference/%i.sock
+DirectoryMode=0700
+SocketMode=0666
+Backlog=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
