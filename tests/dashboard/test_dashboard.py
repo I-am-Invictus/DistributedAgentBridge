@@ -315,6 +315,34 @@ def test_v2_chief_turn_uses_server_bound_runtime_principal(tmp_path, monkeypatch
     assert state.operator_store.sessions_for_project("project", "chief_engineer") == set()
 
 
+def test_scoped_snapshot_routes_health_and_projects_through_owner_client_only(monkeypatch):
+    from agent_bridge_dashboard.app import RuntimeClient
+
+    state = DashboardState("live", RuntimeClient("http://runtime", ""), session_config={
+        "_v2_projects": ["confined"], "_v2_owner_token": "owner-token", "_v2_scoped": True,
+    })
+    owner_paths = []
+
+    def owner_transport(method, path, body=None):
+        owner_paths.append(path)
+        if path == "/health":
+            return {"status": "ok", "ready": True}
+        assert path == "/v1/rpc"
+        return {"result": {"projects": [{"project_id": "confined"}]}}
+
+    monkeypatch.setattr(state.v2_owner, "_request", owner_transport)
+    legacy_paths = []
+    monkeypatch.setattr(state.runtime, "_request",
+                        lambda method, path, body=None: legacy_paths.append(path) or {"result": {}})
+
+    snapshot = state.snapshot()
+
+    assert snapshot["health"] == {"status": "ok", "ready": True}
+    assert snapshot["projects"] == [{"project_id": "confined"}]
+    assert owner_paths == ["/health", "/v1/rpc"]
+    assert legacy_paths == []
+
+
 def test_confined_overview_uses_only_project_runtime_roles_and_activations(tmp_path, monkeypatch):
     from agent_bridge_dashboard.app import RuntimeClient, RuntimeRejection
 

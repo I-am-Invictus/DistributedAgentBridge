@@ -1176,8 +1176,9 @@ class DashboardState:
             ("integrations", lambda: self.runtime.rpc("integration_list", {"limit": 100}), lambda value: value.get("integrations", [])),
         ]
         if self.session_config.get('_v2_scoped'):
-            calls = [calls[0], ('projects', lambda: self.v2_owner.rpc('v2_visible_projects'),
-                                lambda value: value.get('projects', []))]
+            calls = [('health', self.v2_owner.get_health, lambda value: value),
+                     ('projects', lambda: self.v2_owner.rpc('v2_visible_projects'),
+                      lambda value: value.get('projects', []))]
         failures: list[str] = []
         for name, call, extract in calls:
             try:
