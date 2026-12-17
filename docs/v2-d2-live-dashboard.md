@@ -2,8 +2,9 @@
 
 ## Scope
 
-D2 integrates the Engineering Control Center with the V2 runtime pinned at
-`4dd81a9`. The dashboard remains a presentation and authorization boundary;
+D2 integrates the Engineering Control Center with V2 runtime revision
+`066189c` (R5 verification `926b750`, integrated on `feature/milestone-v2`).
+The dashboard remains a presentation and authorization boundary;
 it does not proxy arbitrary RPC, run Git commands, or invoke inference while
 polling.
 
@@ -45,18 +46,55 @@ the operator only opens a role tab. Existing CSRF, authentication, project
 authorization, bounded request sizes, replay handling, and safe document
 boundaries remain in force.
 
+## Browser Environment
+
+Browser verification uses the isolated `/tmp/opencode/dab-d2-venv` environment
+with Playwright 1.66 and the pre-existing Chromium 1259 headless shell at
+`/home/nmc220/.cache/ms-playwright/chromium_headless_shell-1259/`. No shared
+editable installation or production service was changed. The fixture imports
+dashboard source from `/tmp/opencode/dab-d2-live-dashboard/src` and runtime
+source from `/tmp/opencode/dab-d2-runtime/src`; the runtime checkout is exactly
+`066189c`.
+
 ## Verification status
 
 The D2 branch is implemented against the pinned runtime baseline. Focused
 runtime-boundary tests cover server-selected Chief credentials, durable
 activation/session binding, and unknown-outcome reconciliation. JavaScript
-syntax and `git diff --check` pass.
+syntax and `git diff --check` pass. The complete runtime suite reports `752
+passed, 0 failed, 0 skipped, 0 deselected`.
 
-The full Chromium live workflow and isolated screenshots are not claimed here
-until the fixture is updated to execute the runtime-owned R5 handoffs. No
-static fixture image is presented as live evidence. Expected evidence paths
-for that run are `/tmp/opencode/control-center-screenshots/` and the fixture
-root emitted by `scripts/control_center_fixture.py`.
+The complete autonomous Chromium fixture passed with one dashboard Chief
+instruction and no intermediate lifecycle RPCs. Runtime evidence recorded 25
+bounded activations, three immutable worker submissions, two merged VerifiedGit
+integrations, runtime verification, and Product Owner acceptance. The final
+fixture root was `/tmp/opencode/d2-autonomous-77_n1xj_`; screenshots are in
+`/tmp/opencode/d2-autonomous-screenshots-final/`.
+
+The existing dashboard suite reports `43 passed, 3 skipped, 0 failed, 0
+deselected`. The skips are explicit opt-in preview/acceptance variants. The
+control-center browser suite reports `4 passed`; the D2 autonomous browser
+test reports `1 passed`.
+
+The fixture uses the verified R5 deterministic `WorkflowAdapter`. It creates
+real disposable Git commits and exercises the real runtime, handoffs,
+WorktreeManager, VerifiedGit, verification, projection, and acceptance
+boundaries, but it is not real-model execution.
+
+## R5 Reconciliation
+
+The delta from `4dd81a9` to `066189c` adds no incompatible dashboard contract.
+Continuation failures now preserve the handoff event cursor for retry; action
+application and final verification require current runtime lease ownership; and
+unconfigured Product Owner handoffs remain durable pending records for
+autonomous projects without fabricating delivery. These changes improve
+recovery and evidence accuracy and do not alter Chief initiation, activation
+status, session binding, project controls, projection authorization, Git
+integration, verification, or acceptance request shapes.
+
+The dashboard fixture was updated to run against the verified successor and to
+reconcile handoffs through the runtime's normal deterministic loop. No runtime
+source was modified.
 
 ## Cost-first compliance
 
@@ -82,10 +120,10 @@ root emitted by `scripts/control_center_fixture.py`.
 
 - The dashboard must receive `_v2_owner_token` and `_v2_chief_token` from the
   deployment's server-side principal configuration.
-- The pinned runtime must expose the R5 successor changes without changing the
-  V2 operation contracts used here.
-- The isolated fixture still needs actual Chief-to-Manager-to-Worker runtime
-  bindings and browser synchronization for the complete autonomous workflow.
+- Session-history inspection for fake adapter activations remains bounded by
+  the fixture adapter: activation/session identities are authoritative, while
+  production OpenCode message transport still requires configured role session
+  endpoints.
 - Production Worker B connectivity, credential isolation, confinement,
   capability policy, deployment authorization, and T2 acceptance remain
   outside D2 and are not deployed by this branch.

@@ -23,7 +23,7 @@ import threading
 
 
 DASHBOARD = Path(__file__).resolve().parents[1]
-RUNTIME = Path("/home/nmc220/code/DistributedAgentBridge-v2-runtime")
+RUNTIME = Path(os.getenv("DAB_RUNTIME_CHECKOUT", "/tmp/opencode/dab-d2-runtime"))
 TEMP_ROOT = Path("/tmp/opencode")
 HOST = "127.0.0.1"
 PROJECT = "control-center-fixture"
