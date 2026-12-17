@@ -209,6 +209,35 @@ restore at the original canonical paths. Do not reformat or delete the volumes.
 A rollback to unbounded storage is recovery-only, not permission to resume the
 S1 production trial. Keep it fenced pending a separately approved bounded setup.
 
+## Approved deviation: loop-backed volumes (2026-12-17)
+
+The operator explicitly authorized provisioning the two bounded volumes as
+loop devices backed by fully preallocated, non-sparse backing files on the
+root ext4 filesystem, because thor128 has a single fully partitioned NVMe and
+no dedicated free block device. This is a documented deviation from the
+"fixed partitions or thick LVs" requirement above; the isolation objectives
+are preserved as far as the hardware allows.
+
+- Backing files: `/var/lib/dab-trial-backing/dab-s1-state.img` (1 GiB) and
+  `/var/lib/dab-trial-backing/dab-trial-quarantine.img` (256 MiB), created with
+  `fallocate` (no holes), root-owned `0644`, directory root-owned `0755`.
+- The loop devices are attached at provisioning time and remounted persistently
+  via explicit root-owned systemd `.mount` units (loop-capable, `noauto`
+  semantics: started only by the runtime unit's `BindsTo`/`After=` ordering),
+  not by `UUID=` fstab entries, because loop device nodes are transient across
+  reboots while the filesystem UUID inside each image is stable.
+- `mkfs.ext4 -m 0 -N 32768` / `-N 8192` fix the inode counts exactly as the
+  table above requires; the startup guards, owner/mode requirements, mount
+  options (`nodev,nosuid`, plus `noexec` for quarantine), immutable fallback
+  directories, fail-closed behavior on mount loss, and byte/inode bounds are
+  unchanged.
+- Residual risk accepted by the operator: both volumes share the root disk's
+  capacity pool and failure domain. The backing files are fully allocated at
+  creation, so a volume cannot grow beyond its bound and cannot overcommit the
+  root filesystem beyond its recorded size; root filesystem exhaustion can
+  still affect the images, which the recorded capacity stop thresholds cover.
+- No partitioning was performed and no unrelated storage was modified.
+
 Cost-first applicability: principles 1, 4 and 5 are implemented by a local,
 deterministic metadata check with no inference or credentials; principle 15 is
 covered by the documented offline copy/verification and rollback, with real
