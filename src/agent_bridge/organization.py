@@ -452,6 +452,8 @@ class CommunicationListResult(BaseModel):
 
 
 class Organization:
+    secure_execution = None
+
     def __init__(self, store, principals=(), on_commit=None):
         self._store = store
         self._conn = store.connection
@@ -815,8 +817,12 @@ class Organization:
             raise OrganizationConflict("completed planning responsibility is missing")
         return row[0]
 
-    def submit_deliverable(self, principal, params: SubmitDeliverable):
+    def submit_deliverable(self, principal, params: SubmitDeliverable, *, secure_guard=None):
         def effect(_):
+            if self.secure_execution is not None:
+                if secure_guard is None:
+                    raise OrganizationConflict("secure submissions require a validated activation transfer")
+                secure_guard()
             if params.git_base is not None and not params.artifact_ref.startswith("git:"):
                 raise ValueError("git_base requires a Git artifact")
             item = self._current(principal, params, state="acknowledged", kind="work")
@@ -1327,6 +1333,8 @@ class Organization:
             if milestone.status != "verification" or milestone.revision != params.expected_revision:
                 raise OrganizationConflict("milestone is not at the current verification revision")
             package = self._package(params.project_id, params.package_id, params.package_revision)
+            if package.milestone_id != milestone.milestone_id:
+                raise OrganizationConflict("verification package belongs to a different milestone")
             approval = self._conn.execute(
                 "SELECT * FROM package_review_decisions WHERE decision_id = ? AND package_id = ? "
                 "AND package_revision = ? AND verdict = 'approve'",
@@ -1353,7 +1361,7 @@ class Organization:
                 raise OrganizationConflict("cancelled or empty required scope cannot be verified")
 
             integration_ids, target_tip, repository = [], None, None
-            git = VerifiedGit(project.repo_path)
+            git = VerifiedGit(project.repo_path, executor=self.secure_execution)
             repository = git.identity()
             target_ref = project.metadata.get("integration_target_branch")
             if not isinstance(target_ref, str) or not target_ref.startswith("refs/heads/"):
@@ -1367,7 +1375,15 @@ class Organization:
                 raise OrganizationConflict("manual tests are stale for the current target")
             runtime_checks = []
             for check in params.checks:
-                result = git.verify_revision(check.command, target_tip)
+                if self.secure_execution is not None:
+                    if check.command != project.metadata.get("verification_command"):
+                        raise OrganizationConflict("verification command differs from the configured command")
+                    result = git.verify_revision(check.command, target_tip, binding={
+                        "operation": "milestone", "params": params.model_dump(mode="json"),
+                        "requirement": check.requirement, "submissions": sorted(package.submission_ids),
+                    })
+                else:
+                    result = git.verify_revision(check.command, target_tip)
                 if result.get("status") != "passed" or result.get("exit_code") != 0:
                     raise OrganizationConflict(f"runtime verification failed for {check.requirement}")
                 runtime_checks.append({**check.model_dump(), "status": "passed", "runtime": result})
@@ -1396,6 +1412,8 @@ class Organization:
                 verification = json.loads(row["verification"] or "{}")
                 if verification.get("status") != "passed" or verification.get("exit_code") != 0:
                     raise OrganizationConflict("integration verification evidence is not passing")
+                if self.secure_execution is not None and verification.get("executor") != self.secure_execution.config.backend:
+                    raise OrganizationConflict("integration lacks confined verification evidence")
                 authorization = json.loads(row["authorization"] or "{}")
                 if (authorization.get("package_id") != package.package_id
                         or authorization.get("package_revision") != package.package_revision
@@ -1408,6 +1426,9 @@ class Organization:
                 if not git.ancestor(row["candidate_commit"], target_tip):
                     raise OrganizationConflict("integrated candidate is not reachable from current target")
                 integration_ids.append(row["integration_id"])
+
+            if git.ref(target_ref) != target_tip:
+                raise OrganizationConflict("delivery revision changed during verification")
 
             revision = (self._conn.execute(
                 "SELECT COALESCE(MAX(evidence_revision), 0) FROM milestone_verification_evidence WHERE milestone_id = ?",
@@ -1515,6 +1536,10 @@ class Organization:
         if any(check.get("source") != "runtime" or check.get("runtime", {}).get("status") != "passed"
                for check in evidence.checks):
             raise OrganizationConflict("evidence contains no executable passing checks")
+        if self.secure_execution is not None and any(
+                check.get("runtime", {}).get("executor") != self.secure_execution.config.backend
+                or check.get("command") != project.metadata.get("verification_command") for check in evidence.checks):
+            raise OrganizationConflict("evidence does not match the current confined verification policy")
         if any(test.get("source") != "human" or test.get("status") != "passed"
                for test in evidence.manual_tests):
             raise OrganizationConflict("manual test attestation is not passing")
@@ -1959,7 +1984,7 @@ class Organization:
             record, command = self._integration_record(params.project_id, params.integration_id)
             integration = record.integration
             self._authorize(principal, "chief_engineer", params.project_id, integration.decided_by)
-            git = VerifiedGit(record.repository["path"])
+            git = VerifiedGit(record.repository["path"], executor=self.secure_execution)
             if integration.status in {"v2_landing", "v2_unknown"}:
                 self._integration_gate(principal, params, record, command, landing=False)
                 return self._observe_integration(principal, params, git, record)
@@ -1978,7 +2003,15 @@ class Organization:
             with git.staged(integration.worker_commit, integration.rollback_ref, files,
                             f"Agent Bridge V2 verified integration {integration.integration_id}") as staged:
                 staging, candidate, landed_paths = staged
-                verification = git.verify(command, staging, candidate)
+                if self.secure_execution is None:
+                    verification = git.verify(command, staging, candidate)
+                else:
+                    verification = git.verify(command, staging, candidate, binding={
+                        "operation": "integration", "project": params.project_id,
+                        "integration": integration.integration_id, "approval": record.package_decision_id,
+                        "submission": record.submission_id, "authorization": integration.authorization,
+                        "milestone_revision": record.milestone_revision,
+                    })
                 verification.update(source_paths=source_paths, landed_paths=landed_paths)
                 with self._transaction(write=True):
                     if verification["status"] != "passed":

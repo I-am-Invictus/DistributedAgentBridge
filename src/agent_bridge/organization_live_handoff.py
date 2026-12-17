@@ -294,6 +294,9 @@ class EngineeringHandoffCoordinator:
         if continuation is None:
             return True
         principal, origin_id, instruction, responsibility_id, revision = continuation
+        if principal.role == "worker" and getattr(self.service, "secure_execution", None) is not None:
+            # Secure Workers are scheduled from the current responsibility revision.
+            return True
         try:
             binding, adapter = self.service.live._binding(principal.principal_id, principal.role)
             if principal.role == "worker":

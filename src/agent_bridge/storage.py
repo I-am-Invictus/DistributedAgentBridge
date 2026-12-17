@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -912,6 +912,18 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(ddl)
                 conn.execute("PRAGMA user_version = 15")
         version = max(current, 15)
+    if version < 16:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 16:
+                conn.execute("""CREATE TABLE IF NOT EXISTS v2_secure_execution_policy (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    backend TEXT NOT NULL, quarantine_root TEXT NOT NULL)""")
+                conn.execute("PRAGMA user_version = 16")
+        version = max(current, 16)
     return version
 
 

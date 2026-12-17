@@ -234,6 +234,24 @@ class EngineeringActionProcessor:
         repo = self.organization._project(activation.project_id).repo_path
         commit = payload.artifact_ref[4:]
         base = payload.git_base
+        secure = getattr(self.service, "secure_execution", None)
+        if secure is not None:
+            try:
+                if activation.principal_id not in secure.config.worker_principals:
+                    raise ActionError("Worker no longer has a secure execution binding")
+                identity, _, binding = secure.assignment(activation.activation_id)
+                git = VerifiedGit(repo, hardened=True)
+                expected = {"project": activation.project_id, "principal": activation.principal_id,
+                            "responsibility": activation.responsibility_id,
+                            "revision": activation.expected_responsibility_revision, "repo": git.identity(),
+                            "activation": activation.activation_id, "base": base, "files": files}
+                if binding != expected:
+                    raise ActionError("candidate differs from the durable secure assignment")
+                current = lambda: self._activation(activation.activation_id)
+                secure.transfer(git, identity, binding, commit, current)
+                return current
+            except IntegrationPrecheckError as exc:
+                raise ActionError(str(exc)) from exc
         assignment = self.store.get_worktree(activation.responsibility_id)
         if (assignment is None or assignment.removed_at is not None or not base
                 or base != assignment.base or Path(assignment.repo_path).resolve() != Path(repo).resolve()):
@@ -260,6 +278,11 @@ class EngineeringActionProcessor:
         principal = self.organization._principals.get(activation.principal_id)
         if principal is None or principal.role != activation.role:
             raise ActionError("activation principal binding is no longer authorized")
+        secure = getattr(self.service, "secure_execution", None)
+        if secure is not None and activation.role == "worker":
+            _, directory, _ = secure.assignment(activation_id)
+            if not (directory / "action.json").is_file() or (directory / "action.json").read_text() != text:
+                raise ActionError("action differs from the durable isolated Worker outcome")
         existing = self._receipt(action_id)
         digest = self._digest(envelope.payload)
         if existing:
@@ -286,9 +309,10 @@ class EngineeringActionProcessor:
         if activation.responsibility_id and payload.get("responsibility_id") not in {None, activation.responsibility_id}:
             raise ActionError("payload responsibility does not match activation")
         payload.pop("responsibility_id", None)
+        guard = None
         if envelope.kind == "submit_deliverable":
             typed = SubmitPayload.model_validate(envelope.payload)
-            self._check_git(activation, typed)
+            guard = self._check_git(activation, typed)
             params = org.SubmitDeliverable(project_id=project_id, request_id=request_id,
                 responsibility_id=activation.responsibility_id, expected_revision=expected,
                 artifact_ref=typed.artifact_ref, summary=typed.summary, git_base=typed.git_base)
@@ -325,7 +349,8 @@ class EngineeringActionProcessor:
         else:
             raise ActionError("unsupported engineering action")
         try:
-            result = getattr(self.organization, envelope.kind)(principal, params)
+            kwargs = {"secure_guard": guard} if guard is not None else {}
+            result = getattr(self.organization, envelope.kind)(principal, params, **kwargs)
         except Exception as exc:
             self._record(activation, principal, action_id, envelope, "rejected", error=str(exc)[:1000])
             raise ActionError(str(exc)) from exc

@@ -10,19 +10,34 @@ from .integration import IntegrationExecutor, IntegrationPrecheckError, _GIT_TIM
 
 
 class VerifiedGit:
-    def __init__(self, repo_path):
+    def __init__(self, repo_path, *, hardened=False, executor=None):
         self.path = Path(repo_path).resolve()
+        self.executor = executor
+        self.hardened = hardened or executor is not None
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         self.env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+        if self.hardened:
+            from .secure_execution import GIT_ENV
+            self.env = GIT_ENV.copy()
+            keys = self.run("config", "--local", "--no-includes", "--name-only", "--list").stdout.splitlines()
+            allowed = {b"core.repositoryformatversion", b"core.filemode", b"core.bare", b"core.logallrefupdates",
+                       b"user.name", b"user.email"}
+            if any(key.lower() not in allowed for key in keys):
+                raise IntegrationPrecheckError("unsupported repository configuration for secure execution", "git")
 
-    def run(self, *args, cwd=None, allowed=(0,), data=None, lock_fd=None):
+    def run(self, *args, cwd=None, allowed=(0,), data=None, lock_fd=None, env_overrides=None):
         try:
-            result = subprocess.run(
-                ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                 "-c", "protocol.allow=never", "-C", str(cwd or self.path), *args],
-                input=data, capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, env=self.env,
-                pass_fds=() if lock_fd is None else (lock_fd,),
-            )
+            env = self.env | (env_overrides or {})
+            if self.hardened:
+                from .secure_execution import git_bounded_result
+                result = git_bounded_result(cwd or self.path, *args, data=data, lock_fd=lock_fd, env=env)
+            else:
+                result = subprocess.run(
+                    ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                     "-c", "protocol.allow=never", "-C", str(cwd or self.path), *args],
+                    input=data, capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, env=env,
+                    pass_fds=() if lock_fd is None else (lock_fd,),
+                )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise IntegrationPrecheckError(f"git {args[0]} could not finish", "infrastructure") from exc
         if result.returncode not in allowed:
@@ -109,8 +124,14 @@ class VerifiedGit:
         staging = os.path.join(root, "staging")
         try:
             self.run("-c", "core.sparseCheckout=false", "worktree", "add", "--detach", staging, target_tip)
+            env = None
+            if self.executor is not None:
+                timestamp = self.run("show", "-s", "--format=%ct", target_tip).stdout.strip().decode("ascii")
+                env = {"GIT_AUTHOR_DATE": f"@{timestamp} +0000", "GIT_COMMITTER_DATE": f"@{timestamp} +0000",
+                       "GIT_AUTHOR_NAME": "Agent Bridge", "GIT_AUTHOR_EMAIL": "bridge@example.invalid",
+                       "GIT_COMMITTER_NAME": "Agent Bridge", "GIT_COMMITTER_EMAIL": "bridge@example.invalid"}
             result = self.run("-c", "commit.gpgSign=false", "merge", "--no-ff", "--no-edit",
-                              "-m", message, source, cwd=staging, allowed=(0, 1))
+                              "-m", message, source, cwd=staging, allowed=(0, 1), env_overrides=env)
             if result.returncode:
                 conflicts = self.run("diff", "--name-only", "--diff-filter=U", cwd=staging).stdout
                 raise IntegrationPrecheckError("staging merge did not succeed", "conflict" if conflicts else "git")
@@ -129,7 +150,9 @@ class VerifiedGit:
             except OSError:
                 pass
 
-    def verify(self, command, staging, candidate):
+    def verify(self, command, staging, candidate, *, binding=None):
+        if self.executor is not None:
+            return self.executor.verify(self, command, candidate, binding)
         def clean():
             return (self.run("rev-parse", "HEAD", cwd=staging).stdout.strip() == candidate.encode()
                     and all(entry.startswith(b"H ") for entry in
@@ -144,8 +167,10 @@ class VerifiedGit:
             result.update(status="failed", failure="verification modified staged HEAD or tracked files")
         return result
 
-    def verify_revision(self, command, revision):
+    def verify_revision(self, command, revision, *, binding=None):
         """Run one milestone check against an immutable detached revision."""
+        if self.executor is not None:
+            return self.executor.verify(self, command, revision, binding)
         root = tempfile.mkdtemp(prefix="agent-bridge-v2-check-", dir=tempfile.gettempdir())
         checkout = os.path.join(root, "checkout")
         try:

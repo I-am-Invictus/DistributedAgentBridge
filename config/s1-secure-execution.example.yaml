@@ -1,0 +1,9 @@
+# Disposable, offline S1 profile. Prepare quarantine_root's parent and the
+# fixed root-owned broker first. Replace the command with an operator-owned
+# Worker adapter: stdin JSON instruction, one bounded stdout action.
+workers: []
+secure_execution:
+  backend: systemd-s1
+  quarantine_root: /var/lib/agent-bridge-s1/quarantine
+  worker_principals: [s1-worker]
+  worker_command: [/usr/bin/false]

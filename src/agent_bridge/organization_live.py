@@ -119,6 +119,8 @@ class ActivationCoordinator:
                         if hasattr(service, "organization") else None)
 
     def register_binding(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter) -> None:
+        if getattr(self.service, "secure_execution", None) is not None:
+            raise ValueError("legacy live bindings cannot be registered in secure execution mode")
         if binding.role not in _ROLE_SLOT:
             raise ValueError(f"unsupported live role: {binding.role}")
         self._bindings[binding.principal_id] = (binding, adapter)
@@ -255,6 +257,10 @@ class ActivationCoordinator:
         self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
         if principal.role == "product_owner" and activation.project_id not in principal.projects:
             raise PermissionError("principal is not authorized for this project")
+        secure = getattr(self.service, "secure_execution", None)
+        if secure is not None and activation.role == "worker" and activation.session_id:
+            await asyncio.to_thread(secure.cancel, "worker", activation.session_id)
+            return self.ledger.stop(activation_id, outcome="operator fenced isolated Worker")
         item = self._bindings.get(activation.principal_id)
         if item and activation.session_id and activation.status in {STATUS_CLAIMED, STATUS_SENDING, STATUS_AMBIGUOUS}:
             binding, adapter = item
@@ -322,7 +328,10 @@ class ActivationCoordinator:
                 pending = []
                 for row in rows:
                     item = self._bindings.get(row["owner_id"])
-                    if item is None or item[0].role != row["owner_role"]:
+                    secure = getattr(self.service, "secure_execution", None)
+                    isolated = (secure is not None and row["owner_role"] == "worker"
+                                and row["owner_id"] in secure.config.worker_principals)
+                    if not isolated and (item is None or item[0].role != row["owner_role"]):
                         continue
                     existing = self.ledger.find_by_origin(row["project_id"], _ROLE_SLOT.get(row["owner_role"], ""), row["responsibility_id"], row["revision"])
                     if existing is not None:
@@ -331,7 +340,8 @@ class ActivationCoordinator:
                     if principal is None:
                         continue
                     try:
-                        pending.append(self._dispatch_responsibility(row, principal, item))
+                        pending.append(self._dispatch_secure_worker(row, principal) if isolated else
+                                       self._dispatch_responsibility(row, principal, item))
                     except (ActivationConflict, PermissionError, KeyError, ValueError):
                         continue
                 if pending:
@@ -343,6 +353,49 @@ class ActivationCoordinator:
             if self._wake_pending:
                 self._wake_pending = False
                 self.wakeup()
+
+    async def _dispatch_secure_worker(self, row, principal) -> None:
+        secure = self.service.secure_execution
+        pid, rid, revision = row["project_id"], row["responsibility_id"], row["revision"]
+        self._authorize(principal, roles=frozenset({"worker"}), project_id=pid)
+        project = self.service.organization._project(pid)
+        git = VerifiedGit(project.repo_path, hardened=True)
+        target = project.metadata.get("integration_target_branch")
+        base = git.ref(target) if isinstance(target, str) and target.startswith("refs/heads/") else None
+        if not base:
+            raise ActivationConflict("secure Worker requires an authorized target tip")
+        task = self.service.task_store.get_task(row["task_id"])
+        if task is None or task.project_id != pid or VerifiedGit(task.repo_path).path != git.path:
+            raise ActivationConflict("secure Worker task does not bind the project repository")
+        context = self.service.organization.role_context(principal, org.ContextQuery(project_id=pid, responsibility_id=rid))
+        instruction = json.dumps({"responsibility": context.model_dump(mode="json"),
+                                  "responsibility_record": dict(self.service.organization._responsibility(pid, rid)),
+                                  "base": base, "action_protocol": action_protocol("worker")}, sort_keys=True)
+        if len(instruction.encode()) > 12000:
+            raise ActivationConflict("secure Worker context exceeds the configured bound")
+        activation = self.ledger.claim(project_id=pid, slot_kind=SLOT_KIND_WORKER_TURN,
+            origin_id=rid, origin_revision=revision, principal_id=principal.principal_id, role="worker",
+            context_digest=canonical_digest({"instruction": instruction}), endpoint_key="systemd-s1",
+            model="operator-worker-command", responsibility_id=rid, expected_responsibility_revision=revision)
+        if activation.status != STATUS_CLAIMED:
+            return
+        binding = {"project": pid, "principal": principal.principal_id, "responsibility": rid,
+                   "revision": revision, "repo": git.identity(), "activation": activation.activation_id,
+                   "base": base, "files": task.authorized_files}
+        identity, _ = secure._journal("worker", binding)
+        self.ledger.mark_sending(activation.activation_id, session_id=identity)
+        try:
+            if not self.lease.owns():
+                raise ActivationConflict("ownership lost before isolated execution")
+            _, text = await asyncio.to_thread(secure.worker, git, binding, instruction)
+            self.process_execution_result(activation.activation_id, ExecutionObservation(
+                ExecutionState.SUCCEEDED, identity, result=text))
+        except Exception as exc:
+            logger.warning("isolated activation unresolved: %s", exc)
+            try:
+                self.ledger.mark_ambiguous(activation.activation_id, outcome=str(exc)[:1200])
+            except ActivationConflict:
+                pass
 
     async def _dispatch_responsibility(self, row, principal, item) -> None:
         binding, adapter = item

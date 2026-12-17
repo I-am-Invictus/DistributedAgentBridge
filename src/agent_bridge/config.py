@@ -262,6 +262,7 @@ class BridgeConfig:
         #: Phase 4E: integration authorization mode (``manual``,
         #: ``manager_routine`` — default — or ``locked_down``).
         self.integration_auth_mode: str = integration_auth_mode
+        self.secure_execution = None
 
 
 def load_workers(path: str | os.PathLike[str]) -> BridgeConfig:
@@ -307,7 +308,7 @@ def load_workers(path: str | os.PathLike[str]) -> BridgeConfig:
     manager = _parse_manager(path, raw.get("manager"))
     cost = _parse_cost(path, raw.get("cost"))
     integration_auth_mode = _parse_integration_auth(path, raw.get("integration_auth"))
-    return BridgeConfig(
+    config = BridgeConfig(
         workers=workers,
         mock_defaults=mock_defaults,
         inference_groups=inference_groups,
@@ -315,6 +316,23 @@ def load_workers(path: str | os.PathLike[str]) -> BridgeConfig:
         cost=cost,
         integration_auth_mode=integration_auth_mode,
     )
+    if "secure_execution" in raw:
+        from pathlib import Path
+        from .secure_execution import SecureExecutionConfig
+
+        secure = raw["secure_execution"]
+        keys = {"backend", "quarantine_root", "worker_command", "worker_principals"}
+        if (not isinstance(secure, dict) or set(secure) != keys or workers or manager is not None
+                or not isinstance(secure["quarantine_root"], str)
+                or not isinstance(secure["worker_command"], list)
+                or not isinstance(secure["worker_principals"], list)):
+            raise ConfigError("invalid secure_execution or incompatible legacy bindings")
+        try:
+            config.secure_execution = SecureExecutionConfig(Path(secure["quarantine_root"]),
+                tuple(secure["worker_command"]), tuple(secure["worker_principals"]), secure["backend"])
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    return config
 
 
 def _parse_cost(path: str, cost_raw: Any) -> Optional[CostPolicyConfig]:

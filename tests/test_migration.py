@@ -600,7 +600,7 @@ def test_fresh_database_has_v15_action_receipt_table(tmp_path):
     with the full column set and the atomic duplicate-claim index."""
     store = JobStore(tmp_path / "jobs.db")
     try:
-        assert store.schema_version == SCHEMA_VERSION == 15
+        assert store.schema_version == SCHEMA_VERSION == 16
         cols = {row[1] for row in store.connection.execute("PRAGMA table_info(v2_activations)")}
         assert _V14_ACTIVATION_COLUMNS <= cols
         indexes = {
@@ -646,7 +646,7 @@ def test_v14_active_responsibility_index_is_unique_and_partial(tmp_path):
         store.close()
 
 
-def test_v13_database_migrates_to_v15_with_live_rows(tmp_path):
+def test_v13_database_migrates_with_live_rows(tmp_path):
     """A database written by pre-R1 code (v13: no activation ledger) migrates
     in place; the existing project row survives and the activation table is
     added and usable."""
@@ -655,7 +655,7 @@ def test_v13_database_migrates_to_v15_with_live_rows(tmp_path):
 
     store = JobStore(db_path)
     try:
-        assert store.schema_version == SCHEMA_VERSION == 15
+        assert store.schema_version == SCHEMA_VERSION == 16
         tables = {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "v2_activations" in tables
         # The pre-existing v13 row survived.

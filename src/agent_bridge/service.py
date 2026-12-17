@@ -159,9 +159,19 @@ class BridgeService:
         engineering_principals: tuple = (),
     ) -> None:
         self._db_path = str(db_path)
+        self._config: BridgeConfig = load_workers(config_path)
+        from .secure_execution import SecureExecution
+        self.secure_execution = (SecureExecution(self._config.secure_execution)
+                                 if self._config.secure_execution is not None else None)
         self._store = JobStore(db_path)
+        try:
+            SecureExecution.bind_store(self._store, self.secure_execution)
+        except Exception:
+            self._store.close()
+            raise
         from .organization import Organization
         self.organization = Organization(self._store, engineering_principals)
+        self.organization.secure_execution = self.secure_execution
         self._manager = JobManager(self._store)
         #: Phase 4B durable task layer (additive; direct-mode jobs without a
         #: task_id are unaffected).
@@ -175,7 +185,6 @@ class BridgeService:
         #: Phase 4D: cost-first telemetry counters (shares the JobStore
         #: connection/lock; additive to the existing event log).
         self._metrics = MetricsStore(self._store)
-        self._config: BridgeConfig = load_workers(config_path)
         self._lease_heartbeat_seconds = float(lease_heartbeat_seconds)
         self._lease_ttl_seconds = float(lease_ttl_seconds)
         self._recovery_max_attempts = max(1, int(recovery_max_attempts))
