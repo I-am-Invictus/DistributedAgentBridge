@@ -58,7 +58,8 @@ class EngineeringHandoffCoordinator:
         # manufacturing an outbox message that cannot be delivered.
         project = self.organization._project(event.project_id)
         live = getattr(self.service, "live", None)
-        if (live is not None and recipient_id not in getattr(live, "_bindings", {})
+        if (live is not None and not (live.has_binding(recipient_id) if hasattr(live, 'has_binding')
+                                      else recipient_id in getattr(live, '_bindings', {}))
                 and (recipient.role != "product_owner" or not project.metadata.get("autonomous_integration"))):
             return
         if recipient.projects and event.project_id not in recipient.projects:
@@ -113,7 +114,8 @@ class EngineeringHandoffCoordinator:
             return
         project = self.organization._project(event.project_id)
         live = getattr(self.service, "live", None)
-        if (live is not None and recipient_id not in getattr(live, "_bindings", {})
+        if (live is not None and not (live.has_binding(recipient_id) if hasattr(live, 'has_binding')
+                                      else recipient_id in getattr(live, '_bindings', {}))
                 and (recipient.role != "product_owner" or not project.metadata.get("autonomous_integration"))):
             return
         content = json.dumps({
@@ -294,8 +296,9 @@ class EngineeringHandoffCoordinator:
         if continuation is None:
             return True
         principal, origin_id, instruction, responsibility_id, revision = continuation
-        if principal.role == "worker" and getattr(self.service, "secure_execution", None) is not None:
-            # Secure Workers are scheduled from the current responsibility revision.
+        secure = getattr(self.service, 'secure_execution', None)
+        if secure is not None and (principal.role == 'worker' or principal.principal_id in secure.roles):
+            # Isolated turns are scheduled from the current responsibility revision.
             return True
         try:
             binding, adapter = self.service.live._binding(principal.principal_id, principal.role)

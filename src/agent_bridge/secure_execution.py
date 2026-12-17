@@ -18,6 +18,14 @@ from .integration import IntegrationPrecheckError
 MAX_PACK = 16 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024
 BROKER = "/opt/dab-s1/broker"
+
+
+class IsolatedTurnFailed(RuntimeError):
+    """The broker exited without a successful model result."""
+
+
+class IsolatedTurnCancelled(RuntimeError):
+    """The turn was fenced before launch or its broker returned after stop."""
 GIT_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
            "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -69,11 +77,34 @@ def pack(path, revision, base=None):
 
 
 @dataclass(frozen=True)
+class OpenCodeRole:
+    principal_id: str
+    route: str
+    model: str
+    worker_slot: str | None = None
+    inference_host: str | None = None
+
+    def __post_init__(self):
+        if (not isinstance(self.principal_id, str) or not self.principal_id
+                or self.route not in ('a', 'b') or not isinstance(self.model, str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}', self.model)
+                or self.worker_slot not in (None, 'a', 'b')
+                or (self.inference_host is not None and (not isinstance(self.inference_host, str)
+                    or not re.fullmatch(r'[A-Za-z0-9.-]{1,128}', self.inference_host)))):
+            raise ValueError('invalid confined OpenCode role')
+
+    @property
+    def endpoint_key(self):
+        return f'systemd-s1-opencode-{self.route}'
+
+
+@dataclass(frozen=True)
 class SecureExecutionConfig:
     quarantine_root: Path
     worker_command: tuple[str, ...]
     worker_principals: tuple[str, ...] = ()
     backend: str = "systemd-s1"
+    opencode_roles: tuple[OpenCodeRole, ...] = ()
 
     def __post_init__(self):
         if (self.backend != "systemd-s1" or not self.quarantine_root.is_absolute()
@@ -86,6 +117,9 @@ class SecureExecutionConfig:
 class SecureExecution:
     def __init__(self, config):
         self.config = config
+        self.roles = {role.principal_id: role for role in config.opencode_roles}
+        if len(self.roles) != len(config.opencode_roles):
+            raise ValueError('duplicate confined OpenCode principal')
         self.root = config.quarantine_root
         self.root.mkdir(mode=0o700, exist_ok=True)
         st = self.root.stat()
@@ -153,9 +187,11 @@ class SecureExecution:
         if kind not in {"worker", "verify"} or not re.fullmatch(r"[a-f0-9]{32}", identity):
             return False
         directory = self.root / f"{kind}-{identity}"
-        if not (directory / "started").is_file() or (directory / "result.json").exists():
+        if not directory.is_dir() or (directory / "result.json").exists():
             return False
         self._save(directory, "cancelled", b"")
+        if not (directory / 'started').exists():
+            return True  # _start followed by the marker check cannot launch
         return self._stop_unit(kind, identity)
 
     def _invoke(self, verb, identity, payload, limit):
@@ -163,13 +199,17 @@ class SecureExecution:
         with tempfile.TemporaryFile() as source:
             source.write(canonical(payload))
             source.seek(0)
+            argv = ["/usr/bin/sudo", "-n", BROKER, verb, identity]
+            if verb == "opencode":
+                argv.append(payload['route'])
             try:
-                proc = subprocess.Popen(["/usr/bin/sudo", "-n", BROKER, verb, identity], stdin=source,
+                proc = subprocess.Popen(argv, stdin=source,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=GIT_ENV)
             except OSError:
                 return None, b"", b"", "unavailable"
             output = {"stdout": bytearray(), "stderr": bytearray()}
-            deadline = time.monotonic() + 24
+            deadline = time.monotonic() + (190 if verb == "opencode" else 24)
+            cancelled = self.root / f'{kind}-{identity}' / 'cancelled'
             failure = "unresolved"
             try:
                 with selectors.DefaultSelector() as sel:
@@ -179,7 +219,11 @@ class SecureExecution:
                         if time.monotonic() >= deadline:
                             failure = "timeout"
                             return None, b"", b"", failure
-                        for key, _ in sel.select(max(0, deadline - time.monotonic())):
+                        if verb != 'export' and cancelled.exists():
+                            # The submitted start may not yet be visible to systemd.
+                            # Keep observing until this exact broker process exits.
+                            self._stop_unit(kind, identity)
+                        for key, _ in sel.select(min(.25, max(0, deadline - time.monotonic()))):
                             chunk = os.read(key.fd, 65536)
                             if not chunk:
                                 sel.unregister(key.fd)
@@ -237,22 +281,43 @@ class SecureExecution:
         return evidence
 
     def worker(self, git, binding, instruction):
-        if binding["repo"] != git.identity():
+        return self.turn(binding, instruction, 'worker', git=git)
+
+    def turn(self, binding, instruction, role, *, git=None):
+        if git is not None and binding["repo"] != git.identity():
             raise IntegrationPrecheckError("worker repository identity changed", "artifact")
         identity, directory = self._journal("worker", binding)
         action = directory / "action.json"
         if action.exists():
             return identity, action.read_text()
-        base = oid(binding["base"])
-        payload = {"argv": self.config.worker_command, "revision": base, "instruction": instruction,
-                   "pack": base64.b64encode(pack(git.path, base)).decode()}
+        base = oid(binding["base"]) if git is not None else '0' * 40
+        payload = {"revision": base, "instruction": instruction}
+        if git is not None:
+            payload['pack'] = base64.b64encode(pack(git.path, base)).decode()
+        configured = self.roles.get(binding['principal'])
+        if configured:
+            verb = 'opencode'
+            payload.update(role=role, model=configured.model, route=configured.route)
+        elif git is not None and not self.roles:
+            verb = 'worker'
+            payload['argv'] = self.config.worker_command
+        else:
+            raise IntegrationPrecheckError('no confined OpenCode binding', 'infrastructure')
         if not self._start(directory):
             raise IntegrationPrecheckError("worker execution outcome is unresolved", "infrastructure")
-        code, out, err, failure = self._invoke("worker", identity, payload, 6000)
-        if code != 0 or (directory / "cancelled").exists():
+        if (directory / 'cancelled').exists():
+            raise IsolatedTurnCancelled('isolated execution was fenced before launch')
+        code, out, err, failure = self._invoke(verb, identity, payload, 24000 if configured else 6000)
+        if code != 0 or failure or (directory / "cancelled").exists():
             self._save(directory, "failure.json", canonical({"exit_code": code, "failure": failure,
                    "stderr": err.decode(errors="replace")}))
-            raise IntegrationPrecheckError("isolated worker did not finish successfully", "infrastructure")
+            message = f'isolated {role} did not finish successfully ({failure or code}); inspect execution {identity}'
+            if code is not None:
+                if (directory / 'cancelled').exists() and failure is None:
+                    raise IsolatedTurnCancelled('isolated broker returned after cancellation')
+                if not (directory / 'cancelled').exists():
+                    raise IsolatedTurnFailed(message)
+            raise IntegrationPrecheckError(message, 'infrastructure')
         text = out.decode("utf-8")
         self._save(directory, action.name, out)
         return identity, text

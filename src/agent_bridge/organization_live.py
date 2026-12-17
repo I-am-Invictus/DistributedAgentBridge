@@ -40,6 +40,8 @@ from .organization_activation import (
 from .runtime.identity import EngineeringPrincipal, authorize
 from . import organization as org
 from .organization_agent_actions import EngineeringActionProcessor, action_protocol
+from .organization_live_prompt import build_isolated_instruction
+from .secure_execution import IsolatedTurnCancelled, IsolatedTurnFailed
 from .verified_git import VerifiedGit
 from .worktrees import WorktreeManager
 
@@ -106,6 +108,7 @@ class ActivationCoordinator:
             max_active_per_principal=max_active_per_principal,
         )
         self._bindings: dict[str, tuple[LiveRoleBinding, V2OpenCodeAdapter]] = {}
+        self._isolated_turns: set[asyncio.Task] = set()
         self._wake_task: Optional[asyncio.Task[None]] = None
         self._wake_pending = False
         self._dispatch_lock = asyncio.Lock()
@@ -126,10 +129,20 @@ class ActivationCoordinator:
         self._bindings[binding.principal_id] = (binding, adapter)
 
     def _binding(self, principal_id: str, role: str) -> tuple[LiveRoleBinding, V2OpenCodeAdapter]:
+        secure = getattr(self.service, 'secure_execution', None)
+        if secure is not None and principal_id in secure.roles:
+            principal = self.service.organization._principals.get(principal_id)
+            if principal is not None and principal.role == role:
+                config = secure.roles[principal_id]
+                return LiveRoleBinding(principal_id, role, config.endpoint_key, '/tmp', frozenset()), None
         item = self._bindings.get(principal_id)
         if item is None or item[0].role != role:
             raise ActivationConflict("no authorized execution binding for role principal")
         return item
+
+    def has_binding(self, principal_id: str) -> bool:
+        secure = getattr(self.service, 'secure_execution', None)
+        return principal_id in self._bindings or (secure is not None and principal_id in secure.roles)
 
     @staticmethod
     def _authorize(principal: EngineeringPrincipal, *, roles: frozenset[str], project_id: str) -> None:
@@ -157,15 +170,44 @@ class ActivationCoordinator:
         binding, adapter = self._binding(principal.principal_id, principal.role)
         exact = self._instruction(principal, project_id, instruction)
         async with self._dispatch_lock:
-            return await self._claim_and_dispatch(
+            existing = self.ledger.find_by_origin(project_id, SLOT_KIND_CHIEF_TURN, request_id, 0)
+            result = await self._claim_and_dispatch(
                 binding, adapter, project_id=project_id, origin_id=request_id,
                 origin_revision=0, instruction=exact,
             )
+            if adapter is None and existing is None:
+                self.service.store.append_event(kind='v2.chief.input', entity_type='principal',
+                    entity_id=principal.principal_id, project_id=project_id,
+                    payload={'instruction': instruction, 'activation_id': result.activation_id})
+            return result
 
     async def _claim_and_dispatch(self, binding: LiveRoleBinding, adapter: V2OpenCodeAdapter,
                                   *, project_id: str, origin_id: str, origin_revision: int,
                                   instruction: str, responsibility_id: str | None = None,
                                   expected_revision: int | None = None) -> Activation:
+        if adapter is None:
+            secure = self.service.secure_execution
+            configured = secure.roles[binding.principal_id]
+            principal = self.service.organization._principals[binding.principal_id]
+            self._authorize(principal, roles=frozenset({binding.role}), project_id=project_id)
+            existing = self.ledger.find_by_origin(project_id, _ROLE_SLOT[binding.role], origin_id, origin_revision)
+            prompt = (build_isolated_instruction(self.service, principal, project_id, instruction,
+                        responsibility_id=responsibility_id) if existing is None else None)
+            activation = self.ledger.claim(
+                project_id=project_id, slot_kind=_ROLE_SLOT[binding.role],
+                origin_id=origin_id, origin_revision=origin_revision, principal_id=binding.principal_id,
+                role=binding.role, context_digest=canonical_digest({'instruction': instruction}),
+                endpoint_key=configured.endpoint_key, model=configured.model,
+                responsibility_id=responsibility_id, expected_responsibility_revision=expected_revision,
+            )
+            if activation.status != STATUS_CLAIMED:
+                return activation
+            if prompt is None:
+                return activation
+            manifest = {'activation': activation.activation_id, 'project': project_id,
+                        'principal': binding.principal_id, 'endpoint': configured.endpoint_key,
+                        'model': configured.model}
+            return self._launch_isolated(activation, manifest, prompt)
         bound = adapter.bind(
             principal_id=binding.principal_id, role=binding.role,
             endpoint_key=binding.endpoint_key, working_directory=binding.working_directory,
@@ -243,12 +285,32 @@ class ActivationCoordinator:
             # model output.  A rejected action is retained as a durable receipt
             # while the observed model execution remains completed.
             try:
-                self.actions.apply(activation_id, observation.result or "")
+                text = observation.result or ''
+                if not self._is_chief_reply(activation, text):
+                    self.actions.apply(activation_id, text)
             except Exception as exc:
                 logger.warning("engineering action rejected for %s: %s", activation_id, exc)
         return result
 
+    @staticmethod
+    def _is_chief_reply(activation: Activation, text: str) -> bool:
+        if (activation.role != 'chief_engineer' or activation.responsibility_id
+                or not activation.endpoint_key.startswith('systemd-s1-opencode-')):
+            return False
+        try:
+            result = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(result, dict) or set(result) != {'version', 'kind', 'payload'}:
+            return False
+        payload = result['payload']
+        return (type(result['version']) is int and result['version'] == 1 and result['kind'] == 'reply'
+                and isinstance(payload, dict) and set(payload) == {'message'}
+                and isinstance(payload['message'], str) and bool(payload['message'].strip()))
+
     async def stop(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
+        if getattr(self.service, 'secure_execution', None) is not None:
+            return await self._stop_unlocked(principal, activation_id)
         async with self._dispatch_lock:
             return await self._stop_unlocked(principal, activation_id)
 
@@ -258,9 +320,16 @@ class ActivationCoordinator:
         if principal.role == "product_owner" and activation.project_id not in principal.projects:
             raise PermissionError("principal is not authorized for this project")
         secure = getattr(self.service, "secure_execution", None)
-        if secure is not None and activation.role == "worker" and activation.session_id:
-            await asyncio.to_thread(secure.cancel, "worker", activation.session_id)
-            return self.ledger.stop(activation_id, outcome="operator fenced isolated Worker")
+        if secure is not None and activation.session_id:
+            if activation.status not in {STATUS_CLAIMED, STATUS_SENDING, STATUS_AMBIGUOUS}:
+                return activation
+            confirmed = await asyncio.to_thread(secure.cancel, "worker", activation.session_id)
+            current = self.ledger.get_activation(activation_id)
+            if current.status not in {STATUS_CLAIMED, STATUS_SENDING, STATUS_AMBIGUOUS}:
+                return current
+            if confirmed:
+                return self.ledger.stop(activation_id, outcome="isolated unit cancellation confirmed")
+            return self.ledger.mark_ambiguous(activation_id, outcome="cancellation not confirmed; inspect isolated execution")
         item = self._bindings.get(activation.principal_id)
         if item and activation.session_id and activation.status in {STATUS_CLAIMED, STATUS_SENDING, STATUS_AMBIGUOUS}:
             binding, adapter = item
@@ -327,7 +396,10 @@ class ActivationCoordinator:
                 ).fetchall()
                 pending = []
                 for row in rows:
-                    item = self._bindings.get(row["owner_id"])
+                    try:
+                        item = self._binding(row['owner_id'], row['owner_role'])
+                    except ActivationConflict:
+                        item = None
                     secure = getattr(self.service, "secure_execution", None)
                     isolated = (secure is not None and row["owner_role"] == "worker"
                                 and row["owner_id"] in secure.config.worker_principals)
@@ -371,25 +443,67 @@ class ActivationCoordinator:
         instruction = json.dumps({"responsibility": context.model_dump(mode="json"),
                                   "responsibility_record": dict(self.service.organization._responsibility(pid, rid)),
                                   "base": base, "action_protocol": action_protocol("worker")}, sort_keys=True)
+        if secure.roles:
+            instruction = build_isolated_instruction(self.service, principal, pid, instruction, responsibility_id=rid)
         if len(instruction.encode()) > 12000:
             raise ActivationConflict("secure Worker context exceeds the configured bound")
         activation = self.ledger.claim(project_id=pid, slot_kind=SLOT_KIND_WORKER_TURN,
             origin_id=rid, origin_revision=revision, principal_id=principal.principal_id, role="worker",
-            context_digest=canonical_digest({"instruction": instruction}), endpoint_key="systemd-s1",
-            model="operator-worker-command", responsibility_id=rid, expected_responsibility_revision=revision)
+             context_digest=canonical_digest({"instruction": instruction}),
+             endpoint_key=secure.roles[principal.principal_id].endpoint_key if secure.roles else 'systemd-s1',
+             model=secure.roles[principal.principal_id].model if secure.roles else 'operator-worker-command',
+             responsibility_id=rid, expected_responsibility_revision=revision)
         if activation.status != STATUS_CLAIMED:
             return
         binding = {"project": pid, "principal": principal.principal_id, "responsibility": rid,
                    "revision": revision, "repo": git.identity(), "activation": activation.activation_id,
                    "base": base, "files": task.authorized_files}
-        identity, _ = secure._journal("worker", binding)
-        self.ledger.mark_sending(activation.activation_id, session_id=identity)
+        if not secure.roles:
+            identity, _ = secure._journal('worker', binding)
+            self.ledger.mark_sending(activation.activation_id, session_id=identity)
+            await self._run_isolated(activation, identity, binding, instruction, git=git)
+        else:
+            self._launch_isolated(activation, binding, instruction, git=git)
+
+    def _launch_isolated(self, activation, binding, instruction, *, git=None):
+        secure = self.service.secure_execution
+        try:
+            identity, _ = secure._journal('worker', binding)
+        except (OSError, ValueError) as exc:
+            return self.ledger.stop(activation.activation_id,
+                outcome=f'isolated turn not launched: journal unavailable ({type(exc).__name__})')
+        armed = self.ledger.mark_sending(activation.activation_id, session_id=identity)
+        task = asyncio.create_task(self._run_isolated(activation, identity, binding, instruction, git=git))
+        self._isolated_turns.add(task)
+        task.add_done_callback(self._isolated_turns.discard)
+        return armed
+
+    async def _run_isolated(self, activation, identity, binding, instruction, *, git=None):
+        secure = self.service.secure_execution
         try:
             if not self.lease.owns():
                 raise ActivationConflict("ownership lost before isolated execution")
-            _, text = await asyncio.to_thread(secure.worker, git, binding, instruction)
+            if git is None:
+                _, text = await asyncio.to_thread(secure.turn, binding, instruction, activation.role)
+            else:
+                _, text = await asyncio.to_thread(secure.worker, git, binding, instruction)
+            _, directory = secure._journal('worker', binding)
+            if (directory / 'cancelled').exists():
+                self.ledger.stop(activation.activation_id, outcome='isolated execution fenced by operator')
+                return
             self.process_execution_result(activation.activation_id, ExecutionObservation(
                 ExecutionState.SUCCEEDED, identity, result=text))
+        except IsolatedTurnCancelled as exc:
+            try:
+                self.ledger.stop(activation.activation_id, outcome=str(exc))
+            except ActivationConflict:
+                pass
+        except IsolatedTurnFailed as exc:
+            try:
+                self.process_execution_result(activation.activation_id, ExecutionObservation(
+                    ExecutionState.FAILED, identity, diagnostic=str(exc)))
+            except ActivationConflict:
+                pass
         except Exception as exc:
             logger.warning("isolated activation unresolved: %s", exc)
             try:
@@ -448,6 +562,10 @@ class ActivationCoordinator:
                         pass
                 continue
             if item is None:
+                secure = getattr(self.service, 'secure_execution', None)
+                if secure is not None and activation.status == STATUS_SENDING:
+                    self.ledger.mark_ambiguous(activation.activation_id,
+                        outcome='interrupted isolated execution; inspect durable artifact before retrying')
                 continue
             binding, adapter = item
             try:
@@ -477,5 +595,13 @@ class ActivationCoordinator:
                 await self._wake_task
             except asyncio.CancelledError:
                 pass
+        turns = tuple(self._isolated_turns)
+        if turns:
+            secure = self.service.secure_execution
+            active = [item.session_id for item in self.ledger.list_activations(status=STATUS_SENDING, limit=500)
+                      if item.session_id and item.lease_generation == self.lease.generation
+                      and item.endpoint_key.startswith('systemd-s1-opencode-')]
+            await asyncio.gather(*(asyncio.to_thread(secure.cancel, 'worker', identity) for identity in active))
+            await asyncio.gather(*turns, return_exceptions=True)
         for _, adapter in self._bindings.values():
             await adapter.shutdown()

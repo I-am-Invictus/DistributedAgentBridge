@@ -171,6 +171,15 @@ class BridgeService:
             raise
         from .organization import Organization
         self.organization = Organization(self._store, engineering_principals)
+        if self.secure_execution is not None and self.secure_execution.roles:
+            configured = self.secure_execution.roles
+            principals = self.organization._principals
+            if any(pid not in principals or not principals[pid].projects or principals[pid].role not in
+                   {'chief_engineer', 'engineering_manager', 'worker'} for pid in configured) or {
+                       pid for pid in configured if principals[pid].role == 'worker'
+                   } != set(self.secure_execution.config.worker_principals):
+                self._store.close()
+                raise ValueError('confined OpenCode roles must match the server principal registry')
         self.organization.secure_execution = self.secure_execution
         self._manager = JobManager(self._store)
         #: Phase 4B durable task layer (additive; direct-mode jobs without a

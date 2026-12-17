@@ -72,6 +72,25 @@ EXPECTED_OPERATIONS = {
 }
 
 
+@pytest.mark.asyncio
+async def test_visible_projects_is_scoped_to_product_owner():
+    from types import SimpleNamespace
+
+    from agent_bridge.models import Project
+    from agent_bridge.runtime.identity import EngineeringPrincipal
+    from agent_bridge.runtime.protocol import ProjectListParams, _op_v2_visible_projects
+
+    projects = [Project(project_id=pid, name=pid, repo_path=f'/srv/{pid}') for pid in ('trial', 'other')]
+    service = SimpleNamespace(task_store=SimpleNamespace(list_projects=lambda: projects))
+    allowed = frozenset({'trial'})
+    result = await _op_v2_visible_projects(service, ProjectListParams(),
+                                           EngineeringPrincipal('owner', 'product_owner', allowed))
+    assert result.count == 1 and result.projects == projects[:1]
+    with pytest.raises(PermissionError):
+        await _op_v2_visible_projects(service, ProjectListParams(),
+                                      EngineeringPrincipal('chief', 'chief_engineer', allowed))
+
+
 def test_registry_mirrors_mcp_tool_surface():
     assert set(OPERATIONS) == EXPECTED_OPERATIONS | {
         "v2_chief_roadmap", "v2_manager_project", "v2_create_milestone", "v2_advance_milestone", "v2_recover_planning",
@@ -84,7 +103,7 @@ def test_registry_mirrors_mcp_tool_surface():
             "v2_communication_list", "v2_role_context", "v2_project_projection",
              "v2_configure_integration", "v2_request_integration", "v2_run_integration", "v2_integration_status",
         "v2_start_chief_turn", "v2_activation_status", "v2_activation_list",
-        "v2_stop_activation", "v2_set_activation_enabled",
+        "v2_stop_activation", "v2_set_activation_enabled", "v2_execution_roles", "v2_visible_projects",
     }
     assert PROTOCOL_VERSION == 1
     assert RUNTIME_NAME == "agent-bridge-runtime"

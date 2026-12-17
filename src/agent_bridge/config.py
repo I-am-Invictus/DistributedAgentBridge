@@ -318,19 +318,21 @@ def load_workers(path: str | os.PathLike[str]) -> BridgeConfig:
     )
     if "secure_execution" in raw:
         from pathlib import Path
-        from .secure_execution import SecureExecutionConfig
+        from .secure_execution import OpenCodeRole, SecureExecutionConfig
 
         secure = raw["secure_execution"]
         keys = {"backend", "quarantine_root", "worker_command", "worker_principals"}
-        if (not isinstance(secure, dict) or set(secure) != keys or workers or manager is not None
+        if (not isinstance(secure, dict) or set(secure) - {'opencode_roles'} != keys or workers or manager is not None
                 or not isinstance(secure["quarantine_root"], str)
                 or not isinstance(secure["worker_command"], list)
-                or not isinstance(secure["worker_principals"], list)):
+                or not isinstance(secure["worker_principals"], list)
+                or not isinstance(secure.get('opencode_roles', []), list)):
             raise ConfigError("invalid secure_execution or incompatible legacy bindings")
         try:
             config.secure_execution = SecureExecutionConfig(Path(secure["quarantine_root"]),
-                tuple(secure["worker_command"]), tuple(secure["worker_principals"]), secure["backend"])
-        except ValueError as exc:
+                tuple(secure["worker_command"]), tuple(secure["worker_principals"]), secure["backend"],
+                tuple(OpenCodeRole(**role) for role in secure.get('opencode_roles', [])))
+        except (TypeError, ValueError) as exc:
             raise ConfigError(str(exc)) from exc
     return config
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import socket
@@ -828,7 +829,50 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
     rows = service.live.list(project_id=params.project_id, principal_id=params.principal_id, status=params.status, limit=params.limit)
     if params.project_id is None and principal.role != "runtime_service":
         rows = [row for row in rows if row.project_id in principal.projects]
-    return V2ActivationListResponse(activations=[row.model_dump(mode="json") for row in rows], count=len(rows))
+    records = [row.model_dump(mode='json') for row in rows]
+    if params.project_id is not None and getattr(service, 'secure_execution', None) is not None:
+        events = service.store.connection.execute(
+            "SELECT payload FROM events WHERE project_id = ? AND kind = 'v2.chief.input' ORDER BY id DESC LIMIT 500",
+            (params.project_id,),
+        )
+        instructions = {data['activation_id']: data['instruction'] for (payload,) in events
+                        if (data := json.loads(payload)).get('activation_id') and 'instruction' in data}
+        for record in records:
+            if record['activation_id'] in instructions:
+                record['instruction'] = instructions[record['activation_id']]
+    return V2ActivationListResponse(activations=records, count=len(rows))
+
+
+class V2ExecutionRolesParams(_StrictParams):
+    project_id: str
+
+
+class V2ExecutionRolesResponse(BaseModel):
+    roles: list[dict[str, Any]]
+
+
+async def _op_v2_execution_roles(service: Any, params: V2ExecutionRolesParams, principal: Any) -> V2ExecutionRolesResponse:
+    from .identity import authorize
+
+    authorize(principal, roles=frozenset({'product_owner', 'runtime_service'}), project_id=params.project_id)
+    secure = getattr(service, 'secure_execution', None)
+    roles = []
+    if secure is not None:
+        for principal_id, config in secure.roles.items():
+            binding = service.organization._principals[principal_id]
+            if params.project_id in binding.projects:
+                roles.append({'principal_id': principal_id, 'role': binding.role,
+                              'worker_slot': config.worker_slot, 'model': config.model,
+                              'endpoint_key': config.endpoint_key, 'inference_host': config.inference_host})
+    return V2ExecutionRolesResponse(roles=roles)
+
+
+async def _op_v2_visible_projects(service: Any, params: ProjectListParams, principal: Any) -> ProjectListResponse:
+    if principal.role != 'product_owner':
+        raise PermissionError('project portfolio requires a Product Owner')
+    projects = [project for project in service.task_store.list_projects()
+                if project.project_id in principal.projects]
+    return ProjectListResponse(projects=projects, count=len(projects))
 
 
 async def _op_v2_stop_activation(service: Any, params: V2ActivationStopParams, principal: Any) -> V2ActivationResponse:
@@ -1051,6 +1095,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     OperationSpec("v2_start_chief_turn", V2StartChiefTurnParams, V2ActivationResponse, _op_v2_start_chief_turn, principal_bound=True),
     OperationSpec("v2_activation_status", V2ActivationStatusParams, V2ActivationResponse, _op_v2_activation_status, principal_bound=True),
     OperationSpec("v2_activation_list", V2ActivationListParams, V2ActivationListResponse, _op_v2_activation_list, principal_bound=True),
+    OperationSpec('v2_execution_roles', V2ExecutionRolesParams, V2ExecutionRolesResponse, _op_v2_execution_roles, principal_bound=True),
+    OperationSpec('v2_visible_projects', ProjectListParams, ProjectListResponse, _op_v2_visible_projects, principal_bound=True),
     OperationSpec("v2_stop_activation", V2ActivationStopParams, V2ActivationResponse, _op_v2_stop_activation, principal_bound=True),
     OperationSpec("v2_set_activation_enabled", V2ActivationEnableParams, Project, _op_v2_set_activation_enabled, principal_bound=True),
     OperationSpec(

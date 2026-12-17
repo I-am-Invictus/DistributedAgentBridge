@@ -10,12 +10,17 @@ ROOT = "/opt/dab-s1/root"
 
 
 def main():
-    if os.geteuid() != 0 or len(sys.argv) != 3:
+    if os.geteuid() != 0 or len(sys.argv) < 3:
         return 2
-    verb, identity = sys.argv[1:]
-    if verb not in {"worker", "export", "verify", "stop-worker", "stop-verify"}:
+    verb, identity, *extra = sys.argv[1:]
+    if verb not in {"worker", "export", "verify", "stop-worker", "stop-verify", "opencode"}:
         return 2
     if not re.fullmatch(r"[a-f0-9]{32}", identity):
+        return 2
+    if verb == "opencode":
+        if extra not in (["a"], ["b"]):
+            return 2
+    elif extra:
         return 2
     kind = "verify" if verb.endswith("verify") else "worker"
     unit = f"dab-s1-{kind[0]}-{identity}.service"
@@ -39,9 +44,19 @@ def main():
     if kind == "worker":
         properties["StateDirectory"] = f"dab-s1/{identity}"
         properties["StateDirectoryMode"] = "0700"
+    if verb == "opencode":
+        route = extra[0]
+        properties.update({
+            "RestrictAddressFamilies": "AF_UNIX AF_INET",
+            "IPAddressDeny": "any", "IPAddressAllow": "127.0.0.1/32",
+            "MemoryMax": "1G", "TasksMax": "96", "RuntimeMaxSec": "180s",
+            "LimitCORE": "0", "LimitNOFILE": "256",
+            "BindReadOnlyPaths": "/usr/bin /usr/lib /opt/dab-s1/opencode:/opencode "
+                                 f"/run/dab-s1-inference/{route}.sock:/inference.sock",
+        })
     args = ["systemd-run", "--system", "--quiet", "--collect", "--wait", "--pipe", f"--unit={unit}"]
     args.extend(f"--property={key}={value}" for key, value in properties.items())
-    args.extend(["/usr/bin/python3", "-I", "/runner.py", verb])
+    args.extend(["/usr/bin/python3", "-I", "/runner.py", verb, *extra])
     os.execve("/usr/bin/systemd-run", args, env)
 
 
