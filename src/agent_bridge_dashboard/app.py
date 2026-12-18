@@ -45,7 +45,7 @@ READ_ONLY_OPS = frozenset({
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
                            "project_update_metadata", "project_provision",
                            "project_register",
-                           "project_unregister", "project_delete",
+                           "project_unregister", "project_delete", "project_purge",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
 V2_ACTIONS = {
@@ -842,7 +842,7 @@ class DashboardState:
         client = self.v2_owner or self.runtime
         if client is None:
             raise RuntimeErrorState("runtime owner authorization is required")
-        return client.mutate("project_delete", {"project_id": project_id, **options})
+        return client.mutate("project_purge", {"project_id": project_id, **options})
 
     def _authorized_model(self, client: OpenCodeSessionClient, model: str) -> None:
         if not model or "/" not in model:
