@@ -294,6 +294,7 @@ class RequestIntegration(MilestoneMutation):
 class ConfigureIntegration(Mutation):
     target_branch: Identifier
     verification_command: Text
+    autonomous_integration: bool | None = None
 
 
 class IntegrationQuery(ProjectQuery):
@@ -513,8 +514,9 @@ class Organization:
             ).fetchone()
             if previous is not None:
                 valid = {fingerprint}
-                if op == "submit_deliverable" and payload.get("git_base") is None:
-                    valid.add(digest([op, principal.role, {k: v for k, v in payload.items() if k != "git_base"}]))
+                optional_legacy = {"submit_deliverable": "git_base", "configure_integration": "autonomous_integration"}.get(op)
+                if optional_legacy and payload.get(optional_legacy) is None:
+                    valid.add(digest([op, principal.role, {k: v for k, v in payload.items() if k != optional_legacy}]))
                 # V6 had three fixed-role mutations and no planning assignee.
                 if op in {"create_milestone", "advance_milestone", "set_suspension"} and payload.get("manager_id") is None:
                     valid.add(digest([op, {k: v for k, v in payload.items() if k != "manager_id"}]))
@@ -1885,7 +1887,9 @@ class Organization:
             if not git.ref(params.target_branch):
                 raise ValueError("delivery branch does not exist")
             metadata = project.metadata | {"integration_target_branch": params.target_branch,
-                                           "verification_command": params.verification_command}
+                                            "verification_command": params.verification_command}
+            if params.autonomous_integration is not None:
+                metadata["autonomous_integration"] = params.autonomous_integration
             if not IntegrationExecutor._verification_configured(metadata):
                 raise ValueError("verification_command must parse as a command")
             if self._conn.execute("SELECT 1 FROM v2_integration_intents WHERE project_id = ?", (params.project_id,)).fetchone():
@@ -1893,7 +1897,7 @@ class Organization:
             self._conn.execute("UPDATE projects SET metadata = ? WHERE project_id = ?",
                                (json.dumps(metadata), params.project_id))
             self._audit(principal, params, "integration.configured", "project", params.project_id,
-                        target_branch=params.target_branch)
+                        target_branch=params.target_branch, autonomous_integration=metadata.get("autonomous_integration", False))
             return self._project(params.project_id)
 
         return self._mutate("configure_integration", principal, "runtime_service", params, effect)
