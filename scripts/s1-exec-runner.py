@@ -42,6 +42,15 @@ def check_opencode(data, route):
 
 
 def final_text(events, max_chars=6000):
+    def structured(text):
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        return (isinstance(value, dict) and set(value) == {"version", "kind", "payload"}
+                and value.get("version") == 1 and isinstance(value.get("kind"), str)
+                and isinstance(value.get("payload"), dict))
+
     parts = {}
     final = None
     last_completed = None
@@ -68,7 +77,7 @@ def final_text(events, max_chars=6000):
         elif kind == "text":
             part = event["part"]
             parts[part["id"]] = part["text"]
-            if part["text"].strip():
+            if part["text"].strip() and structured(part["text"].strip()):
                 last_text = part["text"].strip()
         elif kind == "step_finish":
             reason = event["part"]["reason"]
@@ -77,7 +86,7 @@ def final_text(events, max_chars=6000):
                 raise ModelOutputLimit("model output token limit reached")
             if reason == "stop":
                 candidate = "\n".join(parts.values()).strip()
-                if candidate:
+                if candidate and structured(candidate):
                     last_completed = candidate
                 final = candidate or None
             else:

@@ -37,17 +37,17 @@ def test_runner_does_not_accept_partial_action_at_output_limit():
 def test_runner_preserves_bounded_text_before_terminal_tool_step():
     runner = runpy.run_path(str(SCRIPTS / 's1-exec-runner.py'))
     events = io.BytesIO(b'{"type":"step_start"}\n'
-                        b'{"type":"text","part":{"id":"1","text":"{\\"version\\":1}"}}\n'
+                        b'{"type":"text","part":{"id":"1","text":"{\\"version\\":1,\\"kind\\":\\"reply\\",\\"payload\\":{\\"message\\":\\"ok\\"}}"}}\n'
                         b'{"type":"step_finish","part":{"reason":"stop"}}\n'
                         b'{"type":"step_start"}\n'
                         b'{"type":"tool_use","part":{"id":"2"}}\n'
                         b'{"type":"step_finish","part":{"reason":"stop"}}\n')
-    assert runner['final_text'](events) == b'{"version":1}'
+    assert runner['final_text'](events) == b'{"version":1,"kind":"reply","payload":{"message":"ok"}}'
 
 
 def test_runner_preserves_last_text_when_opencode_ends_between_steps():
     runner = runpy.run_path(str(SCRIPTS / 's1-exec-runner.py'))
     events = io.BytesIO(b'{"type":"step_start"}\n'
-                        b'{"type":"text","part":{"id":"1","text":"{\\"version\\":1}"}}\n'
+                        b'{"type":"text","part":{"id":"1","text":"{\\"version\\":1,\\"kind\\":\\"reply\\",\\"payload\\":{\\"message\\":\\"ok\\"}}"}}\n'
                         b'{"type":"step_start"}\n')
-    assert runner['final_text'](events) == b'{"version":1}'
+    assert runner['final_text'](events) == b'{"version":1,"kind":"reply","payload":{"message":"ok"}}'

@@ -683,11 +683,17 @@ class ActivationCoordinator:
                 "SELECT 1 FROM v2_activation_reconciliations WHERE activation_id = ? "
                 "AND status = 'applied' LIMIT 1", (activation_id,)
             ).fetchone() is not None
-            if failed.status != STATUS_FAILED and not (failed.status == STATUS_STOPPED and reconciled):
-                raise ActivationConflict("only a terminal failed or reconciled execution may be retried")
+            rejected_action = None
+            if self.actions is not None:
+                rejected_action = self.actions._receipt(f"{activation_id}:0")
+            retryable_completed = failed.status == STATUS_COMPLETED and rejected_action is not None \
+                and rejected_action["status"] == "rejected"
+            if failed.status != STATUS_FAILED and not (failed.status == STATUS_STOPPED and reconciled) \
+                    and not retryable_completed:
+                raise ActivationConflict("only a terminal failed, rejected, or reconciled execution may be retried")
             if failed.role not in {"chief_engineer", "engineering_manager", "worker"} or not failed.responsibility_id:
                 raise ActivationConflict("only failed bound engineering turns may be retried")
-            if self.actions is not None and self.actions._receipt(f"{activation_id}:0") is not None:
+            if rejected_action is not None and rejected_action["status"] != "rejected":
                 raise ActivationConflict("an engineering action receipt exists; inspect it instead of retrying")
             row = self.service.store.connection.execute(
                 "SELECT responsibility_id, project_id, owner_id, owner_role, revision, task_id, state "
