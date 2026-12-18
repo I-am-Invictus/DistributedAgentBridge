@@ -1257,6 +1257,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     ),
     OperationSpec("project_unregister", ProjectIdParams, Project, _op_project_unregister, principal_bound=True),
     OperationSpec("project_delete", ProjectDeleteParams, Project, _op_project_delete, principal_bound=True),
+    OperationSpec("project_purge", ProjectDeleteParams, Project, _op_project_delete, principal_bound=True),
     OperationSpec(
         "project_set_execution",
         ProjectSetExecutionParams,

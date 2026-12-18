@@ -67,6 +67,7 @@ EXPECTED_OPERATIONS = {
     "project_register",
     "project_unregister",
     "project_delete",
+    "project_purge",
     "project_set_execution",
     "escalation_list",
     "integration_list",
