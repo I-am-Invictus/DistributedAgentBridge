@@ -122,6 +122,11 @@ LEASE_ROLE_DAEMON = "daemon"
 PROJECT_METADATA_KEYS: dict[str, type] = {
     "autonomous_integration": bool,
     "verification_command": str,
+    "integration_target_branch": str,
+    "registration_mode": str,
+    "repository_branch": str,
+    "repository_revision": str,
+    "repository_dirty": bool,
 }
 
 
@@ -1264,10 +1269,15 @@ class BridgeService:
             raise ValueError("name must be a non-empty string")
         if not isinstance(repo_path, str) or not repo_path.strip():
             raise ValueError("repo_path must be a non-empty string")
+        name = name.strip()
+        repo_path = repo_path.strip()
+        for existing in self._task_store.list_projects():
+            if existing.name == name:
+                raise ValueError(f"project name is already registered: {name}")
         project = Project(
             project_id=f"proj-{uuid.uuid4().hex[:12]}",
-            name=name.strip(),
-            repo_path=repo_path.strip(),
+            name=name,
+            repo_path=repo_path,
         )
         self._task_store.insert_project(project)
         return project
