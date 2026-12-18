@@ -724,7 +724,7 @@ class DashboardState:
                     raise RuntimeRejection(409, "The project directory already exists")
                 try:
                     directory.mkdir()
-                    directory.chmod(0o755)
+                    directory.chmod(0o775)
                     subprocess.run(["git", "init", "--initial-branch=main"], cwd=directory, check=True,
                                    capture_output=True, text=True, timeout=8)
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -828,7 +828,7 @@ class DashboardState:
         if not target.is_relative_to(parent) or target.exists():
             raise RuntimeRejection(409, "Folder already exists or is outside the selected directory")
         target.mkdir()
-        target.chmod(0o755)
+        target.chmod(0o775)
         return self.browse_registration(str(parent))
 
     def unregister_project(self, project_id: str) -> dict[str, Any]:
