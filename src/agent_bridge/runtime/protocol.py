@@ -441,6 +441,10 @@ class V2ActivationStatusParams(_StrictParams):
     activation_id: str = Field(min_length=1)
 
 
+class V2ActivationRetryParams(_StrictParams):
+    activation_id: str = Field(min_length=1)
+
+
 class V2ActivationListParams(_StrictParams):
     project_id: Optional[str] = None
     principal_id: Optional[str] = None
@@ -822,6 +826,14 @@ async def _op_v2_activation_status(service: Any, params: V2ActivationStatusParam
     return V2ActivationResponse(activation=activation.model_dump(mode="json"))
 
 
+async def _op_v2_activation_retry(service: Any, params: V2ActivationRetryParams, principal: Any) -> V2ActivationResponse:
+    activation = service.live.status(params.activation_id)
+    from .identity import authorize
+    authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
+    result = await service.live.retry_failed_activation(principal, params.activation_id)
+    return V2ActivationResponse(activation=result.model_dump(mode="json"))
+
+
 async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, principal: Any) -> V2ActivationListResponse:
     from .identity import authorize
     if params.project_id is not None:
@@ -1128,6 +1140,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     ),
     OperationSpec("v2_start_chief_turn", V2StartChiefTurnParams, V2ActivationResponse, _op_v2_start_chief_turn, principal_bound=True),
     OperationSpec("v2_activation_status", V2ActivationStatusParams, V2ActivationResponse, _op_v2_activation_status, principal_bound=True),
+    OperationSpec("v2_activation_retry", V2ActivationRetryParams, V2ActivationResponse, _op_v2_activation_retry, principal_bound=True),
     OperationSpec("v2_activation_list", V2ActivationListParams, V2ActivationListResponse, _op_v2_activation_list, principal_bound=True),
     OperationSpec('v2_execution_roles', V2ExecutionRolesParams, V2ExecutionRolesResponse, _op_v2_execution_roles, principal_bound=True),
     OperationSpec('v2_visible_projects', ProjectListParams, ProjectListResponse, _op_v2_visible_projects, principal_bound=True),

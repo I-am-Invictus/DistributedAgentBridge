@@ -560,7 +560,7 @@ class ActivationCoordinator:
             except ActivationConflict:
                 pass
 
-    async def _dispatch_responsibility(self, row, principal, item) -> None:
+    async def _dispatch_responsibility(self, row, principal, item, *, origin_id=None, origin_revision=None) -> None:
         binding, adapter = item
         if row["owner_role"] == "worker":
             project = self.service.organization._project(row["project_id"])
@@ -589,12 +589,41 @@ class ActivationCoordinator:
                 row["project_id"], row["responsibility_id"])),
             "directive": "execute the assigned responsibility and return exactly one typed engineering action",
         }, sort_keys=True, separators=(",", ":"))
-        await self._claim_and_dispatch(
+        return await self._claim_and_dispatch(
             binding, adapter, project_id=row["project_id"],
-            origin_id=row["responsibility_id"], origin_revision=row["revision"],
+            origin_id=origin_id or row["responsibility_id"],
+            origin_revision=row["revision"] if origin_revision is None else origin_revision,
             instruction=instruction, responsibility_id=row["responsibility_id"],
             expected_revision=row["revision"],
         )
+
+    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
+        """Explicitly retry one terminal execution failure without replaying an action."""
+        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
+                        project_id=self.ledger.get_activation(activation_id).project_id)
+        async with self._dispatch_lock:
+            failed = self.ledger.get_activation(activation_id)
+            if failed.status != STATUS_FAILED:
+                raise ActivationConflict("only a terminal failed execution may be retried")
+            if failed.role not in {"chief_engineer", "engineering_manager"} or not failed.responsibility_id:
+                raise ActivationConflict("only failed bound planning or management turns may be retried")
+            if self.actions is not None and self.actions._receipt(f"{activation_id}:0") is not None:
+                raise ActivationConflict("an engineering action receipt exists; inspect it instead of retrying")
+            row = self.service.store.connection.execute(
+                "SELECT responsibility_id, project_id, owner_id, owner_role, revision, task_id, state "
+                "FROM engineering_responsibilities WHERE project_id = ? AND responsibility_id = ?",
+                (failed.project_id, failed.responsibility_id),
+            ).fetchone()
+            if row is None or row["owner_id"] != failed.principal_id or row["owner_role"] != failed.role \
+                    or row["revision"] != failed.expected_responsibility_revision \
+                    or row["state"] not in {"assigned", "acknowledged"}:
+                raise ActivationConflict("failed execution responsibility is no longer retryable")
+            bound, adapter = self._binding(failed.principal_id, failed.role)
+            retry_origin = f"retry:{failed.activation_id}"
+            return await self._dispatch_responsibility(
+                row, self.service.organization._principals[failed.principal_id], (bound, adapter),
+                origin_id=retry_origin, origin_revision=0,
+            )
 
     async def startup_recovery(self) -> None:
         """Observe persisted sessions; never create a replacement session."""
