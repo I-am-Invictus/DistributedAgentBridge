@@ -7,10 +7,12 @@ import re
 from typing import Any
 
 from . import organization as org
+from .integration import IntegrationPrecheckError
 from .organization_agent_actions import (ACTION_PROTOCOL_VERSION, MAX_ACTION_CHARS, ROLE_ACTIONS,
                                          ConsolidateByTaskPayload, _SCHEMAS)
 from .organization_projection import ProjectionQuery
 from .runtime.identity import EngineeringPrincipal
+from .verified_git import VerifiedGit
 
 _PROMPT_BYTES = 12_000
 CONTEXT_MARKER = "\nContext (JSON):\n"
@@ -27,7 +29,7 @@ _GUIDANCE = {
     "acknowledge_responsibility": "Copy responsibility_id from action_bindings. Acknowledge only; do not start work, edit files or commit in this turn.",
     "start_execution": "Copy expected_milestone_revision from action_bindings. Each assignment needs worker_id, title, spec, acceptance_criteria (nonempty array of strings), and authorized_files (nonempty array of unique repository-relative file paths, no globs). Copy worker_id exactly from registered_workers; honor Worker A/B assignments using worker_aliases when provided. When both are requested, make distinct assignments for both. Give each task concrete instructions including its exact file scope and relevant checks; avoid overlapping file scopes.",
     "submit_deliverable": "Work only in the isolated checkout. For a correction, preserve the existing implementation at start_revision and apply only the exact latest_feedback finding; do not recreate unrelated files or rerun broad implementation. For a new assignment, verify HEAD starts at base. Run relevant tests, then ensure the final staged tree is based on base and make exactly one commit with base as its sole parent (for a correction, use git reset --soft base after making the narrow fix). Verify the actual commit SHA, sole parent and changed files. Copy responsibility_id and git_base from action_bindings. The turn is incomplete until you return exactly one submit_deliverable JSON action; do not finish with prose or a work summary outside that action. Keep summary concise and under 3500 characters; include only changed files, verification commands/results, and the exact review finding addressed. Return artifact_ref as git:<actual full commit SHA>. Do not push, merge, fabricate a SHA or claim tests you did not run.",
-    "review_deliverable": "Copy responsibility_id and submission_id from action_bindings. Use verdict accept or correct with actionable feedback based on available evidence and task criteria. Do not claim independent inspection or tests you did not perform.",
+    "review_deliverable": "Copy responsibility_id and submission_id from action_bindings. Judge the exact candidate against the original task and milestone criteria. Runtime Git excerpts are verified contents, not test results; worker claims are unverified. Never request resubmission just because the prompt omitted or excerpted a summary. For a correction state the unmet requirement, concrete evidence, minimal corrective action and resolution check; distinguish implementation from missing verification. Do not reopen resolved findings without new evidence. Do not invent checks or artifacts.",
     "consolidate_deliverables": "Copy responsibility_id. Map every exact required deliverable label to an array of supporting task_id values from accepted_deliverables, covering all accepted tasks. Do not use submission IDs, review responsibility IDs, package decision IDs, or task titles in scope_coverage. The runtime resolves accepted submission and review decision references. A deliverable review decision is keyed by submission_id in this ledger, not by review_responsibility_id. proposed_verification is an array of plain strings (for example [\"Check exact marker contents\"]), not an object or an executable configuration.",
     "review_consolidation": "Copy responsibility_id, package_id and package_revision from action_bindings. Use verdict approve or correct and give evidence-based feedback on coverage and proposed verification. Approval is not Git landing, verification or Product Owner acceptance.",
 }
@@ -43,6 +45,43 @@ def _object(text: str) -> dict:
 
 def _excerpt(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + " [excerpt]"
+
+
+def _review_evidence(project, task, submission, previous):
+    result = {"git": {"status": "unavailable"}, "trusted_verification": {"status": "unavailable"}}
+    commit = submission.artifact_ref.removeprefix("git:")
+    base = submission.git_base or ""
+    if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (commit, base)):
+        return result
+    try:
+        git = VerifiedGit(project.repo_path, hardened=True)
+        git.identity()
+        changed = git.validate_source(commit, base, base, task.authorized_files)
+    except IntegrationPrecheckError:
+        return result
+    result["git"] = {"status": "verified", "candidate": commit, "sole_parent": base,
+                     "changed_files_in_authorized_scope": changed}
+    if previous and previous.git_base == base:
+        old = previous.artifact_ref.removeprefix("git:")
+        if re.fullmatch(r"[a-f0-9]{40}", old):
+            try:
+                paths = git.run("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", old, commit, "--")
+                result["git"]["files_changed_since_previous"] = paths.stdout.decode(errors="replace").split("\0")[:-1]
+            except IntegrationPrecheckError:
+                result["git"]["files_changed_since_previous"] = None
+    excerpts = {}
+    for path in changed[:12]:
+        try:
+            diff = git.run("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                           "--unified=0", base, commit, "--", path).stdout.decode(errors="replace")
+        except IntegrationPrecheckError:
+            continue
+        added = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
+        # Prefer contract-bearing lines to file headers, imports and boilerplate.
+        relevant = [line for line in added if re.search(r"^#{1,4} |\b(?:def |class |api_key\w*|timeout\w*)", line)]
+        excerpts[path] = _excerpt("\n".join(relevant or added), 330)
+    result["git"]["selected_added_lines"] = excerpts
+    return result
 
 
 def _chief_history(organization, project_id: str, principal_id: str) -> dict:
@@ -151,6 +190,7 @@ def build_isolated_instruction(
                 if aliases:
                     data["worker_aliases"] = aliases
             elif action == "submit_deliverable":
+                bindings.pop("responsibility_id", None)
                 base = raw.get("base")
                 if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
                     raise ValueError("isolated Worker submission requires its exact Git base")
@@ -170,6 +210,24 @@ def build_isolated_instruction(
                 if not submission or submission.submission_id != item.submission_id:
                     raise org.OrganizationConflict("review submission is stale or missing")
                 bindings["submission_id"] = item.submission_id
+                data["latest_submission"].pop("summary", None)
+                data["latest_submission"]["worker_reported_summary"] = submission.summary
+                prior = organization._conn.execute(
+                    "SELECT * FROM deliverable_submissions WHERE task_id = ? AND submission_id = ?",
+                    (item.task_id, submission.supersedes)).fetchone()
+                if prior:
+                    finding = organization._decision(prior["submission_id"])
+                    if finding:
+                        data["previous_review_finding"] = _excerpt(finding.feedback, 950)
+                data["review_evidence"] = _review_evidence(project, task, submission, org.Submission(**dict(prior)) if prior else None)
+                if isinstance(raw.get("trusted_review_verification"), dict):
+                    data["review_evidence"]["trusted_verification"] = raw["trusted_review_verification"]
+                data["related_assignment_contracts"] = [
+                    {"title": row[0], "spec_excerpt": _excerpt(row[1], 950)}
+                    for row in organization._conn.execute(
+                        "SELECT title,spec FROM tasks WHERE milestone_id = ? AND task_id != ? "
+                        "ORDER BY task_id LIMIT 2", (item.milestone_id, item.task_id))]
+                data["submission_revision_limit"] = task.metadata["max_deliverable_revisions"]
             elif action in {"consolidate_deliverables", "review_consolidation"}:
                 if action == "review_consolidation":
                     package = organization._package(project_id, item.package_id, item.package_revision)
@@ -272,16 +330,30 @@ def build_isolated_instruction(
             "submit_deliverable": {"artifact_ref": "git:" + "0" * 40, "summary": "Describe actual checks"},
         }.get(action, {})
         lines.extend([f"{'Only permitted mutation' if action == 'create_milestone' else 'Exact next action'}: {action}.",
-                      _GUIDANCE[action], "Action schema: " + json.dumps(envelope, separators=(",", ":")),
+                      (_GUIDANCE[action].replace("Copy responsibility_id and git_base from action_bindings.",
+                          "Omit responsibility_id; the runtime binds the current assignment. Copy git_base from action_bindings.")
+                       if action == "submit_deliverable" else _GUIDANCE[action]),
+                      "Action schema: " + json.dumps(envelope, separators=(",", ":")),
                       "Example (replace illustrative values with recorded evidence): " + json.dumps(
                           {"version": ACTION_PROTOCOL_VERSION, "kind": action, "payload": bindings | example},
                           separators=(",", ":"))])
     prefix = "\n".join(lines) + CONTEXT_MARKER
-    for optional_context in ("recent_chief_history", "roadmap", None):
+    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "source_excerpts", "verification_output", None):
         prompt = prefix + json.dumps(data, separators=(",", ":"))
         if len(prompt.encode()) <= _PROMPT_BYTES - (1000 if role != "worker" else 0):
             return prompt
-        if optional_context:
+        if optional_context == "worker_summary" and action == "review_deliverable":
+            data["latest_submission"]["worker_reported_summary"] = _excerpt(submission.summary, 400)
+        elif optional_context == "source_excerpts" and action == "review_deliverable":
+            if excerpts := data["review_evidence"]["git"].get("selected_added_lines"):
+                data["review_evidence"]["git"]["selected_added_lines"] = {
+                    path: _excerpt(text, 150) for path, text in excerpts.items()}
+            data.pop("related_assignment_contracts", None)
+        elif optional_context == "verification_output" and action == "review_deliverable":
+            check = data["review_evidence"]["trusted_verification"]
+            if check.get("output_tail"):
+                check["output_tail"] = "[earlier output omitted] " + check["output_tail"][-850:]
+        elif optional_context:
             data.pop(optional_context, None)
     raise ValueError("isolated instruction exceeds the prompt budget; narrow the input or assignment")
 

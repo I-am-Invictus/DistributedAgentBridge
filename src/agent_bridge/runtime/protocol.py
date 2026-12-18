@@ -1058,6 +1058,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("start_execution", org.StartExecution, org.ExecutionResult),
     _organization_operation("submit_deliverable", org.SubmitDeliverable, org.SubmissionResult),
     _organization_operation("review_deliverable", org.ReviewDeliverable, org.ReviewResult),
+    _organization_operation("grant_correction_revision", org.GrantCorrectionRevision, Task),
     _organization_operation("responsibility_queue", org.QueueQuery, org.QueueResult),
     _organization_operation("accepted_deliverables", org.ConsolidationQuery, org.ConsolidationResult),
     _organization_operation("consolidate_deliverables", org.ConsolidateDeliverables, org.ConsolidationCommitResult),

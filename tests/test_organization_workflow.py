@@ -243,6 +243,14 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     assert c["submission"]["revision"] == 2
     assert c["submission"]["supersedes"] == b["submission"]["submission_id"]
     rc = await call(daemon, "manager", "v2_acknowledge_responsibility", **key(c["review"], "ack-rc"))
+    grant = dict(task_id=bob["task_id"], submission_id=c["submission"]["submission_id"], reason="Regression follow-up")
+    await call(daemon, "manager", "v2_grant_correction_revision", 403, request_id="unauthorized-grant", **grant)
+    task = daemon.service.task_store.get_task(bob["task_id"])
+    if task.metadata["max_deliverable_revisions"] == 2:
+        extended = await call(daemon, "owner", "v2_grant_correction_revision", request_id="grant", **grant)
+        assert extended["metadata"]["max_deliverable_revisions"] == 3
+        assert await call(daemon, "owner", "v2_grant_correction_revision", request_id="grant", **grant) == extended
+        await call(daemon, "owner", "v2_grant_correction_revision", 409, request_id="duplicate-grant", **grant)
     decision = dict(**key(rc, "accept-c"), verdict="accept", feedback="regression now covered")
     await call(daemon, "manager", "v2_review_deliverable", 409, submission_id=b["submission"]["submission_id"], **decision)
     last = await call(daemon, "manager", "v2_review_deliverable", submission_id=c["submission"]["submission_id"], **decision)

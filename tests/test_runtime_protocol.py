@@ -96,7 +96,7 @@ def test_registry_mirrors_mcp_tool_surface():
         "v2_chief_roadmap", "v2_manager_project", "v2_create_milestone", "v2_advance_milestone", "v2_recover_planning",
         "v2_set_suspension", "v2_acknowledge_responsibility", "v2_transfer_responsibility",
             "v2_cancel_responsibility", "v2_start_execution", "v2_submit_deliverable",
-            "v2_review_deliverable", "v2_responsibility_queue", "v2_accepted_deliverables",
+            "v2_review_deliverable", "v2_grant_correction_revision", "v2_responsibility_queue", "v2_accepted_deliverables",
             "v2_consolidate_deliverables", "v2_chief_review_package", "v2_review_consolidation",
             "v2_verify_milestone", "v2_accept_milestone", "v2_correct_milestone",
             "v2_send_communication", "v2_deliver_communication", "v2_acknowledge_communication",

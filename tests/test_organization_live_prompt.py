@@ -132,7 +132,7 @@ def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning)
     rules, data = render(runtime, "trial-worker-a", {"base": base, "responsibility_record": work}, rid)
     assert "Exact next action: submit_deliverable" in rules
     assert "sole parent" in rules and "Run relevant tests" in rules
-    assert data["action_bindings"] == {"responsibility_id": rid, "git_base": base}
+    assert data["action_bindings"] == {"git_base": base}
     assert data["task"]["authorized_files"] == ["a.txt"]
     assert data["task"]["spec"] == "Change a.txt only"
 
@@ -145,6 +145,9 @@ def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning)
     rules, data = render(runtime, "manager", {"responsibility_record": review}, review_id)
     assert "Exact next action: review_deliverable" in rules
     assert data["action_bindings"] == {"responsibility_id": review_id, "submission_id": sid}
+    assert data["latest_submission"]["worker_reported_summary"] == "Test A passes"
+    assert data["review_evidence"]["git"]["status"] == "unavailable"
+    assert data["review_evidence"]["trusted_verification"]["status"] == "unavailable"
 
     next_item = organization.review_deliverable(principals["manager"], org.ReviewDeliverable(
         project_id="p", request_id="review", responsibility_id=review_id, expected_revision=2,

@@ -168,6 +168,12 @@ class ReviewDeliverable(ResponsibilityMutation):
     feedback: Text
 
 
+class GrantCorrectionRevision(Mutation):
+    task_id: Identifier
+    submission_id: Identifier
+    reason: Text
+
+
 class Decision(BaseModel):
     submission_id: str
     responsibility_id: str
@@ -911,6 +917,31 @@ class Organization:
             return ReviewResult(decision=decision, next_responsibility=pending)
 
         return self._mutate("review_deliverable", principal, "engineering_manager", params, effect)
+
+    def grant_correction_revision(self, principal, params: GrantCorrectionRevision):
+        """Authorize one extra revision without deciding the engineering review."""
+        def effect(_):
+            row = self._conn.execute("SELECT * FROM tasks WHERE project_id = ? AND task_id = ?",
+                                     (params.project_id, params.task_id)).fetchone()
+            if not row or row["state"] != TaskState.AWAITING_REVIEW.value or not row["milestone_id"]:
+                raise OrganizationConflict("task is not awaiting a milestone review")
+            task = TaskStore._row_to_task(row)
+            if self._milestone(params.project_id, task.milestone_id).status != "executing":
+                raise OrganizationConflict("milestone is not executing")
+            current = self._latest_submission(task.task_id)
+            limit = task.metadata["max_deliverable_revisions"]
+            if (not current or current.submission_id != params.submission_id or current.revision != limit
+                    or self._decision(current.submission_id) or task.metadata.get("operator_correction_granted")):
+                raise OrganizationConflict("exact exhausted submission required; only one grant per task")
+            task.metadata.update(max_deliverable_revisions=limit + 1, operator_correction_granted=True)
+            self._conn.execute("UPDATE tasks SET metadata = ?, updated_at = ? WHERE task_id = ?",
+                               (json.dumps(task.metadata), utc_now(), task.task_id))
+            self._audit(principal, params, "correction.granted", "task", task.task_id,
+                        submission_id=current.submission_id, previous_limit=limit, new_limit=limit + 1,
+                        reason=params.reason)
+            return task
+
+        return self._mutate("grant_correction_revision", principal, "product_owner", params, effect)
 
     def responsibility_queue(self, principal, params: QueueQuery):
         self._authorize(principal, {"worker", "engineering_manager"}, params.project_id)

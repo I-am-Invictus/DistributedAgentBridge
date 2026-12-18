@@ -193,12 +193,17 @@ class ActivationCoordinator:
             principal = self.service.organization._principals[binding.principal_id]
             self._authorize(principal, roles=frozenset({binding.role}), project_id=project_id)
             existing = self.ledger.find_by_origin(project_id, _ROLE_SLOT[binding.role], origin_id, origin_revision)
+            if existing is None and binding.role == "engineering_manager" and responsibility_id:
+                record = self.service.organization._responsibility(project_id, responsibility_id)
+                if record.kind == "review" and record.state == "acknowledged":
+                    instruction = await self._review_instruction(project_id, record, instruction)
             prompt = (build_isolated_instruction(self.service, principal, project_id, instruction,
                         responsibility_id=responsibility_id) if existing is None else None)
             activation = self.ledger.claim(
                 project_id=project_id, slot_kind=_ROLE_SLOT[binding.role],
                 origin_id=origin_id, origin_revision=origin_revision, principal_id=binding.principal_id,
-                role=binding.role, context_digest=canonical_digest({'instruction': instruction}),
+                role=binding.role, context_digest=(existing.context_digest if existing else
+                                                   canonical_digest({'instruction': prompt})),
                 endpoint_key=configured.endpoint_key, model=configured.model,
                 responsibility_id=responsibility_id, expected_responsibility_revision=expected_revision,
             )
@@ -259,6 +264,53 @@ class ActivationCoordinator:
                 return self.ledger.mark_ambiguous(activation.activation_id, outcome=str(exc)[:1200])
             except ActivationConflict:
                 return self.ledger.get_activation(activation.activation_id)
+
+    async def _review_instruction(self, project_id, record, instruction):
+        organization = self.service.organization
+        project = organization._project(project_id)
+        command = project.metadata.get("verification_command")
+        secure = self.service.secure_execution
+        submit = organization._latest_submission(record.task_id)
+        if not command or not submit or submit.submission_id != record.submission_id:
+            return instruction
+        # Keep this a review preview, never an integration or a delivery-branch update.
+        rows = self.service.store.connection.execute(
+            "SELECT task_id, authorized_files FROM tasks WHERE project_id = ? AND milestone_id = ? "
+            "AND state != 'CANCELLED' ORDER BY task_id LIMIT 5", (project_id, record.milestone_id)
+        ).fetchall()
+        if len(rows) > 4:
+            return instruction
+        candidates = [(s, json.loads(row[1])) for row in rows
+                      if (s := organization._latest_submission(row[0])) is not None]
+        if not candidates or any(not s.git_base or not s.artifact_ref.startswith("git:") for s, _ in candidates):
+            return instruction
+
+        def verify():
+            from contextlib import ExitStack
+            git = VerifiedGit(project.repo_path, executor=secure)
+            base = submit.git_base
+            if any(s.git_base != base for s, _ in candidates):
+                return None
+            commits = [s.artifact_ref[4:] for s, _ in candidates]
+            for commit, (_, files) in zip(commits, candidates):
+                git.validate_source(commit, base, base, files)
+            with ExitStack() as stages:
+                tip = commits[0]
+                for commit, (_, files) in zip(commits[1:], candidates[1:]):
+                    _, tip, _ = stages.enter_context(git.staged(commit, tip, files, "Review preview"))
+                result = git.verify_revision(command, tip, binding={"project": project_id, "purpose": "review",
+                                                                    "candidates": commits})
+            return {key: result.get(key) for key in ("status", "exit_code", "execution_id", "failure")} | {
+                "command": command, "candidates": commits, "tested_revision": tip,
+                "all_assignments_submitted": len(candidates) == len(rows),
+                "output_tail": (result.get("stdout", "") + result.get("stderr", ""))[-1750:],
+            }
+
+        try:
+            result = await asyncio.to_thread(verify)
+        except IntegrationPrecheckError as exc:
+            result = {"status": "unavailable", "reason": str(exc)[:300]}
+        return json.dumps(json.loads(instruction) | {"trusted_review_verification": result}) if result else instruction
 
     def process_execution_result(self, activation_id: str, observation: ExecutionObservation, *, decision_prompt=None) -> Activation:
         """Apply one exact-session observation for R4/R5 result processing."""
@@ -627,7 +679,7 @@ class ActivationCoordinator:
                 return
             self.process_execution_result(activation.activation_id, ExecutionObservation(
                 ExecutionState.SUCCEEDED, identity, result=text),
-                decision_prompt=instruction if activation.role != 'worker' else None)
+                decision_prompt=instruction if activation.role != 'worker' or secure.roles else None)
         except IsolatedTurnCancelled as exc:
             try:
                 self.ledger.stop(activation.activation_id, outcome=str(exc))

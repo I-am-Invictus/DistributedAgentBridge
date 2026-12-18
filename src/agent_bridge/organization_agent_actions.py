@@ -82,7 +82,7 @@ class StartExecutionPayload(BaseModel):
 
 class SubmitPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    responsibility_id: str = Field(min_length=1, max_length=128)
+    responsibility_id: str | None = Field(default=None, min_length=1, max_length=128)
     artifact_ref: str = Field(pattern=r"^git:[0-9a-f]{40}$")
     summary: str = Field(min_length=1, max_length=4000)
     git_base: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")

@@ -50,6 +50,11 @@ def main():
     if kind == "worker":
         properties["StateDirectory"] = f"dab-s1/{identity}"
         properties["StateDirectoryMode"] = "0700"
+    if verb == "verify":
+        # Mock HTTP fixtures may bind loopback in the verifier's private network.
+        # No host networking or inference socket is mounted for verification.
+        properties.update(RestrictAddressFamilies="AF_UNIX AF_INET",
+                          IPAddressDeny="any", IPAddressAllow="127.0.0.1/32")
     if verb == "opencode":
         route = extra[0]
         properties.update({
