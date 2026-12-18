@@ -42,6 +42,7 @@ def check_opencode(data, route):
 def final_text(events, max_chars=6000):
     parts = {}
     final = None
+    last_completed = None
     event_types = []
     finish_reason = None
     remaining = 8 * 1024 * 1024
@@ -69,8 +70,16 @@ def final_text(events, max_chars=6000):
             finish_reason = reason
             if reason == "length":
                 raise ModelOutputLimit("model output token limit reached")
-            final = "\n".join(parts.values()).strip() if reason == "stop" else None
+            if reason == "stop":
+                candidate = "\n".join(parts.values()).strip()
+                if candidate:
+                    last_completed = candidate
+                final = candidate or None
+            else:
+                final = None
             parts.clear()
+    if not final:
+        final = last_completed
     if not final or parts or len(final) > max_chars or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
         raise ValueError("no bounded final OpenCode text; events=%s finish_reason=%s parts=%d final_chars=%d" %
                          (','.join(event_types), finish_reason, len(parts), len(final or '')))

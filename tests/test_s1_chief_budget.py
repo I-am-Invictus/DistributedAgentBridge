@@ -32,3 +32,14 @@ def test_runner_does_not_accept_partial_action_at_output_limit():
                         b'{"type":"step_finish","part":{"reason":"length"}}\n')
     with pytest.raises(ValueError, match='model output token limit reached'):
         runner['final_text'](events)
+
+
+def test_runner_preserves_bounded_text_before_terminal_tool_step():
+    runner = runpy.run_path(str(SCRIPTS / 's1-exec-runner.py'))
+    events = io.BytesIO(b'{"type":"step_start"}\n'
+                        b'{"type":"text","part":{"id":"1","text":"{\\"version\\":1}"}}\n'
+                        b'{"type":"step_finish","part":{"reason":"stop"}}\n'
+                        b'{"type":"step_start"}\n'
+                        b'{"type":"tool_use","part":{"id":"2"}}\n'
+                        b'{"type":"step_finish","part":{"reason":"stop"}}\n')
+    assert runner['final_text'](events) == b'{"version":1}'
