@@ -26,7 +26,7 @@ _GUIDANCE = {
     "advance_milestone": "Copy milestone_id, expected_revision and target from action_bindings, and give a factual reason. For planning choose an exact registered manager_id; for ready omit manager_id.",
     "acknowledge_responsibility": "Copy responsibility_id from action_bindings. Acknowledge only; do not start work, edit files or commit in this turn.",
     "start_execution": "Copy expected_milestone_revision from action_bindings. Each assignment needs worker_id, title, spec, acceptance_criteria (nonempty array of strings), and authorized_files (nonempty array of unique repository-relative file paths, no globs). Copy worker_id exactly from registered_workers; honor Worker A/B assignments using worker_aliases when provided. When both are requested, make distinct assignments for both. Give each task concrete instructions including its exact file scope and relevant checks; avoid overlapping file scopes.",
-    "submit_deliverable": "Work only in the isolated checkout. Verify HEAD starts at the assigned base. Modify and stage only authorized_files. Run relevant tests, then make exactly one commit with the assigned base as its sole parent. Verify the actual commit SHA, sole parent and changed files. Copy responsibility_id and git_base from action_bindings. Return artifact_ref as git:<actual full commit SHA> and summary with changes, test commands and actual results. Do not push, merge, fabricate a SHA or claim tests you did not run.",
+    "submit_deliverable": "Work only in the isolated checkout. For a correction, preserve the existing implementation at start_revision and apply only the exact latest_feedback finding; do not recreate unrelated files or rerun broad implementation. For a new assignment, verify HEAD starts at base. Run relevant tests, then ensure the final staged tree is based on base and make exactly one commit with base as its sole parent (for a correction, use git reset --soft base after making the narrow fix). Verify the actual commit SHA, sole parent and changed files. Copy responsibility_id and git_base from action_bindings. Return artifact_ref as git:<actual full commit SHA> and summary with changes, test commands and actual results. Do not push, merge, fabricate a SHA or claim tests you did not run.",
     "review_deliverable": "Copy responsibility_id and submission_id from action_bindings. Use verdict accept or correct with actionable feedback based on available evidence and task criteria. Do not claim independent inspection or tests you did not perform.",
     "consolidate_deliverables": "Copy responsibility_id. Map every exact required deliverable label to an array of supporting task_id values from accepted_deliverables, covering all accepted tasks. Do not use submission IDs, review responsibility IDs, package decision IDs, or task titles in scope_coverage. The runtime resolves accepted submission and review decision references. A deliverable review decision is keyed by submission_id in this ledger, not by review_responsibility_id. proposed_verification is an array of plain strings (for example [\"Check exact marker contents\"]), not an object or an executable configuration.",
     "review_consolidation": "Copy responsibility_id, package_id and package_revision from action_bindings. Use verdict approve or correct and give evidence-based feedback on coverage and proposed verification. Approval is not Git landing, verification or Product Owner acceptance.",
@@ -155,6 +155,14 @@ def build_isolated_instruction(
                 if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
                     raise ValueError("isolated Worker submission requires its exact Git base")
                 bindings["git_base"] = base
+                start_revision = raw.get("start_revision", base)
+                if not isinstance(start_revision, str) or not re.fullmatch(r"[a-f0-9]{40}", start_revision):
+                    raise ValueError("isolated Worker correction requires an exact starting revision")
+                if start_revision != base:
+                    data["correction"] = {
+                        "starting_revision": start_revision,
+                        "instruction": "Preserve the prior submitted implementation; make only the narrow changes required by latest_feedback.",
+                    }
             elif action == "review_deliverable":
                 if not submission or submission.submission_id != item.submission_id:
                     raise org.OrganizationConflict("review submission is stale or missing")

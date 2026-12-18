@@ -560,10 +560,20 @@ class ActivationCoordinator:
         task = self.service.task_store.get_task(row["task_id"])
         if task is None or task.project_id != pid or VerifiedGit(task.repo_path).path != git.path:
             raise ActivationConflict("secure Worker task does not bind the project repository")
+        start_revision = base
+        previous = self.service.organization._latest_submission(row["task_id"])
+        if previous is not None:
+            if not previous.artifact_ref.startswith("git:") or not previous.git_base:
+                raise ActivationConflict("correction submission has no exact Git provenance")
+            candidate = previous.artifact_ref[4:]
+            if previous.git_base != base or not git.ancestor(base, candidate) or git.ancestor(candidate, base):
+                raise ActivationConflict("correction submission is not a verified child of the delivery base")
+            start_revision = candidate
         context = self.service.organization.role_context(principal, org.ContextQuery(project_id=pid, responsibility_id=rid))
         instruction = json.dumps({"responsibility": context.model_dump(mode="json"),
                                   "responsibility_record": dict(self.service.organization._responsibility(pid, rid)),
-                                  "base": base, "action_protocol": action_protocol("worker")}, sort_keys=True)
+                                  "base": base, "start_revision": start_revision,
+                                  "action_protocol": action_protocol("worker")}, sort_keys=True)
         if secure.roles:
             instruction = build_isolated_instruction(self.service, principal, pid, instruction, responsibility_id=rid)
         if len(instruction.encode()) > 12000:
@@ -580,7 +590,7 @@ class ActivationCoordinator:
             return
         binding = {"project": pid, "principal": principal.principal_id, "responsibility": rid,
                    "revision": revision, "repo": git.identity(), "activation": activation.activation_id,
-                   "base": base, "files": task.authorized_files}
+                   "base": base, "start_revision": start_revision, "files": task.authorized_files}
         if not secure.roles:
             identity, _ = secure._journal('worker', binding)
             self.ledger.mark_sending(activation.activation_id, session_id=identity)

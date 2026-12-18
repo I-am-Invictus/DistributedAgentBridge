@@ -72,8 +72,10 @@ def git_bounded(path, *args, data=None):
     return result.stdout
 
 
-def pack(path, revision, base=None):
-    revs = oid(revision) + "\n" + (f"^{oid(base)}\n" if base else "")
+def pack(path, revision, base=None, include=()):
+    revs = oid(revision) + "\n"
+    revs += "".join(f"{oid(item)}\n" for item in include)
+    revs += f"^{oid(base)}\n" if base else ""
     return git_bounded(path, "pack-objects", "--revs", "--stdout", "--threads=1", data=revs.encode())
 
 
@@ -334,9 +336,10 @@ class SecureExecution:
         if action.exists():
             return identity, action.read_text()
         base = oid(binding["base"]) if git is not None else '0' * 40
-        payload = {"revision": base, "instruction": instruction}
+        seed = binding.get("start_revision", base)
+        payload = {"revision": base, "start_revision": seed, "instruction": instruction}
         if git is not None:
-            payload['pack'] = base64.b64encode(pack(git.path, base)).decode()
+            payload['pack'] = base64.b64encode(pack(git.path, base, include=(seed,) if seed != base else ())).decode()
         configured = self.roles.get(binding['principal'])
         if configured:
             verb = 'opencode'

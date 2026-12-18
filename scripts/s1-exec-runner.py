@@ -32,7 +32,7 @@ def check_opencode(data, route):
     fields = {"revision", "instruction", "role", "model", "route"}
     worker = data.get("role") == "worker"
     if worker:
-        fields.add("pack")
+        fields.update(("pack", "start_revision"))
     if (set(data) != fields or data["route"] != route or route not in ("a", "b")
             or data["role"] not in ROLES or not MODEL.fullmatch(data["model"])
             or not data["instruction"].strip() or len(data["instruction"].encode()) > 64 * 1024
@@ -186,7 +186,8 @@ def main():
         raise ValueError("request exceeds transport limit")
     data = json.loads(raw)
     revision = data["revision"]
-    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+    start_revision = data.get("start_revision", revision)
+    if not re.fullmatch(r"[a-f0-9]{40}", revision) or not re.fullmatch(r"[a-f0-9]{40}", start_revision):
         raise ValueError("exact SHA-1 revision required")
     state = Path(os.environ["STATE_DIRECTORY"]) if verb != "verify" else Path("/tmp")
     repo = state / "repo"
@@ -215,7 +216,7 @@ def main():
             if verb == "opencode" and len(pack) > MAX_PACK:
                 raise ValueError("pack exceeds transport limit")
             git("index-pack", "--stdin", "--strict", input=pack, stdout=subprocess.DEVNULL)
-            git("checkout", "--quiet", "--detach", revision)
+            git("checkout", "--quiet", "--detach", start_revision)
             git("config", "user.name", "Isolated Worker")
             git("config", "user.email", "worker@example.invalid")
         except Exception:
@@ -231,8 +232,8 @@ def main():
         os.chdir(repo)
         os.execvpe(data["argv"][0], data["argv"], env)
     if verb == "opencode":
-        if worker and git("rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE).stdout.strip() != revision.encode():
-            raise ValueError("candidate checkout does not match the requested base")
+        if worker and git("rev-parse", "--verify", "HEAD", stdout=subprocess.PIPE).stdout.strip() != start_revision.encode():
+            raise ValueError("candidate checkout does not match the requested starting revision")
         try:
             sys.stdout.buffer.write(run_opencode(data, repo if worker else None, env))
         except ModelOutputLimit:
