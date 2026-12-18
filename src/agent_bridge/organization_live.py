@@ -48,6 +48,7 @@ from .worktrees import WorktreeManager
 logger = logging.getLogger(__name__)
 CORRECTION_LIMIT = 2
 CORRECTION_ORIGIN = "correction:"
+MAX_ACTIVATION_RESULT_CHARS = 64 * 1024
 
 _ROLE_SLOT = {
     "chief_engineer": SLOT_KIND_CHIEF_TURN,
@@ -324,7 +325,9 @@ class ActivationCoordinator:
             raise ActivationConflict("execution result belongs to a different session")
         outcome = json.dumps({
             "state": observation.state.value,
-            "result": observation.result[:6000] if observation.result else None,
+            # Retain the bounded adapter result intact so structured action
+            # validation can distinguish a complete plan from transport loss.
+            "result": observation.result[:MAX_ACTIVATION_RESULT_CHARS] if observation.result else None,
             "diagnostic": observation.diagnostic[:1200] if observation.diagnostic else None,
             "evidence": [str(item)[:100] for item in observation.evidence[:40]],
             "usage": (observation.usage.__dict__ if observation.usage else None),

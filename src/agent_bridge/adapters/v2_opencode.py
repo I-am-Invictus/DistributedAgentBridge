@@ -19,7 +19,9 @@ import httpx2
 
 from .session_driver import DEFAULT_PASSWORD_ENV, DEFAULT_USERNAME_ENV
 
-_MAX_RESULT_CHARS = 6000
+# Transport retention is separate from structured-action and dashboard limits.
+# The confined S1 broker still imposes its own 24 KiB manager output bound.
+_MAX_RESULT_CHARS = 64 * 1024
 _MAX_DIAGNOSTIC_CHARS = 1200
 _MAX_MESSAGES = 50
 

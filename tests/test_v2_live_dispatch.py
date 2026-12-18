@@ -162,8 +162,8 @@ async def test_execution_outcome_remains_valid_bounded_json(tmp_path):
         )
         payload = json.loads(result.outcome)
         assert result.status == "completed"
-        assert len(result.outcome) <= 12000
-        assert len(payload["result"]) <= 6000
+        assert len(result.outcome) <= 64 * 1024
+        assert len(payload["result"]) <= 64 * 1024
         assert len(payload["evidence"]) == 40
     finally:
         store.close()

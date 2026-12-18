@@ -9,6 +9,7 @@ import pytest
 
 from agent_bridge.organization_agent_actions import (
     ActionError,
+    ENGINEERING_PLAN_ACTION_CHARS,
     EngineeringActionProcessor,
     ROLE_ACTIONS,
     SubmitPayload,
@@ -49,6 +50,53 @@ def test_action_parser_is_strict_and_bounded():
         parse_action("{" + "x" * 6000)
     with pytest.raises(ActionError):
         parse_action('{"version":1,"kind":"create_milestone","payload":{"title":"A","objective":"B","scope":["C"]}}...')
+
+
+def test_manager_plan_allows_two_workers_and_repeated_shared_contract():
+    contract = (
+        "SHARED INTERFACE CONTRACT v1: backend exposes GET /api/images returning "
+        "ImageMeta objects; UI consumes the exact keys; paths are root-contained, "
+        "read-only, and cache writes stay outside the library. "
+    )
+    action = parse_action(json.dumps({
+        "version": 1,
+        "kind": "start_execution",
+        "payload": {
+            "expected_milestone_revision": 3,
+            "assignments": [
+                {"worker_id": "worker-a", "title": "Backend", "spec": contract + "Implement discovery and API.",
+                 "acceptance_criteria": ["API tests pass"], "authorized_files": ["src/gallery/server.py"]},
+                {"worker_id": "worker-b", "title": "Frontend", "spec": contract + "Implement the responsive UI.",
+                 "acceptance_criteria": ["UI tests pass"], "authorized_files": ["src/gallery/static/app.js"]},
+            ],
+        },
+    }))
+    assert action.kind == "start_execution"
+
+
+def test_action_size_diagnostics_report_actual_and_applicable_limit():
+    oversized = json.dumps({
+        "version": 1, "kind": "start_execution",
+        "payload": {"expected_milestone_revision": 3, "assignments": [{
+            "worker_id": "worker-a", "title": "Backend", "spec": "x" * ENGINEERING_PLAN_ACTION_CHARS,
+            "acceptance_criteria": ["passes"], "authorized_files": ["server.py"],
+        }]},
+    })
+    with pytest.raises(ActionError, match=rf"actual size {len(oversized)} characters; applicable limit {ENGINEERING_PLAN_ACTION_CHARS}"):
+        parse_action(oversized)
+
+    routine = json.dumps({
+        "version": 1, "kind": "create_milestone",
+        "payload": {"title": "A", "objective": "x" * 7000, "scope": ["tests"]},
+    })
+    with pytest.raises(ActionError, match=r"create_milestone action output exceeds.*actual size .*applicable limit 6000"):
+        parse_action(routine)
+
+
+def test_truncated_manager_plan_is_invalid_json_with_observed_size():
+    text = '{"version":1,"kind":"start_execution","payload":{"assignments":[{"title":"Frontend: d'
+    with pytest.raises(ActionError, match="not JSON"):
+        parse_action(text)
 
 
 def test_role_matrix_has_no_product_owner_action():

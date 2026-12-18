@@ -23,7 +23,12 @@ from .runtime.identity import EngineeringPrincipal
 from .models import utc_now
 from .verified_git import VerifiedGit
 
-MAX_ACTION_CHARS = 6000
+# Routine actions remain compact; planning needs room for two assignments and
+# the shared contract repeated in each affected spec. These limits are separate
+# from model generation and dashboard display limits.
+DEFAULT_ACTION_CHARS = 6000
+ENGINEERING_PLAN_ACTION_CHARS = 32 * 1024
+MAX_ACTION_CHARS = ENGINEERING_PLAN_ACTION_CHARS
 MAX_ACTION_RESULT_CHARS = 12000
 ACTION_PROTOCOL_VERSION = 1
 
@@ -39,6 +44,10 @@ class ActionRejected(ActionError):
 def validation_detail(exc: ValidationError) -> str:
     return "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}"
                      for err in exc.errors(include_input=False, include_url=False)[:4])[:800]
+
+
+def action_size_limit(kind: str | None = None) -> int:
+    return ENGINEERING_PLAN_ACTION_CHARS if kind == "start_execution" else DEFAULT_ACTION_CHARS
 
 
 class ActionEnvelope(BaseModel):
@@ -141,8 +150,15 @@ ROLE_ACTIONS = {
 
 
 def parse_action(text: str, *, by_task: bool = False) -> ActionEnvelope:
-    if not isinstance(text, str) or not text.strip() or len(text) > MAX_ACTION_CHARS:
-        raise ActionRejected("action output is empty or exceeds the action size budget")
+    if not isinstance(text, str) or not text.strip():
+        raise ActionRejected(
+            f"action output is empty (actual size 0; applicable limit {DEFAULT_ACTION_CHARS} characters)"
+        )
+    if len(text) > ENGINEERING_PLAN_ACTION_CHARS:
+        raise ActionRejected(
+            "action output exceeds the maximum structured action limit "
+            f"(actual size {len(text)} characters; applicable limit {ENGINEERING_PLAN_ACTION_CHARS} characters)"
+        )
     if text.rstrip().endswith("...") or "...[bounded]" in text:
         raise ActionRejected("action output is explicitly truncated")
     try:
@@ -160,6 +176,12 @@ def parse_action(text: str, *, by_task: bool = False) -> ActionEnvelope:
     schema = _SCHEMAS.get(envelope.kind)
     if schema is None:
         raise ActionRejected("unsupported engineering action kind")
+    limit = action_size_limit(envelope.kind)
+    if len(text) > limit:
+        raise ActionRejected(
+            f"{envelope.kind} action output exceeds its structured action limit "
+            f"(actual size {len(text)} characters; applicable limit {limit} characters)"
+        )
     if by_task and envelope.kind == "consolidate_deliverables" and not (
             {"accepted_submission_ids", "accepted_decision_ids"} & envelope.payload.keys()):
         schema = ConsolidateByTaskPayload
@@ -414,5 +436,6 @@ class EngineeringActionProcessor:
         return result
 
 
-__all__ = ["ACTION_PROTOCOL_VERSION", "ActionError", "ActionEnvelope", "EngineeringActionProcessor",
-           "ROLE_ACTIONS", "action_protocol", "parse_action"]
+__all__ = ["ACTION_PROTOCOL_VERSION", "ActionError", "ActionEnvelope", "DEFAULT_ACTION_CHARS",
+           "ENGINEERING_PLAN_ACTION_CHARS", "EngineeringActionProcessor", "ROLE_ACTIONS",
+           "action_protocol", "action_size_limit", "parse_action"]
