@@ -94,7 +94,7 @@ def final_text(events, max_chars=6000):
             parts.clear()
     if not final:
         final = last_completed or last_text
-    if not final or parts or len(final) > max_chars or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
+    if not final or not structured(final) or parts or len(final) > max_chars or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
         raise ValueError("no bounded final OpenCode text; events=%s finish_reason=%s parts=%d final_chars=%d" %
                          (','.join(event_types), finish_reason, len(parts), len(final or '')))
     return final.encode("utf-8")
@@ -129,7 +129,7 @@ def run_opencode(data, repo, env):
                                    "tool_call": worker, "attachment": False}},
             }},
             # OpenCode prepends a step-limit reminder on the last allowed step.
-            "agent": {f"dab-{role}": {"mode": "primary", "steps": 16 if worker else 2}},
+            "agent": {f"dab-{role}": {"mode": "primary", "steps": 24 if worker else 2}},
         }
         if role != "worker":
             # Leave room for the strict action envelope within the existing output budget.
