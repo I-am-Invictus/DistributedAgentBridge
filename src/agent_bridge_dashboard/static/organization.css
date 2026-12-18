@@ -47,6 +47,7 @@
 .cc-role:hover { background: var(--panel2); border-color: var(--accent); }
 .cc-role-title { display: flex; justify-content: space-between; gap: 6px; }
 .cc-role-title span, .cc-role > span:not(.cc-role-title) { color: var(--accent); }
+.cc-role-status { display: inline-block; width: fit-content; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .cc-role small, .cc-row small, .cc-mini small, .cc-chat-header small { display: block; color: var(--muted); font-size: 11px; }
 .cc-empty { color: var(--muted); padding: 12px; background: color-mix(in srgb, var(--bg), transparent 25%); border-radius: 6px; }
 .cc-mini, .cc-row > summary, .cc-feed header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }

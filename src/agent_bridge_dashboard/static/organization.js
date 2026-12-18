@@ -35,6 +35,22 @@
   const taskStage = status => Object.hasOwn(taskStages, status) ? taskStages[status] : ["unknown", status || "State not recorded", "No work status can be inferred."];
   const countText = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
   const sectionLink = (state, view, title) => link(state.project, view, title);
+  const firstLine = value => String(value || "").split(/\n+/).map(line => line.trim()).find(Boolean) || "Not reported";
+  const recorded = (value, fallback = "Not reported") => value == null || value === "" ? fallback : String(value);
+  const outcomeText = row => {
+    const submission = row.submissions?.[0], decision = row.decisions?.[0], integration = row.integrations?.[0];
+    return firstLine(integration?.status && `Integration ${integration.status}` || decision?.feedback || submission?.summary || "");
+  };
+  const milestoneEvidence = (state, milestoneId) => (state.evidence || []).find(item =>
+    (item.milestone || {}).milestone_id === milestoneId);
+  const roleState = (active, issue, work, records, queuesKnown) => {
+    if (issue?.action_correction?.state === "correcting") return "Correcting";
+    if (issue) return "Blocked";
+    if (active) return active.status === "running" ? "Executing" : "Executing";
+    if (work?.kind === "review" || work?.kind === "package_review" || work?.kind === "acceptance") return "Reviewing";
+    if (records[0]?.status === "completed" && !work) return "Completed";
+    return queuesKnown ? "Idle" : "Status not observed";
+  };
   const activationLabels = {claimed: "Claimed; dispatch not confirmed", sending: "Dispatch in flight; live execution not confirmed", ambiguous: "Delivery uncertain", completed: "Activation completed", failed: "Activation failed", stopped: "Activation stopped", superseded: "Activation superseded", running: "Execution reported running", rejected: "Activation rejected"};
   const correctionLabel = a => {
     const c = a?.action_correction;
@@ -118,7 +134,11 @@
     return panel("Milestone roadmap", rows.length ? rows.map(row => {
       const m = row.milestone || row;
       const dependencies = row.depends_on || m.depends_on || [];
-      return `<details class="cc-row org-record" data-preserve-key="milestone:${esc(m.milestone_id)}" ${m.milestone_id === state.milestone ? "open" : ""}><summary><span><strong>${esc(m.title)}</strong><small>${esc(m.objective || "Objective not recorded")}</small></span>${pill(row.display_status || m.status)}</summary><div class="cc-stack">${detail("Lifecycle", m.status)}${detail("Revision", m.revision)}${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}${detail("Acceptance progress", m.status === "accepted" ? "Milestone accepted by the Product Owner" : "No Product Owner acceptance for this milestone")}<h4>Scope</h4>${list(m.scope)}<h4>Exclusions</h4>${list(m.exclusions)}<h4>Dependencies</h4>${list(dependencies, id => link(state.project, "roadmap", esc(state.milestones?.get(id) || id), id))}<h4>Required deliverables</h4>${list(m.required_deliverables)}<h4>Verification requirements</h4>${list(m.verification_requirements)}<p>Acceptance policy: ${label(m.acceptance_policy)}. Only the Product Owner can accept current evidence.</p><p class="org-links">${link(state.project, "tasks", "Tasks & deliverables", m.milestone_id)} ${link(state.project, "activity", "Communications", m.milestone_id)} ${link(state.project, "acceptance", "Review evidence", m.milestone_id)}</p></div></details>`;
+      const evidence = milestoneEvidence(state, m.milestone_id), coverage = evidence?.package?.scope_coverage || evidence?.scope_coverage;
+      const capabilities = m.delivered_capabilities || m.capabilities || evidence?.package?.delivered_capabilities;
+      const verification = evidence ? (evidence.evidence?.checks?.length ? `${evidence.evidence.checks.length} verification checks recorded` : "Verification evidence recorded") : "Not reported";
+      const blocker = row.waiting_reason || (m.status === "accepted" ? "None recorded" : "No blocker recorded");
+      return `<details class="cc-row org-record" data-preserve-key="milestone:${esc(m.milestone_id)}" ${m.milestone_id === state.milestone ? "open" : ""}><summary><span><strong>${esc(m.title)}</strong><small>${esc(firstLine(m.objective || "Objective not recorded"))}</small><small>Deliverables: ${esc(recorded(m.deliverable_completion || m.completion_summary || (coverage ? `${Object.keys(coverage).length} covered` : "Not reported")))} · Verification: ${esc(verification)}</small><small>Outstanding: ${esc(blocker)}</small></span>${pill(row.display_status || m.status)}</summary><div class="cc-stack">${detail("Lifecycle", m.status)}${detail("Revision", m.revision)}${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}${detail("Acceptance progress", m.status === "accepted" ? "Milestone accepted by the Product Owner" : "No Product Owner acceptance for this milestone")}${capabilities ? `<h4>Delivered capabilities</h4>${list(Array.isArray(capabilities) ? capabilities : Object.keys(capabilities))}` : ""}<h4>Scope</h4>${list(m.scope)}<h4>Exclusions</h4>${list(m.exclusions)}<h4>Dependencies</h4>${list(dependencies, id => link(state.project, "roadmap", esc(state.milestones?.get(id) || id), id))}<h4>Required deliverables</h4>${list(m.required_deliverables)}<h4>Verification requirements</h4>${list(m.verification_requirements)}<p>Acceptance policy: ${label(m.acceptance_policy)}. Only the Product Owner can accept current evidence.</p><p class="org-links">${link(state.project, "tasks", "Tasks & deliverables", m.milestone_id)} ${link(state.project, "activity", "Communications", m.milestone_id)} ${link(state.project, "acceptance", "Review evidence", m.milestone_id)}</p></div></details>`;
     }).join("") : empty("No V2 milestones registered."));
   }
 
@@ -192,7 +212,8 @@
       const subject = (r?.task_id && state.taskTitles?.get(r.task_id)) || (r?.milestone_id && state.milestones?.get(r.milestone_id));
       const objective = {planning: "Plan and delegate milestone work", work: "Implement and submit the deliverable", review: "Review the submitted deliverable", consolidation: "Consolidate accepted deliverables", package_review: "Review the consolidated package"};
       const workText = r ? `${objective[r.kind] || label(r.kind)}${subject ? `: ${subject}` : ""}` : activation?.instruction ? activation.instruction.split(/\n+/).find(line => line.trim())?.slice(0, 160) : queuesKnown ? "Idle: no open assignment" : "No linked open responsibility in records shown";
-      return `<article class="org-role-card${issue ? " org-role-issue" : ""}"><button class="cc-role" type="button" data-role-open="${esc(role)}"><span class="cc-role-title"><strong>${esc(roleLabel(role))}</strong><span aria-hidden="true">↗</span></span><span>${esc(workText)}</span>${work?.next_action ? `<small>Next: ${esc(work.next_action)}</small>` : ""}<small>${queuesKnown ? queue : role.startsWith("worker") && !principals.length ? "Worker principal mapping not reported" : principals.length && state.responsibilities ? `${queue} in records shown; totals not confirmed` : "Queue totals not observed"}</small><small>${state.agentError ? "Last known: " : ""}${esc(activationLabel(activation))}${active.length > 1 ? ` · ${active.length} active records shown` : ""}</small>${elapsed ? `<small>${esc(elapsed)}</small>` : ""}</button>${issue ? problemSummary(issue) : ""}<details class="org-diagnostic" data-preserve-key="role:${esc(role)}"><summary>Role details</summary>${detail("Configured model", agent?.configured_model)}${detail("Configured endpoint / host", endpoint)}${detail("Mapped principals", principals.join(", "))}${[...new Set([activation, issue].filter(Boolean))].map(a => activationDetails(a, `role-activation:${role}:${a.activation_id}`)).join("") || empty("No activation details observed.")}</details></article>`;
+      const stateLabel = roleState(active[0], issue, r, records, queuesKnown);
+      return `<article class="org-role-card${issue ? " org-role-issue" : ""}"><button class="cc-role" type="button" data-role-open="${esc(role)}"><span class="cc-role-title"><strong>${esc(roleLabel(role))}</strong><span aria-hidden="true">↗</span></span><span class="cc-role-status">${esc(stateLabel)}</span><span>${esc(workText)}</span>${work?.next_action ? `<small>Next: ${esc(work.next_action)}</small>` : ""}<small>${queuesKnown ? queue : role.startsWith("worker") && !principals.length ? "Worker principal mapping not reported" : principals.length && state.responsibilities ? `${queue} in records shown; totals not confirmed` : "Queue totals not observed"}</small><small>${state.agentError ? "Last known: " : ""}${esc(activationLabel(activation))}${active.length > 1 ? ` · ${active.length} active records shown` : ""}</small>${elapsed ? `<small>${esc(elapsed)}</small>` : ""}</button>${issue ? problemSummary(issue) : ""}<details class="org-diagnostic" data-preserve-key="role:${esc(role)}"><summary>Role details</summary>${detail("Configured model", agent?.configured_model)}${detail("Configured endpoint / host", endpoint)}${detail("Mapped principals", principals.join(", "))}${[...new Set([activation, issue].filter(Boolean))].map(a => activationDetails(a, `role-activation:${role}:${a.activation_id}`)).join("") || empty("No activation details observed.")}</details></article>`;
     }).join("")}</div>`);
   }
 
@@ -218,7 +239,7 @@
       const milestone = state.milestones?.get(task.milestone_id) || task.milestone_id;
       const owner = assigned?.owner_id || submissions?.[0]?.worker_id;
       const role = state.agents?.find(a => owner && a.principal_id === owner)?.role || assigned?.owner_role || (owner ? "worker" : "");
-      grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(stage)} · ${esc(role ? roleLabel(role) : "Unassigned")}</small><small>${esc(row.waiting_reason || explanation)}</small>${row.waiting_reason && lane !== "todo" ? `<small>${esc(explanation)}</small>` : ""}${next && !problem ? `<small>Next: ${esc(next)}</small>` : ""}${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
+        grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(role ? roleLabel(role) : "Unassigned")} · ${esc(stage)}</small><small>Revisions: ${esc(budget || "Not reported")} · Outcome: ${esc(outcomeText(row))}</small><small>Outstanding: ${esc(next || row.waiting_reason || (problem ? problem.title : "None recorded"))}</small>${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
         ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
         ${detail("Task lifecycle", task.state)}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
         ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : detail("Runtime activation", "Not observed")}
@@ -227,7 +248,7 @@
         <h4>Submissions</h4>${list(submissions, s => `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`)}
         <h4>Manager decisions</h4>${list(decisions, d => `${label(d.verdict)}: ${esc(d.feedback)} <small>${esc(d.submission_id)}</small>`)}
         <h4>Git integration</h4>${list(integrations, i => `${pill(i.status)} <small>${esc(i.integration_id)} · submission ${esc(i.submission_id)}</small>${i.merged_commit && i.status === "merged" ? detail("Landed commit", i.merged_commit) : i.candidate_commit ? detail("Candidate commit (not confirmed landed)", i.candidate_commit) : ""}`)}
-        <p>${link(state.project, "acceptance", "Milestone verification and Product Owner acceptance", task.milestone_id)}</p></div></details>`);
+         <p>${link(state.project, "acceptance", "Milestone verification and Product Owner acceptance", task.milestone_id)}</p></div></details>`);
     }
     const coverage = `${countText(rows.length, "task")} ${state.cursor ? "loaded; more available" : "in scope"}`;
     return panel("Tasks & deliverables", `<div class="org-links"><span class="org-coverage">${coverage}${state.primaryStale ? " (last read)" : ""}</span>${state.milestone ? `${esc(state.milestones?.get(state.milestone) || state.milestone)} · ${sectionLink(state, "tasks", "Show all milestones")}` : ""}</div>${state.agentError ? `<p class="org-coverage">${esc(freshnessText(state))}</p>` : ""}${rows.length ? `<div class="org-board" role="region" aria-label="Task Kanban" tabindex="0">${Object.entries(lanes).filter(([key]) => !["closed", "unknown"].includes(key) || grouped[key].length).map(([key, title]) => `<section class="org-lane" data-lane="${key}" aria-label="${title}"><h4>${title} <span class="org-count">${grouped[key].length}${state.cursor ? " loaded" : ""}</span></h4>${grouped[key].join("") || empty(state.cursor ? "None loaded" : "No tasks")}</section>`).join("")}</div>` : empty("No milestone tasks recorded.")}`);
@@ -242,9 +263,8 @@
     return panel("Engineering activity", `<div class="org-links"><label>Role <select data-org-activity-role><option value="">All roles</option>${[...new Set((state.principals || []).map(item => item.role))].map(item => `<option value="${esc(item)}" ${role === item ? "selected" : ""}>${roleLabel(item)}</option>`).join("")}</select></label>${state.milestone ? link(state.project, "activity", "Clear milestone scope") : `<label>Milestone <select data-org-activity-milestone><option value="">All milestones shown</option>${milestones.map(item => `<option value="${esc(item)}" ${milestone === item ? "selected" : ""}>${esc(state.milestones?.get(item) || item)}</option>`).join("")}</select></label>`}<a href="#jobs-events">Raw jobs & events</a></div>
       ${state.milestone ? detail("Milestone scope", state.milestones?.get(state.milestone) || state.milestone) : ""}${state.cursor ? empty("Filters apply to loaded records. Load more to search the next page.") : ""}
       <div class="cc-feed">${filtered.length ? filtered.map(c => `<article class="cc-row org-record" data-communication="${esc(c.communication_type)}"><header><strong>${esc(c.sender_id)} <small>${label(principalRole(c.sender_id) || "role unknown")}</small> → ${esc(c.recipient_id)} <small>${label(principalRole(c.recipient_id) || "role unknown")}</small></strong><time>${esc(stamp(c.created_at))}</time></header>
-        <p>${pill(c.communication_type)}</p><div class="session-message-text">${esc(c.content)}</div>
-        ${detail("Delivery", `${c.delivery_state || "not reported"}${c.delivered_at ? ` at ${stamp(c.delivered_at)}` : ""}`)}${detail("Receipt", c.receipt_acknowledged_at ? `acknowledged by ${c.receipt_acknowledged_by || "unreported recipient"} at ${stamp(c.receipt_acknowledged_at)}` : "not acknowledged")}
-        ${c.last_error ? detail("Last delivery error", c.last_error) : ""}<small>${[state.milestones?.get(c.milestone_id) || c.milestone_id, c.task_id, c.evidence_id, `Event ${c.related_event_id}`].filter(Boolean).map(esc).join(" · ")}</small></article>`).join("") : empty("No loaded communications match these filters.")}</div>`);
+         <p>${pill(c.communication_type)}</p><div class="session-message-text">${esc(c.content)}</div>
+         <details class="org-diagnostic"><summary>Delivery record</summary>${detail("Delivery", `${c.delivery_state || "not reported"}${c.delivered_at ? ` at ${stamp(c.delivered_at)}` : ""}`)}${detail("Receipt", c.receipt_acknowledged_at ? `acknowledged by ${c.receipt_acknowledged_by || "unreported recipient"} at ${stamp(c.receipt_acknowledged_at)}` : "not acknowledged")}${c.last_error ? detail("Last delivery error", c.last_error) : ""}<small>${[state.milestones?.get(c.milestone_id) || c.milestone_id, c.task_id, c.evidence_id, `Event ${c.related_event_id}`].filter(Boolean).map(esc).join(" · ")}</small></details></article>`).join("") : empty("No loaded communications match these filters.")}</div>`);
   }
 
   function acceptance(state, rows) {
@@ -254,7 +274,7 @@
       const open = r && ["assigned", "acknowledged"].includes(r.state) && r.evidence_id === e.evidence_id && r.evidence_revision === e.evidence_revision;
       const decision = row.decision && row.decision.evidence_id === e.evidence_id && row.decision.evidence_revision === e.evidence_revision ? row.decision : null;
       return `<article class="cc-row org-record"><details data-preserve-key="evidence:${esc(e.evidence_id)}:${esc(e.evidence_revision)}">
-        <summary><strong>${esc(m.title || "Verification evidence")}</strong> ${pill(e.evidence_revision ? `Revision ${e.evidence_revision}` : "Revision unavailable")}${decision ? ` ${pill(`Decision: ${{accept: "Accept", correct: "Request correction"}[decision.verdict] || decision.verdict}`)}` : ""}</summary>
+         <summary><span><strong>${esc(m.title || "Verification evidence")}</strong><small>Delivered: ${esc(recorded(e.target_tip || e.target_ref))} · Verification: ${esc(e.checks?.length ? `${e.checks.length} checks recorded` : "Not reported")}</small><small>Outstanding: ${esc(decision ? "None recorded" : open ? "Product Owner decision required" : "Acceptance outcome not recorded")}</small></span> ${pill(e.evidence_revision ? `Revision ${e.evidence_revision}` : "Revision unavailable")}${decision ? ` ${pill(`Decision: ${{accept: "Accept", correct: "Request correction"}[decision.verdict] || decision.verdict}`)}` : ""}</summary>
         ${detail("Objective", m.objective)}${detail("Integrated revision", e.target_tip)}${detail("Delivery ref", e.target_ref)}
         <h4>Delivered functionality</h4>${list(Object.entries(p.scope_coverage || {}), ([requirement, submissions]) => `${esc(requirement)}: ${submissions.map(esc).join(", ")}`)}
         <h4>Verification results</h4>${list(e.checks, check => `${esc(check.name)} · ${esc(check.runtime?.status || check.status)} <code>${esc(check.command)}</code><pre>${esc(check.runtime?.output_tail || check.result)}</pre>`)}
@@ -278,7 +298,8 @@
     const focusAttr = focusAttrs.find(name => focused?.hasAttribute(name));
     const focusRecord = focused?.closest("details[data-preserve-key]")?.dataset.preserveKey;
     const hadFocus = state.body.contains(focused);
-    const boardScroll = state.body.querySelector(".org-board")?.scrollLeft;
+     const boardScroll = state.body.querySelector(".org-board")?.scrollLeft;
+     const pageScroll = window.scrollY;
     state.body.innerHTML = html;
     state.lastHtml = html;
     // Bind the visible controls to the exact response that rendered them.
@@ -286,6 +307,7 @@
     state.body.querySelectorAll("details[data-preserve-key]").forEach(item => { if (open.has(item.dataset.preserveKey)) item.open = open.get(item.dataset.preserveKey); else if (item.querySelector("form[data-org-accept]")) item.open = true; });
     const board = state.body.querySelector(".org-board");
     if (board && boardScroll != null) board.scrollLeft = boardScroll;
+     window.scrollTo({top: pageScroll, behavior: "auto"});
     if (hadFocus) {
       const record = focusRecord ? [...state.body.querySelectorAll("details[data-preserve-key]")].find(item => item.dataset.preserveKey === focusRecord) : state.body;
       const target = focusAttr ? [...(record?.querySelectorAll(`[${focusAttr}]`) || [])].find(item => item.getAttribute(focusAttr) === focused.getAttribute(focusAttr)) : focused.matches("summary") ? record?.querySelector(":scope > summary") : focused.matches(".org-board") ? board : null;
