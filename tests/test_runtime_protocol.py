@@ -63,6 +63,7 @@ EXPECTED_OPERATIONS = {
     # Phase 4F.2: operator visibility + safe integration execution.
     "project_list",
     "project_update_metadata",
+    "project_provision",
     "project_set_execution",
     "escalation_list",
     "integration_list",
