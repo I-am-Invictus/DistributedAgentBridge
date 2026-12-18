@@ -300,10 +300,15 @@ class ActivationCoordinator:
                     _, tip, _ = stages.enter_context(git.staged(commit, tip, files, "Review preview"))
                 result = git.verify_revision(command, tip, binding={"project": project_id, "purpose": "review",
                                                                     "candidates": commits})
+            output = result.get("stdout", "") + result.get("stderr", "")
+            failure_lines = list(dict.fromkeys(line for line in output.splitlines()
+                if line.startswith(("AssertionError:", "AttributeError:", "ImportError:", "ModuleNotFoundError:",
+                                    "ConfigError:", "OSError:", "FAILED", "Ran "))))
             return {key: result.get(key) for key in ("status", "exit_code", "execution_id", "failure")} | {
                 "command": command, "candidates": commits, "tested_revision": tip,
                 "all_assignments_submitted": len(candidates) == len(rows),
-                "output_tail": (result.get("stdout", "") + result.get("stderr", ""))[-1750:],
+                "failure_and_count_excerpt": "\n".join(failure_lines)[:650],
+                "output_tail": output[-1000:],
             }
 
         try:

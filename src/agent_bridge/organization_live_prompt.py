@@ -338,12 +338,18 @@ def build_isolated_instruction(
                           {"version": ACTION_PROTOCOL_VERSION, "kind": action, "payload": bindings | example},
                           separators=(",", ":"))])
     prefix = "\n".join(lines) + CONTEXT_MARKER
-    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "source_excerpts", "verification_output", None):
+    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "review_context", "source_excerpts", "verification_output", None):
         prompt = prefix + json.dumps(data, separators=(",", ":"))
         if len(prompt.encode()) <= _PROMPT_BYTES - (1000 if role != "worker" else 0):
             return prompt
         if optional_context == "worker_summary" and action == "review_deliverable":
             data["latest_submission"]["worker_reported_summary"] = _excerpt(submission.summary, 400)
+        elif optional_context == "review_context" and action == "review_deliverable":
+            # Keep exact task criteria and milestone scope; the objective prose
+            # overlaps with those lists and the previous decision is historical.
+            data["milestone"]["objective"] = _excerpt(milestone.objective, 220)
+            if "previous_review_finding" in data:
+                data["previous_review_finding"] = _excerpt(data["previous_review_finding"], 500)
         elif optional_context == "source_excerpts" and action == "review_deliverable":
             if excerpts := data["review_evidence"]["git"].get("selected_added_lines"):
                 data["review_evidence"]["git"]["selected_added_lines"] = {
@@ -351,8 +357,7 @@ def build_isolated_instruction(
             data.pop("related_assignment_contracts", None)
         elif optional_context == "verification_output" and action == "review_deliverable":
             check = data["review_evidence"]["trusted_verification"]
-            if check.get("output_tail"):
-                check["output_tail"] = "[earlier output omitted] " + check["output_tail"][-850:]
+            check.pop("output_tail", None)
         elif optional_context:
             data.pop(optional_context, None)
     raise ValueError("isolated instruction exceeds the prompt budget; narrow the input or assignment")
