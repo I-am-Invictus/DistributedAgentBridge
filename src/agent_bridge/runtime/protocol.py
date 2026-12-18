@@ -439,6 +439,7 @@ class ProjectRegisterParams(_StrictParams):
     verification_command: str = ""
     registration_mode: str = "existing"
     managed_repository: bool = False
+    managed_repository_root: str = ""
 
 
 class ProjectIdParams(_StrictParams):
@@ -859,6 +860,7 @@ async def _op_project_register(service: Any, params: ProjectRegisterParams, prin
         owner_principal_id=principal.principal_id,
         registration_mode=params.registration_mode,
         managed_repository=params.managed_repository,
+        managed_repository_root=params.managed_repository_root,
     )
     if inspect.isawaitable(result):
         result = await result

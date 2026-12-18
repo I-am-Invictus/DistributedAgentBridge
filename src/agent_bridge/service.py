@@ -1384,6 +1384,7 @@ class BridgeService:
         owner_principal_id: str,
         registration_mode: str = "existing",
         managed_repository: bool = False,
+        managed_repository_root: str = "",
     ) -> Project:
         """Create and provision a project for an authenticated product owner."""
         owner = self.organization._principals.get(owner_principal_id)
@@ -1418,7 +1419,7 @@ class BridgeService:
                 principal.grant_project(project.project_id)
         owner.grant_project(project.project_id)
         project = self._task_store.update_project_metadata(
-            project.project_id, {"registration_owner": owner_principal_id, "registration_mode": registration_mode, "managed_repository": managed_repository}
+            project.project_id, {"registration_owner": owner_principal_id, "registration_mode": registration_mode, "managed_repository": managed_repository, "managed_repository_root": managed_repository_root}
         )
         if project is None:
             raise ValueError(f"unknown project: {project.project_id}")
@@ -1484,6 +1485,10 @@ class BridgeService:
             raise PermissionError("repository deletion is permitted only for system-managed repositories")
         if remove_repository:
             path = os.path.realpath(project.repo_path)
+            root = metadata.get("managed_repository_root", "")
+            runtime_root = os.getenv("DAB_MANAGED_REPOSITORY_ROOT", "")
+            if runtime_root and root and path.startswith(os.path.realpath(root) + os.sep):
+                path = os.path.join(os.path.realpath(runtime_root), os.path.relpath(path, os.path.realpath(root)))
             if os.path.isdir(path):
                 shutil.rmtree(path)
         if remove_history:
