@@ -1448,7 +1448,9 @@ class BridgeService:
         if project is None:
             raise ValueError(f"unknown project: {project_id}")
         owner = self.organization._principals.get(owner_principal_id)
-        if owner is None or owner.role != "product_owner" or project_id not in owner.projects:
+        if owner is None or owner.role != "product_owner" or not (
+            project_id in owner.projects or (project.metadata or {}).get("registration_owner") == owner_principal_id
+        ):
             raise PermissionError("project lifecycle requires the registered product owner")
         activity = self._project_activity(project_id)
         if any(activity.values()):
@@ -1475,7 +1477,9 @@ class BridgeService:
         if not (project.metadata or {}).get("unregistered"):
             raise ValueError("project must be unregistered before permanent deletion")
         owner = self.organization._principals.get(owner_principal_id)
-        if owner is None or owner.role != "product_owner" or project_id not in owner.projects:
+        if owner is None or owner.role != "product_owner" or not (
+            project_id in owner.projects or (project.metadata or {}).get("registration_owner") == owner_principal_id
+        ):
             raise PermissionError("project lifecycle requires the registered product owner")
         activity = self._project_activity(project_id)
         if any(activity.values()):
