@@ -1485,7 +1485,7 @@ class BridgeService:
         if any(activity.values()):
             raise ValueError(f"project has active work: {activity}")
         metadata = project.metadata or {}
-        if remove_repository and not (metadata.get("registration_mode") == "new" and metadata.get("managed_repository") is True):
+        if remove_repository and not (metadata.get("registration_mode") == "new" and metadata.get("managed_repository_root")):
             raise PermissionError("repository deletion is permitted only for system-managed repositories")
         if remove_repository:
             path = os.path.realpath(project.repo_path)

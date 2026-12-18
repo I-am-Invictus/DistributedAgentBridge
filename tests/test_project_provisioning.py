@@ -74,6 +74,7 @@ def test_project_lifecycle_unregisters_reregisters_and_deletes_managed_repo(tmp_
             name="Managed", repo_path=str(repository), mode="hierarchical",
             delivery_branch="refs/heads/main", verification_command="",
             owner_principal_id="owner", registration_mode="new", managed_repository=True,
+            managed_repository_root=str(tmp_path),
         )
         service.unregister_project(project.project_id, "owner")
         assert project.project_id not in service.organization._principals["chief"].projects
@@ -82,6 +83,7 @@ def test_project_lifecycle_unregisters_reregisters_and_deletes_managed_repo(tmp_
             name="Managed", repo_path=str(repository), mode="hierarchical",
             delivery_branch="refs/heads/main", verification_command="",
             owner_principal_id="owner", registration_mode="new", managed_repository=True,
+            managed_repository_root=str(tmp_path),
         )
         service.unregister_project(project.project_id, "owner")
         service.delete_project(project.project_id, remove_history=True, remove_artifacts=True,
