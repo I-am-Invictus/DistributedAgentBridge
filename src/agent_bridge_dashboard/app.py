@@ -44,7 +44,8 @@ READ_ONLY_OPS = frozenset({
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
-                           "v2_start_chief_turn", "v2_stop_activation", "v2_set_activation_enabled"})
+                           "v2_start_chief_turn", "v2_stop_activation", "v2_set_activation_enabled",
+                           "v2_activation_reconcile", "v2_activation_retry"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
@@ -545,6 +546,36 @@ class DashboardState:
         result = self.v2_owner.mutate("v2_stop_activation", {"activation_id": activation_id})
         response = {"accepted": True, "activation": result.get("result", result).get("activation", {})}
         self.operator_store.save_request(request_id, "v2_stop_activation", body, response, now_value)
+        return response
+
+    def v2_activation_reconcile(self, project_id: str, body: dict[str, Any], request_id: str) -> dict[str, Any]:
+        activations = self.v2_activation_list(project_id)
+        activation = next((item for item in activations if item.get("activation_id") == body.get("activation_id")), None)
+        if activation is None:
+            raise RuntimeRejection(404, "activation is not authorized for this project")
+        if activation.get("status") != "ambiguous":
+            raise RuntimeRejection(409, "only an ambiguous activation may be reconciled")
+        payload = {**body, "request_id": request_id, "authorization": "retire_ambiguous",
+                   "expected_status": activation.get("status"),
+                   "responsibility_id": activation.get("responsibility_id"),
+                   "expected_responsibility_revision": activation.get("expected_responsibility_revision")}
+        result = self.v2_owner.mutate("v2_activation_reconcile", payload)["result"]
+        response = {"accepted": True, **result}
+        self.operator_store.save_request(request_id, "v2_activation_reconcile", body, response, now())
+        return response
+
+    def v2_activation_retry(self, project_id: str, activation_id: str, request_id: str) -> dict[str, Any]:
+        activation = next((item for item in self.v2_activation_list(project_id)
+                           if item.get("activation_id") == activation_id), None)
+        if activation is None:
+            raise RuntimeRejection(404, "activation is not authorized for this project")
+        if activation.get("status") not in {"failed", "stopped"}:
+            raise RuntimeRejection(409, "retry requires a terminal failed or reconciled activation")
+        if activation.get("status") == "stopped" and activation.get("outcome") != "operator-authorized ambiguous execution reconciliation":
+            raise RuntimeRejection(409, "stopped activation was not operator-reconciled")
+        result = self.v2_owner.mutate("v2_activation_retry", {"activation_id": activation_id})["result"]
+        response = {"accepted": True, **result}
+        self.operator_store.save_request(request_id, "v2_activation_retry", {"project_id": project_id, "activation_id": activation_id}, response, now())
         return response
 
     def v2_set_activation_enabled(self, project_id: str, enabled: bool, request_id: str, now_value: str) -> dict[str, Any]:
@@ -1252,6 +1283,19 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeErrorState as exc:
                 self._send(503, safe_error(str(exc)))
             return
+        if path == "/api/v2/activations":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                self._send(200, {"activations": self._app().state.v2_activation_list(
+                    query.get("project_id", [""])[0][:200])})
+            except RuntimeRejection as exc:
+                self._send(exc.status, safe_error(str(exc)))
+            except RuntimeErrorState as exc:
+                self._send(503, safe_error(str(exc)))
+            return
         if path in {"/api/session-overview", "/api/session-monitor", "/api/chief-engineer/preflight"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
@@ -1328,7 +1372,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         org_action = path.removeprefix("/api/organization/")
-        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        if org_action in V2_ACTIONS or path in {"/api/v2/activation-reconcile", "/api/v2/activation-retry", "/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1345,7 +1389,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Idempotency-Key is required")
                 if not isinstance(body, dict):
                     raise ValueError("request body must be an object")
-                if org_action in V2_ACTIONS:
+                if path == "/api/v2/activation-reconcile":
+                    result = self._app().state.v2_activation_reconcile(str(body.get("project_id", "")), body, request_id)
+                elif path == "/api/v2/activation-retry":
+                    result = self._app().state.v2_activation_retry(str(body.get("project_id", "")), str(body.get("activation_id", "")), request_id)
+                elif org_action in V2_ACTIONS:
                     result = self._app().state.organization_action(org_action, body, request_id)
                 elif path == "/api/v2/chief-turn":
                     result = self._app().state.v2_start_chief_turn(str(body.get("project_id", "")), str(body.get("instruction", "")), request_id, now())

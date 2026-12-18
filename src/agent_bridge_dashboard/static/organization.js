@@ -43,7 +43,19 @@
     const pending = (state.responsibilities || []).filter(row => isOpen(row) && ["review", "acceptance"].includes(responsibility(row).kind));
     const verified = evidence && Object.keys(evidence.evidence.submission_revisions || {}).length;
     const communications = (state.communications || []).slice(-3).reverse();
-    return `<div class="cc-columns">${panel("Current engineering objective", `<div class="cc-heading-row"><h4>${esc(active?.title || "No active milestone")}</h4>${active ? pill(state.active.display_status || active.status) : ""}</div><p>${esc(active?.objective || "No active milestone objective has been recorded.")}</p>${active || metadata.suspension_reason ? detail("Waiting", state.active?.waiting_reason || metadata.suspension_reason) : ""}${active ? detail("Next action", state.active?.next_action) : ""}${verified != null ? detail("Verification", `${verified} deliverable revisions in the current evidence; Product Owner acceptance pending`) : ""}`, "cc-objective")}${panel("Operator attention", `${pending.map(item => { const r = responsibility(item); return `<div class="cc-mini"><strong>${label(r.kind)}</strong><span>${esc(r.owner_id)} · ${label(r.state)}</span></div>`; }).join("") || empty(state.responsibilities ? "No open reviews in the records shown." : "Review records not observed.")}${state.cursors?.responsibilities ? '<p class="muted">Showing a bounded slice of responsibilities.</p>' : ""}${sectionLink(state, "acceptance", "Review acceptance evidence")}`)}</div>${agents(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
+     return `<div class="cc-columns">${panel("Current engineering objective", `<div class="cc-heading-row"><h4>${esc(active?.title || "No active milestone")}</h4>${active ? pill(state.active.display_status || active.status) : ""}</div><p>${esc(active?.objective || "No active milestone objective has been recorded.")}</p>${active || metadata.suspension_reason ? detail("Waiting", state.active?.waiting_reason || metadata.suspension_reason) : ""}${active ? detail("Next action", state.active?.next_action) : ""}${verified != null ? detail("Verification", `${verified} deliverable revisions in the current evidence; Product Owner acceptance pending`) : ""}`, "cc-objective")}${panel("Operator attention", `${pending.map(item => { const r = responsibility(item); return `<div class="cc-mini"><strong>${label(r.kind)}</strong><span>${esc(r.owner_id)} · ${label(r.state)}</span></div>`; }).join("") || empty(state.responsibilities ? "No open reviews in the records shown." : "Review records not observed.")}${state.cursors?.responsibilities ? '<p class="muted">Showing a bounded slice of responsibilities.</p>' : ""}${sectionLink(state, "acceptance", "Review acceptance evidence")}`)}</div>${agents(state)}${activationPanel(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
+  }
+
+  function activationPanel(state) {
+    const rows = state.activations || [];
+    if (!rows.length) return panel("Activation diagnostics", empty("No activation records observed."));
+    return panel("Activation diagnostics", rows.slice(0, 12).map((a, i) => {
+      const checks = a.reconciliation?.checks || {};
+      const checkText = Object.keys(checks).length ? Object.entries(checks).map(([k, v]) => `${label(k)}: ${v ? "passed" : "failed"}`).join(" · ") : "Reconciliation checks not run";
+      const eligible = a.status === "ambiguous" && Object.keys(checks).length === 0;
+      const retry = a.status === "stopped" && a.outcome === "operator-authorized ambiguous execution reconciliation";
+      return `<article class="cc-row org-record"><div class="cc-heading-row"><strong>${esc(a.principal_id)} · ${esc(a.activation_id)}</strong>${pill(a.status)}</div><small>${esc(a.outcome || "No terminal outcome")}</small><p class="muted">${esc(checkText)}</p>${eligible ? `<button type="button" class="secondary" data-org-activation-reconcile="${i}">Authorize retirement</button>` : ""}${retry ? `<button type="button" class="secondary" data-org-activation-retry="${i}">Retry responsibility</button>` : ""}</article>`;
+    }).join(""));
   }
 
   function agents(state) {
@@ -136,7 +148,8 @@
       const section = sections[state.view];
       const extra = ({overview: ["principals", "responsibilities", "communications", "evidence"], organization: ["principals", "roadmap"], activity: ["principals", "roadmap"], tasks: ["roadmap"], roadmap: ["evidence"]}[state.view] || []);
       const supplementary = Promise.allSettled(extra.map(name => projectSection(state, name)));
-      let data = await projectSection(state, section, append ? state.cursor : "", state.milestone);
+       let data = await projectSection(state, section, append ? state.cursor : "", state.milestone);
+       const activations = await request(`/api/v2/activations?project_id=${encodeURIComponent(state.project)}`).catch(() => ({activations: []}));
       const primary = data;
       let rows = append ? [...state.rows, ...data.items] : [...data.items];
       if (append) state.pages++;
@@ -146,7 +159,8 @@
       }
       const extras = await supplementary;
       if (!valid(state)) return;
-      state.projectData = primary.project;
+       state.projectData = primary.project;
+       state.activations = activations.activations || [];
       state.active = primary.active_milestone;
       state.rows = rows;
       state.cursor = data.next_cursor;
@@ -179,7 +193,7 @@
       const state = current = {root, project, view, milestone, agents, agentError, hash: location.hash, rows: [], pages: 1, cursors: {}, pending: new Map(), body: root.querySelector("[data-org-body]"), status: root.querySelector("[data-org-status]")};
       root.addEventListener("change", event => { if (event.target.matches("[data-org-activity-role]")) { state.activityRole = event.target.value; draw(state); } if (event.target.matches("[data-org-activity-milestone]")) { state.activityMilestone = event.target.value; draw(state); } });
       root.addEventListener("input", event => event.target.closest("form[data-org-accept]")?.setAttribute("data-dirty", ""));
-      root.addEventListener("click", event => { const target = event.target.closest("button"); if (target?.matches("[data-org-more]")) load(state, true); if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument); });
+       root.addEventListener("click", async event => { const target = event.target.closest("button"); if (target?.matches("[data-org-more]")) load(state, true); if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument); const reconcile = target?.dataset.orgActivationReconcile; const retry = target?.dataset.orgActivationRetry; if (reconcile != null || retry != null) { const activation = state.activations[Number(reconcile ?? retry)]; if (!activation || state.submitting) return; state.submitting = true; target.disabled = true; try { if (reconcile != null) await request("/api/v2/activation-reconcile", {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": (await request("/api/session-mutation-token")).csrf_token, "Idempotency-Key": crypto.randomUUID()}, body: JSON.stringify({project_id: state.project, activation_id: activation.activation_id})}); else await request("/api/v2/activation-retry", {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": (await request("/api/session-mutation-token")).csrf_token, "Idempotency-Key": crypto.randomUUID()}, body: JSON.stringify({project_id: state.project, activation_id: activation.activation_id})}); await load(state); } catch (error) { state.status.textContent = `Recovery not confirmed: ${error.message}`; } finally { state.submitting = false; target.disabled = false; } } });
       root.addEventListener("submit", async event => {
         const form = event.target;
         if (!form.matches("[data-org-accept]")) return;
