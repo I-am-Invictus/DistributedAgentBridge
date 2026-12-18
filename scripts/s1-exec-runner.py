@@ -38,7 +38,7 @@ def check_opencode(data, route):
     return worker
 
 
-def final_text(events):
+def final_text(events, max_chars=6000):
     parts = {}
     final = None
     event_types = []
@@ -70,7 +70,7 @@ def final_text(events):
                 raise ModelOutputLimit("model output token limit reached")
             final = "\n".join(parts.values()).strip() if reason == "stop" else None
             parts.clear()
-    if not final or parts or len(final) > 6000 or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
+    if not final or parts or len(final) > max_chars or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
         raise ValueError("no bounded final OpenCode text; events=%s finish_reason=%s parts=%d final_chars=%d" %
                          (','.join(event_types), finish_reason, len(parts), len(final or '')))
     return final.encode("utf-8")
@@ -146,7 +146,7 @@ os.execve(program, [program, '--connections-max=4', sys.argv[2]],
                         stderr=subprocess.DEVNULL, check=True, timeout=175,
                     )
                     events.seek(0)
-                    return final_text(events)
+                    return final_text(events, max_chars=12000 if not worker else 6000)
             finally:
                 if proxy.poll() is None:
                     proxy.kill()
