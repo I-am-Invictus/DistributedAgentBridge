@@ -168,7 +168,7 @@ async def test_cancel_confirmation_and_restart_observation(fake):
     await restarted.shutdown()
 
 
-async def test_result_and_diagnostics_are_bounded(fake):
+async def test_result_retention_is_separate_from_diagnostic_bound(fake):
     fake.reply_text = "x" * 10000
     fake.error_message = "e" * 10000
     adapter = make_adapter(fake)
@@ -176,5 +176,5 @@ async def test_result_and_diagnostics_are_bounded(fake):
     await adapter.deliver(handle, "bounded")
     await asyncio.sleep(0.15)
     result = await adapter.observe(handle)
-    assert len(result.result) == 6003
+    assert len(result.result) == 10000
     await adapter.shutdown()
