@@ -7,6 +7,7 @@ read-only allowlist on the runtime and never forwards arbitrary RPC requests.
 from __future__ import annotations
 
 import base64
+import grp
 import hashlib
 import hmac
 import ipaddress
