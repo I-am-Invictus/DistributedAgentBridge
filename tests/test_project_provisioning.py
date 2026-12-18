@@ -59,3 +59,34 @@ def test_provisioning_grants_all_roles_and_restores(tmp_path):
         assert restored.provision_project(project.project_id, delivery_branch="refs/heads/main").project_id == project.project_id
     finally:
         restored.store.close()
+
+
+def test_project_lifecycle_unregisters_reregisters_and_deletes_managed_repo(tmp_path):
+    config = tmp_path / "workers.yaml"
+    config.write_text(CONFIG.format(root=tmp_path / "quarantine"))
+    db = tmp_path / "runtime.sqlite3"
+    owner = EngineeringPrincipal("owner", "product_owner", frozenset({"operator"}))
+    service = BridgeService(str(db), str(config), engineering_principals=(*principals(), owner))
+    repository = tmp_path / "managed"
+    repository.mkdir()
+    try:
+        project = service.register_project(
+            name="Managed", repo_path=str(repository), mode="hierarchical",
+            delivery_branch="refs/heads/main", verification_command="",
+            owner_principal_id="owner", registration_mode="new", managed_repository=True,
+        )
+        service.unregister_project(project.project_id, "owner")
+        assert project.project_id not in service.organization._principals["chief"].projects
+        assert project.project_id in service.organization._principals["owner"].projects
+        service.register_project(
+            name="Managed", repo_path=str(repository), mode="hierarchical",
+            delivery_branch="refs/heads/main", verification_command="",
+            owner_principal_id="owner", registration_mode="new", managed_repository=True,
+        )
+        service.unregister_project(project.project_id, "owner")
+        service.delete_project(project.project_id, remove_history=True, remove_artifacts=True,
+                               remove_repository=True, owner_principal_id="owner")
+        assert not repository.exists()
+        assert service.store.connection.execute("SELECT 1 FROM projects WHERE project_id = ?", (project.project_id,)).fetchone() is None
+    finally:
+        service.store.close()

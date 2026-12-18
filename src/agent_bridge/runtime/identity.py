@@ -35,6 +35,10 @@ class EngineeringPrincipal:
             raise ValueError("project_id must be non-empty")
         object.__setattr__(self, "projects", frozenset((*self.projects, project_id.strip())))
 
+    def revoke_project(self, project_id: str) -> None:
+        """Remove a server-controlled project grant without changing credentials."""
+        object.__setattr__(self, "projects", frozenset(p for p in self.projects if p != project_id))
+
 
 def authorize(principal: EngineeringPrincipal, *, roles: frozenset[str], project_id: str,
               assignment_owner: str | None = None) -> None:

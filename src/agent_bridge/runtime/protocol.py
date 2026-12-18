@@ -437,6 +437,18 @@ class ProjectRegisterParams(_StrictParams):
     mode: str = Field(min_length=1)
     delivery_branch: str = Field(pattern=r"^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
     verification_command: str = ""
+    registration_mode: str = "existing"
+    managed_repository: bool = False
+
+
+class ProjectIdParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+
+
+class ProjectDeleteParams(ProjectIdParams):
+    remove_history: bool = False
+    remove_artifacts: bool = False
+    remove_repository: bool = False
 
 
 class ProjectSetExecutionParams(_StrictParams):
@@ -845,9 +857,31 @@ async def _op_project_register(service: Any, params: ProjectRegisterParams, prin
         delivery_branch=params.delivery_branch,
         verification_command=params.verification_command,
         owner_principal_id=principal.principal_id,
+        registration_mode=params.registration_mode,
+        managed_repository=params.managed_repository,
     )
     if inspect.isawaitable(result):
         result = await result
+    return Project.model_validate(result)
+
+
+async def _op_project_unregister(service: Any, params: ProjectIdParams, principal: Any) -> Project:
+    if principal.role != "product_owner":
+        raise PermissionError("project lifecycle requires a product owner")
+    result = service.unregister_project(params.project_id, principal.principal_id)
+    return Project.model_validate(result)
+
+
+async def _op_project_delete(service: Any, params: ProjectDeleteParams, principal: Any) -> Project:
+    if principal.role != "product_owner":
+        raise PermissionError("project lifecycle requires a product owner")
+    result = service.delete_project(
+        params.project_id,
+        remove_history=params.remove_history,
+        remove_artifacts=params.remove_artifacts,
+        remove_repository=params.remove_repository,
+        owner_principal_id=principal.principal_id,
+    )
     return Project.model_validate(result)
 
 
@@ -1219,6 +1253,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
         "project_register", ProjectRegisterParams, Project, _op_project_register,
         principal_bound=True,
     ),
+    OperationSpec("project_unregister", ProjectIdParams, Project, _op_project_unregister, principal_bound=True),
+    OperationSpec("project_delete", ProjectDeleteParams, Project, _op_project_delete, principal_bound=True),
     OperationSpec(
         "project_set_execution",
         ProjectSetExecutionParams,

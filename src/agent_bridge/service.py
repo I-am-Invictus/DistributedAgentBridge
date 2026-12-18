@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from contextlib import contextmanager
@@ -1381,24 +1382,130 @@ class BridgeService:
         delivery_branch: str,
         verification_command: str,
         owner_principal_id: str,
+        registration_mode: str = "existing",
+        managed_repository: bool = False,
     ) -> Project:
         """Create and provision a project for an authenticated product owner."""
         owner = self.organization._principals.get(owner_principal_id)
         if owner is None or owner.role != "product_owner":
             raise PermissionError("project registration requires a product owner")
-        project = self.create_project(name=name, repo_path=repo_path)
-        project = self.set_project_mode(project.project_id, mode)
+        existing = next(
+            (item for item in self._task_store.list_projects()
+             if item.name == name and item.repo_path == repo_path), None
+        )
+        if existing is not None:
+            if not (existing.metadata or {}).get("unregistered"):
+                raise ValueError("project is already registered")
+            project = self._task_store.update_project_metadata(existing.project_id, {
+                "unregistered": False,
+                "execution_suspended": False,
+                "execution_suspension_reason": "",
+            })
+            if project is None:
+                raise ValueError(f"unknown project: {existing.project_id}")
+            project = self.set_project_mode(project.project_id, mode)
+        else:
+            project = self.create_project(name=name, repo_path=repo_path)
+            project = self.set_project_mode(project.project_id, mode)
         project = self.provision_project(
             project.project_id,
             delivery_branch=delivery_branch,
             verification_command=verification_command,
         )
+        for principal_id in (project.metadata or {}).get("engineering_bindings", {}).values():
+            principal = self.organization._principals.get(principal_id)
+            if principal is not None:
+                principal.grant_project(project.project_id)
         owner.grant_project(project.project_id)
         project = self._task_store.update_project_metadata(
-            project.project_id, {"registration_owner": owner_principal_id}
+            project.project_id, {"registration_owner": owner_principal_id, "registration_mode": registration_mode, "managed_repository": managed_repository}
         )
         if project is None:
             raise ValueError(f"unknown project: {project.project_id}")
+        return project
+
+    def _project_activity(self, project_id: str) -> dict[str, int]:
+        conn = self._store.connection
+        active_tasks = conn.execute(
+            "SELECT count(*) FROM tasks WHERE project_id = ? AND state IN (?, ?, ?, ?, ?)",
+            (project_id, "QUEUED", "RUNNING", "AWAITING_REVIEW", "AWAITING_INTEGRATION", "CHANGES_REQUESTED"),
+        ).fetchone()[0]
+        open_integrations = conn.execute(
+            "SELECT count(*) FROM integrations WHERE task_id IN (SELECT task_id FROM tasks WHERE project_id = ?) AND status IN (?, ?, ?)",
+            (project_id, "requested", "merging", "verifying"),
+        ).fetchone()[0]
+        active_activations = 0
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'v2_activations'").fetchone():
+            active_activations = conn.execute(
+                "SELECT count(*) FROM v2_activations WHERE project_id = ? AND status NOT IN ('completed', 'failed', 'stopped', 'reconciled')",
+                (project_id,),
+            ).fetchone()[0]
+        return {"active_tasks": active_tasks, "open_integrations": open_integrations, "active_activations": active_activations}
+
+    def unregister_project(self, project_id: str, owner_principal_id: str = "") -> Project:
+        project = self._task_store.get_project(project_id)
+        if project is None:
+            raise ValueError(f"unknown project: {project_id}")
+        owner = self.organization._principals.get(owner_principal_id)
+        if owner is None or owner.role != "product_owner" or project_id not in owner.projects:
+            raise PermissionError("project lifecycle requires the registered product owner")
+        activity = self._project_activity(project_id)
+        if any(activity.values()):
+            raise ValueError(f"project has active work: {activity}")
+        updated = self._task_store.update_project_metadata(project_id, {
+            "unregistered": True,
+            "execution_suspended": True,
+            "execution_suspension_reason": "project unregistered",
+        })
+        if updated is None:
+            raise ValueError(f"unknown project: {project_id}")
+        for principal in self.organization._principals.values():
+            if principal.role != "product_owner":
+                principal.revoke_project(project_id)
+        self._store.append_event(kind="project.unregistered", entity_type="project", entity_id=project_id, project_id=project_id, payload={})
+        return updated
+
+    def delete_project(
+        self, project_id: str, *, remove_history: bool, remove_artifacts: bool, remove_repository: bool, owner_principal_id: str = ""
+    ) -> Project:
+        project = self._task_store.get_project(project_id)
+        if project is None:
+            raise ValueError(f"unknown project: {project_id}")
+        if not (project.metadata or {}).get("unregistered"):
+            raise ValueError("project must be unregistered before permanent deletion")
+        owner = self.organization._principals.get(owner_principal_id)
+        if owner is None or owner.role != "product_owner" or project_id not in owner.projects:
+            raise PermissionError("project lifecycle requires the registered product owner")
+        activity = self._project_activity(project_id)
+        if any(activity.values()):
+            raise ValueError(f"project has active work: {activity}")
+        metadata = project.metadata or {}
+        if remove_repository and not (metadata.get("registration_mode") == "new" and metadata.get("managed_repository") is True):
+            raise PermissionError("repository deletion is permitted only for system-managed repositories")
+        if remove_repository:
+            path = os.path.realpath(project.repo_path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+        if remove_history:
+            conn = self._store.connection
+            task_ids = [row[0] for row in conn.execute("SELECT task_id FROM tasks WHERE project_id = ?", (project_id,)).fetchall()]
+            milestone_ids = [row[0] for row in conn.execute("SELECT milestone_id FROM milestones WHERE project_id = ?", (project_id,)).fetchall()]
+            integration_ids = [row[0] for row in conn.execute("SELECT integration_id FROM integrations WHERE task_id IN (SELECT task_id FROM tasks WHERE project_id = ?)", (project_id,)).fetchall()]
+            with conn:
+                for table, column, values in (("v2_integration_intents", "integration_id", integration_ids), ("integrations", "integration_id", integration_ids), ("reviews", "task_id", task_ids), ("task_attempts", "task_id", task_ids), ("task_deps", "task_id", task_ids), ("task_deps", "depends_on", task_ids), ("tasks", "task_id", task_ids), ("milestone_dependencies", "milestone_id", milestone_ids), ("milestones", "milestone_id", milestone_ids)):
+                    if values:
+                        marks = ",".join("?" for _ in values)
+                        conn.execute(f"DELETE FROM {table} WHERE {column} IN ({marks})", values)
+                for table in ("events", "escalations", "principal_packets", "principal_responses", "manager_decisions", "manager_batches", "organization_requests", "engineering_responsibilities", "deliverable_submissions", "deliverable_decisions", "consolidated_packages", "package_review_decisions", "milestone_verification_evidence", "milestone_acceptance_decisions", "communications", "communication_receipts", "v2_activations", "v2_action_receipts", "v2_activation_reconciliations"):
+                    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                    if "project_id" in columns:
+                        conn.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_id,))
+                conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
+        else:
+            self._task_store.update_project_metadata(project_id, {"permanently_deleted": True, "history_retained": True})
+        for principal in self.organization._principals.values():
+            principal.revoke_project(project_id)
+        self._store.append_event(kind="project.deleted", entity_type="project", entity_id=project_id, project_id=project_id, payload={"history_removed": remove_history, "repository_removed": remove_repository})
         return project
 
     def set_project_mode(self, project_id: str, mode: str) -> Project:
@@ -1472,7 +1579,7 @@ class BridgeService:
         """All projects with their metadata (operator discovery):
         orchestration mode, autonomous-integration opt-in, verification
         command. Read-only; never blocks dispatch."""
-        projects = self._task_store.list_projects()
+        projects = [p for p in self._task_store.list_projects() if not (p.metadata or {}).get("unregistered")]
         return {
             "projects": [p.model_dump(mode="json") for p in projects],
             "count": len(projects),
