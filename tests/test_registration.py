@@ -18,21 +18,16 @@ class FakeRuntime:
 
     def mutate(self, operation, params=None):
         params = params or {}
-        if operation == "project_create":
-            project = {"project_id": "proj-test", "name": params["name"], "repo_path": params["repo_path"], "metadata": {}}
+        if operation == "project_register":
+            project = {"project_id": "proj-test", "name": params["name"], "repo_path": params["repo_path"], "metadata": {
+                "integration_target_branch": params["delivery_branch"],
+                "engineering_bindings": {
+                    "chief_engineer": "chief", "engineering_manager": "manager",
+                    "worker_a": "worker-a", "worker_b": "worker-b",
+                },
+            }}
             self.projects.append(project)
             return {"result": project}
-        if operation == "project_set_mode":
-            return {"result": self.projects[0]}
-        if operation == "project_update_metadata":
-            self.projects[0]["metadata"].update(params["updates"])
-            return {"result": self.projects[0]}
-        if operation == "project_provision":
-            self.projects[0]["metadata"]["engineering_bindings"] = {
-                "chief_engineer": "chief", "engineering_manager": "manager",
-                "worker_a": "worker-a", "worker_b": "worker-b",
-            }
-            return {"result": self.projects[0]}
         raise AssertionError(operation)
 
 

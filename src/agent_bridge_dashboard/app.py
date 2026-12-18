@@ -44,6 +44,7 @@ READ_ONLY_OPS = frozenset({
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
                            "project_update_metadata", "project_provision",
+                           "project_register",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
 V2_ACTIONS = {
@@ -744,28 +745,26 @@ class DashboardState:
                 raise RuntimeRejection(409, "A project with this name is already registered")
             if any(str(item.get("repo_path")) == body["repo_path"] for item in existing_projects):
                 raise RuntimeRejection(409, "This repository is already registered")
-            created = self.runtime.mutate(
-                "project_create", {"name": body["name"], "repo_path": body["repo_path"]}
+            registration_client = self.v2_owner or self.runtime
+            registration = registration_client.mutate(
+                "project_register", {
+                    "name": body["name"], "repo_path": body["repo_path"], "mode": mode,
+                    "delivery_branch": f"refs/heads/{info.get('branch') or 'main'}",
+                    "verification_command": "",
+                }
             )
-            project = created.get("result", created)
+            project = registration.get("result", registration)
             project_id = project.get("project_id") if isinstance(project, dict) else None
             if not project_id:
                 raise RuntimeErrorState("runtime returned an invalid project")
-            updated = self.runtime.mutate("project_set_mode", {"project_id": project_id, "mode": mode})
-            project = updated.get("result", updated)
             metadata = {"registration_mode": registration_mode,
                         "repository_branch": info.get("branch") or "main",
                         "repository_revision": info.get("revision") or "",
                         "repository_dirty": bool(info.get("dirty")),
                         "integration_target_branch": f"refs/heads/{info.get('branch') or 'main'}",
                         "autonomous_integration": False, "verification_command": ""}
-            project = self.runtime.mutate("project_update_metadata", {"project_id": project_id, "updates": metadata}).get("result", project)
-            provisioned = self.runtime.mutate(
-                "project_provision", {"project_id": project_id,
-                                      "delivery_branch": metadata["integration_target_branch"],
-                                      "verification_command": metadata["verification_command"]},
-            )
-            project = provisioned.get("result", provisioned)
+            # The owner-bound operation performs creation, mode selection, and
+            # role provisioning without introducing a legacy bearer token.
             response = {"accepted": True, "project": project, "repository": info,
                         "mode_confirmed": True, "team": project.get("metadata", {}).get("engineering_bindings", {}),
                         "readiness": "registered and provisioned; no engineering work was started"}
