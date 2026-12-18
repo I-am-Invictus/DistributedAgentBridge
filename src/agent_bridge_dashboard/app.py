@@ -64,6 +64,64 @@ def safe_error(message: str) -> dict[str, str]:
     return {"message": message[:300]}
 
 
+_PRIVATE_DIRECTORY_NAMES = {".ssh", ".gnupg", ".config", "credentials", "secrets", "runtime-private"}
+
+
+def _registration_roots(value: Any) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for raw in value if isinstance(value, (list, tuple)) else str(value or "").split(","):
+        if not str(raw).strip():
+            continue
+        root = Path(str(raw).strip()).expanduser().resolve()
+        if root.is_dir() and root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _safe_registration_path(raw: str, roots: tuple[Path, ...], *, must_exist: bool = True) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise RuntimeRejection(400, "A valid server path is required")
+    path = Path(raw.strip()).expanduser().resolve(strict=False)
+    if not any(path == root or path.is_relative_to(root) for root in roots):
+        raise RuntimeRejection(403, "Path is outside the operator-approved directories")
+    if any(part in _PRIVATE_DIRECTORY_NAMES for part in path.parts):
+        raise RuntimeRejection(403, "Credential and runtime-private directories are not browseable")
+    if must_exist and not path.is_dir():
+        raise RuntimeRejection(404, "Directory is not available")
+    return path
+
+
+def _git(path: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=path, check=True, capture_output=True, text=True,
+            timeout=4, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeErrorState("Git repository inspection failed") from exc
+    return result.stdout.strip()
+
+
+def inspect_repository(path: Path) -> dict[str, Any]:
+    if not (path / ".git").exists():
+        return {"is_repository": False, "accessible": True, "path": str(path)}
+    try:
+        top = Path(_git(path, "rev-parse", "--show-toplevel")).resolve()
+        if top != path:
+            return {"is_repository": False, "accessible": True, "path": str(path), "error": "Select the repository root"}
+        branch = _git(path, "branch", "--show-current") or "(detached HEAD)"
+        try:
+            revision = _git(path, "rev-parse", "HEAD")
+        except RuntimeErrorState:
+            revision = None
+        dirty = bool(_git(path, "status", "--porcelain=v1"))
+        return {"is_repository": True, "accessible": True, "path": str(path), "branch": branch,
+                "revision": revision, "dirty": dirty, "validation": "valid"}
+    except RuntimeErrorState:
+        return {"is_repository": True, "accessible": False, "path": str(path),
+                "validation": "blocked", "error": "Git repository is not readable or has no valid HEAD"}
+
+
 class RuntimeErrorState(Exception):
     pass
 
@@ -456,6 +514,7 @@ class DashboardState:
         self.last_error: str | None = None
         self.event_cursor = 0
         self.events: list[dict[str, Any]] = []
+        self.registration_roots = _registration_roots(self.session_config.get("_registration_roots", ()))
         self.operator_store = OperatorSessionStore(self.session_config.get("_operator_db", ":memory:"))
         self.operator_csrf = secrets.token_urlsafe(24)
 
@@ -580,22 +639,29 @@ class DashboardState:
 
     def authorized_projects(self) -> list[dict[str, Any]]:
         configured = [item for item in self.session_config.get("_chief_projects", []) if isinstance(item, dict) and item.get("project_id")]
-        if configured:
-            return configured
         if self.runtime is None:
-            return []
+            return configured
         try:
             payload = self.runtime.rpc("project_list")
             result = payload.get("result", payload) if isinstance(payload, dict) else {}
             projects = result.get("projects", []) if isinstance(result, dict) else []
         except RuntimeErrorState:
-            return []
-        return [
+            return configured
+        discovered = [
             {"project_id": item.get("project_id"), "name": item.get("name") or item.get("project_id"),
              "directory": item.get("repo_path"), "repo_path": item.get("repo_path"),
              "metadata": item.get("metadata", {})}
             for item in projects if isinstance(item, dict) and item.get("project_id") and item.get("repo_path")
         ]
+        visible = {item.get("project_id"): item for item in configured}
+        for item in discovered:
+            try:
+                directory = Path(str(item["repo_path"])).resolve()
+                if any(directory == root or directory.is_relative_to(root) for root in self.registration_roots):
+                    visible.setdefault(item["project_id"], item)
+            except (OSError, RuntimeError):
+                continue
+        return list(visible.values())
 
     def _authorized_project(self, project_id: str) -> dict[str, Any]:
         project = next((item for item in self.authorized_projects() if item.get("project_id") == project_id), None)
@@ -609,25 +675,55 @@ class DashboardState:
         return project
 
     def register_project(
-        self, name: str, repo_path: str, mode: str, request_id: str, now_value: str
+        self, name: str, repo_path: str, mode: str, request_id: str, now_value: str,
+        registration_mode: str = "existing", parent_path: str = ""
     ) -> dict[str, Any]:
         with self.mutation_lock:
-            body = {"name": name.strip(), "repo_path": repo_path.strip(), "mode": mode}
-            registration_root = self.session_config.get("_registration_root")
-            if registration_root and body["repo_path"]:
-                directory = Path(body["repo_path"]).resolve()
-                if not directory.is_relative_to(Path(registration_root).resolve()) or not (directory / ".git").is_dir():
-                    raise RuntimeRejection(403, "Registration requires a Git repository inside the permitted trial directory")
-                body["repo_path"] = str(directory)
+            body = {"name": name.strip(), "repo_path": repo_path.strip(), "mode": mode,
+                    "registration_mode": registration_mode, "parent_path": parent_path.strip()}
             previous = self.operator_store.request(request_id, "register_project", body, now_value)
             if previous is not None:
                 return previous
+            if registration_mode not in {"new", "existing"}:
+                raise RuntimeRejection(400, "Registration mode must be new or existing")
+            if not self.registration_roots:
+                raise RuntimeRejection(503, "No operator-approved registration directory is configured")
+            if registration_mode == "new":
+                parent = _safe_registration_path(body["parent_path"], self.registration_roots)
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", body["name"]):
+                    raise RuntimeRejection(400, "Project name must be a safe directory name")
+                directory = (parent / body["name"]).resolve(strict=False)
+                if not (directory == parent or directory.is_relative_to(parent)):
+                    raise RuntimeRejection(403, "New project path escapes the selected directory")
+                if directory.exists():
+                    raise RuntimeRejection(409, "The project directory already exists")
+                try:
+                    directory.mkdir()
+                    subprocess.run(["git", "init", "--initial-branch=main"], cwd=directory, check=True,
+                                   capture_output=True, text=True, timeout=8)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise RuntimeErrorState("Could not create and initialize the project repository") from exc
+            else:
+                directory = _safe_registration_path(body["repo_path"], self.registration_roots)
+                info = inspect_repository(directory)
+                if not info.get("is_repository") or not info.get("accessible"):
+                    raise RuntimeRejection(400, str(info.get("error") or "Select an existing Git repository"))
+                if not info.get("revision") or info.get("branch") == "(detached HEAD)":
+                    raise RuntimeRejection(400, "Existing repository must have a committed, named branch")
+                body["repo_path"] = str(directory)
+            info = inspect_repository(directory)
+            body["repo_path"] = str(directory)
             if not body["name"] or not body["repo_path"]:
                 raise RuntimeErrorState("invalid_request: name and repo_path are required")
             if mode not in {"direct", "hierarchical", "graph-autonomous"}:
                 raise RuntimeErrorState("invalid_request: unsupported orchestration mode")
             if self.runtime is None:
                 raise RuntimeErrorState("runtime_unavailable: project registration requires the runtime")
+            existing_projects = self.authorized_projects()
+            if any(item.get("name") == body["name"] for item in existing_projects):
+                raise RuntimeRejection(409, "A project with this name is already registered")
+            if any(str(item.get("repo_path")) == body["repo_path"] for item in existing_projects):
+                raise RuntimeRejection(409, "This repository is already registered")
             created = self.runtime.mutate(
                 "project_create", {"name": body["name"], "repo_path": body["repo_path"]}
             )
@@ -635,15 +731,55 @@ class DashboardState:
             project_id = project.get("project_id") if isinstance(project, dict) else None
             if not project_id:
                 raise RuntimeErrorState("runtime returned an invalid project")
-            if mode != "direct":
-                updated = self.runtime.mutate(
-                    "project_set_mode", {"project_id": project_id, "mode": mode}
-                )
-                project = updated.get("result", updated)
-            response = {"accepted": True, "project": project}
+            updated = self.runtime.mutate("project_set_mode", {"project_id": project_id, "mode": mode})
+            project = updated.get("result", updated)
+            metadata = {"registration_mode": registration_mode,
+                        "repository_branch": info.get("branch") or "main",
+                        "repository_revision": info.get("revision") or "",
+                        "repository_dirty": bool(info.get("dirty")),
+                        "integration_target_branch": f"refs/heads/{info.get('branch') or 'main'}",
+                        "autonomous_integration": False, "verification_command": ""}
+            project = self.runtime.mutate("project_update_metadata", {"project_id": project_id, "updates": metadata}).get("result", project)
+            response = {"accepted": True, "project": project, "repository": info,
+                        "team": {"chief_engineer": "runtime-managed", "engineering_manager": "runtime-managed",
+                                 "worker_a": "runtime-managed", "worker_b": "runtime-managed"},
+                        "readiness": "registered; no engineering work was started; verify project-scoped role authorization before the first objective"}
             self.operator_store.save_request(request_id, "register_project", body, response, now_value)
             self.operator_store.audit("register_project", project_id, None, request_id, "project registered", now_value)
             return response
+
+    def browse_registration(self, raw_path: str = "") -> dict[str, Any]:
+        if not self.registration_roots:
+            raise RuntimeRejection(503, "No operator-approved registration directory is configured")
+        path = _safe_registration_path(raw_path or str(self.registration_roots[0]), self.registration_roots)
+        entries = []
+        for item in sorted(path.iterdir(), key=lambda value: (not value.is_dir(), value.name.lower())):
+            try:
+                resolved = item.resolve(strict=False)
+                if not (resolved == path or resolved.is_relative_to(path)):
+                    continue
+                if any(part in _PRIVATE_DIRECTORY_NAMES for part in resolved.parts):
+                    continue
+                if not item.is_dir():
+                    continue
+                info = inspect_repository(resolved)
+                entries.append({"name": item.name, "path": str(resolved), "repository": bool(info.get("is_repository")),
+                                "dirty": info.get("dirty"), "branch": info.get("branch")})
+            except OSError:
+                continue
+        parent = path.parent if any(path != root and path.is_relative_to(root) for root in self.registration_roots) else None
+        return {"path": str(path), "name": path.name or str(path), "roots": [str(root) for root in self.registration_roots],
+                "parent": str(parent) if parent else None, "entries": entries, "repository": inspect_repository(path)}
+
+    def create_registration_folder(self, raw_parent: str, name: str) -> dict[str, Any]:
+        parent = _safe_registration_path(raw_parent, self.registration_roots)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name or ""):
+            raise RuntimeRejection(400, "Folder name must be a safe directory name")
+        target = (parent / name).resolve(strict=False)
+        if not target.is_relative_to(parent) or target.exists():
+            raise RuntimeRejection(409, "Folder already exists or is outside the selected directory")
+        target.mkdir()
+        return self.browse_registration(str(parent))
 
     def _authorized_model(self, client: OpenCodeSessionClient, model: str) -> None:
         if not model or "/" not in model:
@@ -1302,6 +1438,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, {"csrf_token": self._app().state.mutation_token()})
             return
+        if path == "/api/registration/browse":
+            if not self._auth():
+                self._send(401, safe_error("authentication required"))
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                self._send(200, self._app().state.browse_registration(query.get("path", [""])[0]))
+            except RuntimeRejection as exc:
+                self._send(exc.status, {"error": safe_error(str(exc))})
+            except RuntimeErrorState as exc:
+                self._send(503, {"error": safe_error(str(exc))})
+            return
         if path == "/api/snapshot":
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
@@ -1327,7 +1475,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         org_action = path.removeprefix("/api/organization/")
-        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/registration/folder", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1353,7 +1501,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/v2/activation-enabled":
                     result = self._app().state.v2_set_activation_enabled(str(body.get("project_id", "")), bool(body.get("enabled")), request_id, now())
                 elif path == "/api/projects/register":
-                    result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now())
+                    result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now(), str(body.get("registration_mode", "existing")), str(body.get("parent_path", "")))
+                elif path == "/api/registration/folder":
+                    result = self._app().state.create_registration_folder(str(body.get("parent_path", "")), str(body.get("name", "")))
                 elif path == "/api/agents/stop":
                     result = self._app().state.stop_agent(str(body.get("role", "")), str(body.get("project_id", "")), str(body.get("session_id", "")), request_id, now())
                 elif path == "/api/projects/stop":
@@ -1480,7 +1630,8 @@ def make_config() -> dict[str, Any]:
     session_config["_v2_owner_token"] = os.getenv("DASHBOARD_V2_OWNER_TOKEN", "")
     session_config["_v2_chief_token"] = os.getenv("DASHBOARD_V2_CHIEF_TOKEN", "")
     session_config["_v2_projects"] = [item.strip() for item in os.getenv("DASHBOARD_V2_PROJECTS", "").split(",") if item.strip()]
-    session_config["_registration_root"] = os.getenv("DASHBOARD_REGISTRATION_ROOT", "")
+    registration_roots = os.getenv("DASHBOARD_REGISTRATION_ROOTS", "") or os.getenv("DASHBOARD_REGISTRATION_ROOT", "")
+    session_config["_registration_roots"] = [item.strip() for item in registration_roots.split(",") if item.strip()]
     session_config["_bound_sessions_only"] = os.getenv("DASHBOARD_BOUND_SESSIONS_ONLY") == "1"
     return {"mode": mode, "host": os.getenv("DASHBOARD_HOST", "127.0.0.1"), "port": int(os.getenv("DASHBOARD_PORT", "4390")), "username": os.getenv("DASHBOARD_USERNAME", "operator"), "password": password, "token": token, "secret": os.getenv("DASHBOARD_SESSION_SECRET", secrets.token_urlsafe(32)), "auth_disabled": mode == "mock" and os.getenv("DASHBOARD_MOCK_AUTH", "0") == "1", "allowed_networks": tuple(networks), "deployment": deployment, "session_config": session_config}
 

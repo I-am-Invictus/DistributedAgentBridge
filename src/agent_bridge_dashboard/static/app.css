@@ -30,3 +30,14 @@ html,body{height:100%;overflow-x:hidden}
 .evidence-panel{height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
 .project-composer{flex:0 0 auto;min-width:0}
 .project-composer textarea{display:block;min-height:120px;max-height:36vh;overflow:auto;overscroll-behavior:contain;overflow-anchor:none}
+dialog { max-width: min(720px, 94vw); width: 100%; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0; }
+dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.registration-card { margin: 0; display: grid; gap: 14px; }
+.registration-card fieldset { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.registration-browser-head, .registration-entry { display: flex; align-items: center; gap: 10px; }
+.registration-browser-head { justify-content: space-between; padding: 10px 0; overflow-wrap: anywhere; }
+.registration-list { display: grid; gap: 5px; max-height: 260px; overflow: auto; }
+.registration-entry { width: 100%; justify-content: space-between; text-align: left; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 9px; color: inherit; }
+.registration-entry:hover { border-color: var(--accent); background: var(--bg); }
+.registration-entry small { color: var(--muted); }
+.registration-review { border-left: 3px solid var(--accent); padding: 10px; background: var(--bg); overflow-wrap: anywhere; }
