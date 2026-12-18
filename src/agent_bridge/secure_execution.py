@@ -336,9 +336,10 @@ class SecureExecution:
         if action.exists():
             return identity, action.read_text()
         base = oid(binding["base"]) if git is not None else '0' * 40
-        seed = binding.get("start_revision", base)
-        payload = {"revision": base, "start_revision": seed, "instruction": instruction}
+        payload = {"revision": base, "instruction": instruction}
         if git is not None:
+            seed = binding.get("start_revision", base)
+            payload["start_revision"] = seed
             payload['pack'] = base64.b64encode(pack(git.path, base, include=(seed,) if seed != base else ())).decode()
         configured = self.roles.get(binding['principal'])
         if configured:
