@@ -1382,7 +1382,7 @@ class Organization:
                 raise OrganizationConflict("package was corrected and is stale")
             required = set(milestone.verification_requirements)
             supplied = {check.requirement for check in params.checks}
-            if not required or supplied != required or any(
+            if supplied != required or any(
                     check.source != "runtime" or not check.command for check in params.checks):
                 raise OrganizationConflict("all declared verification requirements must pass at this revision")
             if len(supplied) != len(params.checks):
