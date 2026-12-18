@@ -758,6 +758,7 @@ class DashboardState:
                     "verification_command": "",
                     "registration_mode": registration_mode,
                     "managed_repository": registration_mode == "new",
+                    "managed_repository_root": body["parent_path"] if registration_mode == "new" else "",
                 }
             )
             project = registration.get("result", registration)
