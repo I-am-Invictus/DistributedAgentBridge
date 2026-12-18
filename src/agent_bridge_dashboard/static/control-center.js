@@ -27,7 +27,41 @@
     return request(`/api/${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": key}, body: JSON.stringify(body)});
   }
 
+  async function openRegistrationSetup() {
+    if (document.querySelector("[data-cc-registration][open]")) return;
+    const dialog = document.createElement("dialog");
+    dialog.className = "org-document";
+    dialog.dataset.ccRegistration = "";
+    dialog.innerHTML = `<header class="cc-doc-header"><h3>Register project</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form"><label>Project name <input name="name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,79}"></label><fieldset><legend>Repository</legend><label><input type="radio" name="registration_mode" value="new" checked> Create and initialize a new repository</label><label><input type="radio" name="registration_mode" value="existing"> Use an existing Git repository</label></fieldset><label>Selected server directory <input name="repo_path" readonly required><button type="button" class="secondary" data-registration-browse>Browse server directories</button></label><div data-registration-browser hidden></div><p>Hierarchical orchestration is selected. Registration provisions the scoped engineering organization but does not start milestones, agents, or model inference.</p><button class="primary">Register and provision</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
+    const form = dialog.querySelector("form"), status = form.querySelector("[data-setup-status]"), browser = form.querySelector("[data-registration-browser]"), close = dialog.querySelector("header button"), link = form.querySelector("[data-setup-link]");
+    const browse = async path => {
+      const response = await fetch(`/api/registration/browse?path=${encodeURIComponent(path || "")}`, {credentials: "same-origin", cache: "no-store"});
+      const value = await response.json(); if (!response.ok) throw new Error(value.error?.message || "Directory browsing failed");
+      browser.hidden = false; browser.dataset.path = value.path;
+      browser.innerHTML = `<div class="registration-browser-head"><strong>${esc(value.path)}</strong>${value.parent ? `<button type="button" class="secondary" data-registration-path="${esc(value.parent)}">Parent</button>` : ""}<button type="button" class="secondary" data-registration-new-folder>New folder</button></div><div class="registration-list">${(value.entries || []).map(item => `<button type="button" class="registration-entry" data-registration-path="${esc(item.path)}"><strong>${esc(item.name)}</strong><small>${item.repository ? `Git repository · ${esc(item.branch || "branch unavailable")}` : "Directory"}</small></button>`).join("") || '<p class="empty">No permitted subdirectories.</p>'}</div>`;
+    };
+    browser.addEventListener("click", async event => {
+      const entry = event.target.closest("[data-registration-path]");
+      try {
+        if (entry) { await browse(entry.dataset.registrationPath); form.elements.repo_path.value = entry.dataset.registrationPath; }
+        if (event.target.closest("[data-registration-new-folder]")) { const name = window.prompt("New folder name"); if (name) { const value = await mutate("registration/folder", {parent_path: browser.dataset.path, name}); await browse(value.path); } }
+      } catch (error) { status.textContent = error.message; }
+    });
+    form.querySelector("[data-registration-browse]").onclick = () => browse("").catch(error => { status.textContent = error.message; });
+    close.onclick = () => dialog.close(); dialog.addEventListener("close", () => dialog.remove());
+    form.onsubmit = async event => {
+      event.preventDefault(); const body = Object.fromEntries(new FormData(form));
+      if (!body.repo_path) { status.textContent = "Browse and select a server directory first."; return; }
+      const mode = body.registration_mode; body.mode = "hierarchical"; body.parent_path = mode === "new" ? body.repo_path : ""; if (mode === "new") body.repo_path = "";
+      for (const field of form.elements) field.disabled = true; status.textContent = "Registering and provisioning the engineering organization...";
+      try { const result = await mutate("projects/register", body); await load(); status.textContent = "Registered and provisioned. No engineering work was started."; link.href = route(result.project.project_id, "overview"); link.hidden = false; }
+      catch (error) { status.textContent = error.message; for (const field of form.elements) field.disabled = false; }
+    };
+    document.querySelector("#app").append(dialog); dialog.showModal();
+  }
+
   function openProjectSetup(projects) {
+    if (!projects) { openRegistrationSetup(); return; }
     if (document.querySelector("[data-cc-project-setup][open]")) return;
     const configuring = Boolean(projects);
     const title = configuring ? "Configure orchestration mode" : "Register project";

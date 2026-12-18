@@ -45,6 +45,7 @@ READ_ONLY_OPS = frozenset({
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
                            "project_update_metadata", "project_provision",
                            "project_register",
+                           "project_unregister", "project_delete",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
 V2_ACTIONS = {
@@ -682,7 +683,7 @@ class DashboardState:
                     visible.setdefault(item["project_id"], item)
             except (OSError, RuntimeError):
                 continue
-        result = list(visible.values())
+        result = [item for item in visible.values() if not (item.get("metadata") or {}).get("unregistered")]
         if scoped:
             self.v2_projects.update(item["project_id"] for item in result if item.get("project_id"))
         return result
@@ -755,6 +756,8 @@ class DashboardState:
                     "name": body["name"], "repo_path": body["repo_path"], "mode": mode,
                     "delivery_branch": f"refs/heads/{info.get('branch') or 'main'}",
                     "verification_command": "",
+                    "registration_mode": registration_mode,
+                    "managed_repository": registration_mode == "new",
                 }
             )
             project = registration.get("result", registration)
@@ -827,6 +830,18 @@ class DashboardState:
         target.mkdir()
         target.chmod(0o755)
         return self.browse_registration(str(parent))
+
+    def unregister_project(self, project_id: str) -> dict[str, Any]:
+        client = self.v2_owner or self.runtime
+        if client is None:
+            raise RuntimeErrorState("runtime owner authorization is required")
+        return client.mutate("project_unregister", {"project_id": project_id})
+
+    def delete_project(self, project_id: str, options: dict[str, Any]) -> dict[str, Any]:
+        client = self.v2_owner or self.runtime
+        if client is None:
+            raise RuntimeErrorState("runtime owner authorization is required")
+        return client.mutate("project_delete", {"project_id": project_id, **options})
 
     def _authorized_model(self, client: OpenCodeSessionClient, model: str) -> None:
         if not model or "/" not in model:
@@ -1585,7 +1600,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         org_action = path.removeprefix("/api/organization/")
-        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/projects/mode", "/api/registration/folder", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-retry", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/projects/mode", "/api/projects/unregister", "/api/projects/delete", "/api/registration/folder", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-retry", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1625,6 +1640,14 @@ class Handler(BaseHTTPRequestHandler):
                     result = self._app().state.configure_project_mode(body, request_id, now())
                 elif path == "/api/registration/folder":
                     result = self._app().state.create_registration_folder(str(body.get("parent_path", "")), str(body.get("name", "")))
+                elif path == "/api/projects/unregister":
+                    result = self._app().state.unregister_project(str(body.get("project_id", "")))
+                elif path == "/api/projects/delete":
+                    result = self._app().state.delete_project(str(body.get("project_id", "")), {
+                        "remove_history": bool(body.get("remove_history", False)),
+                        "remove_artifacts": bool(body.get("remove_artifacts", False)),
+                        "remove_repository": bool(body.get("remove_repository", False)),
+                    })
                 elif path == "/api/agents/stop":
                     result = self._app().state.stop_agent(str(body.get("role", "")), str(body.get("project_id", "")), str(body.get("session_id", "")), request_id, now())
                 elif path == "/api/projects/stop":
