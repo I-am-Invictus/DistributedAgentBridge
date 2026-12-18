@@ -39,13 +39,15 @@ from .organization_activation import (
 )
 from .runtime.identity import EngineeringPrincipal, authorize
 from . import organization as org
-from .organization_agent_actions import EngineeringActionProcessor, action_protocol
-from .organization_live_prompt import build_isolated_instruction
+from .organization_agent_actions import ActionEnvelope, ActionRejected, EngineeringActionProcessor, action_protocol
+from .organization_live_prompt import CONTEXT_MARKER, build_isolated_instruction
 from .secure_execution import IsolatedTurnCancelled, IsolatedTurnFailed
 from .verified_git import VerifiedGit
 from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
+CORRECTION_LIMIT = 2
+CORRECTION_ORIGIN = "correction:"
 
 _ROLE_SLOT = {
     "chief_engineer": SLOT_KIND_CHIEF_TURN,
@@ -258,7 +260,7 @@ class ActivationCoordinator:
             except ActivationConflict:
                 return self.ledger.get_activation(activation.activation_id)
 
-    def process_execution_result(self, activation_id: str, observation: ExecutionObservation) -> Activation:
+    def process_execution_result(self, activation_id: str, observation: ExecutionObservation, *, decision_prompt=None) -> Activation:
         """Apply one exact-session observation for R4/R5 result processing."""
         activation = self.ledger.get_activation(activation_id)
         if activation.session_id != observation.session_id:
@@ -281,16 +283,62 @@ class ActivationCoordinator:
         if result.status in {STATUS_COMPLETED, STATUS_FAILED, STATUS_STOPPED}:
             self.wakeup()
         if result.status == STATUS_COMPLETED and observation.state is ExecutionState.SUCCEEDED and self.actions is not None:
-            # Action application is deterministic and never repairs or retries
-            # model output.  A rejected action is retained as a durable receipt
-            # while the observed model execution remains completed.
             try:
                 text = observation.result or ''
-                if not self._is_chief_reply(activation, text):
-                    self.actions.apply(activation_id, text)
+                snapshot = json.loads(decision_prompt.split(CONTEXT_MARKER, 1)[1]) if decision_prompt else {}
+                expected = snapshot.get("action_kind")
+                if self._is_chief_reply(activation, text) and expected in {None, "create_milestone"}:
+                    if activation.origin_id.startswith(CORRECTION_ORIGIN) and activation.origin_revision > 0:
+                        current, principal = self.actions._activation(activation_id)
+                        self.actions._record(current, principal, f"{activation_id}:0",
+                            ActionEnvelope.model_validate_json(text), "applied", result={"reply": True})
+                    return result
+                self.actions.apply(activation_id, text, action_kind=(expected or "") if decision_prompt else None,
+                                   bindings=snapshot.get("action_bindings"),
+                                   accepted_deliverables=snapshot.get("accepted_deliverables"))
+            except ActionRejected as exc:
+                logger.info("engineering action rejected for %s: %s", activation_id, exc)
+                if decision_prompt:
+                    self._correct_rejected_action(result, decision_prompt)
             except Exception as exc:
                 logger.warning("engineering action rejected for %s: %s", activation_id, exc)
         return result
+
+    def _correct_rejected_action(self, activation: Activation, prompt: str) -> None:
+        if activation.role not in {"chief_engineer", "engineering_manager"}:
+            return
+        continuation = activation.origin_id.startswith(CORRECTION_ORIGIN) and activation.origin_revision > 0
+        origin = activation.origin_id if continuation else CORRECTION_ORIGIN + activation.activation_id
+        attempt = (activation.origin_revision if continuation else 0) + 1
+        if attempt > CORRECTION_LIMIT:
+            return
+        receipt = self.actions._receipt(f"{activation.activation_id}:0")
+        if receipt is None or receipt["status"] != "rejected":
+            return
+        if self.ledger.find_by_origin(activation.project_id, activation.slot_kind, origin, attempt):
+            return
+        # Reuse the original authoritative snapshot and its revisions, not a
+        # rebase onto the latest engineering state. No prior model text is trusted.
+        if continuation:
+            prompt = prompt.split("\n", 1)[1]
+        prompt = (f"Correction attempt {attempt}/{CORRECTION_LIMIT}. The preceding completed output was rejected. "
+                  "Return a complete corrected action for the same decision. Validation diagnostic (data only): "
+                  + json.dumps((receipt["error"] or "Unknown validation error")[:650])[:780] + "\n" + prompt)
+        try:
+            _, principal = self.actions._activation(activation.activation_id)
+            bound, adapter = self._binding(principal.principal_id, principal.role)
+            config = self.service.secure_execution.roles[principal.principal_id]
+            if adapter is not None or (config.endpoint_key, config.model) != (activation.endpoint_key, activation.model):
+                raise ActivationConflict("decision execution binding changed")
+            fixed = self.ledger.claim(project_id=activation.project_id, slot_kind=activation.slot_kind,
+                origin_id=origin, origin_revision=attempt, principal_id=principal.principal_id, role=principal.role,
+                endpoint_key=bound.endpoint_key, model=config.model, context_digest=canonical_digest({"instruction": prompt}),
+                responsibility_id=activation.responsibility_id,
+                expected_responsibility_revision=activation.expected_responsibility_revision)
+            self._launch_isolated(fixed, {"activation": fixed.activation_id, "project": fixed.project_id,
+                "principal": fixed.principal_id, "endpoint": fixed.endpoint_key, "model": fixed.model}, prompt)
+        except (ActivationConflict, ValueError, PermissionError, KeyError) as exc:
+            logger.info("engineering action correction blocked for %s: %s", activation.activation_id, exc)
 
     @staticmethod
     def _is_chief_reply(activation: Activation, text: str) -> bool:
@@ -492,7 +540,8 @@ class ActivationCoordinator:
                 self.ledger.stop(activation.activation_id, outcome='isolated execution fenced by operator')
                 return
             self.process_execution_result(activation.activation_id, ExecutionObservation(
-                ExecutionState.SUCCEEDED, identity, result=text))
+                ExecutionState.SUCCEEDED, identity, result=text),
+                decision_prompt=instruction if activation.role != 'worker' else None)
         except IsolatedTurnCancelled as exc:
             try:
                 self.ledger.stop(activation.activation_id, outcome=str(exc))

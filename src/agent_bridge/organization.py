@@ -1841,15 +1841,18 @@ class Organization:
 
     def configure_integration(self, principal, params: ConfigureIntegration):
         def effect(project):
-            if not self._conn.execute("SELECT 1 FROM milestones WHERE project_id = ? AND lifecycle = 'v2'",
-                                      (params.project_id,)).fetchone():
-                raise OrganizationConflict("integration configuration requires a V2 milestone")
+            if project.metadata.get("activation_enabled") is not True and not self._conn.execute(
+                    "SELECT 1 FROM milestones WHERE project_id = ? AND lifecycle = 'v2'", (params.project_id,)).fetchone():
+                raise OrganizationConflict("integration configuration requires a V2 milestone or project activation opt-in")
             if not params.target_branch.startswith("refs/heads/"):
                 raise ValueError("target_branch must be a full refs/heads/ name")
             try:
-                VerifiedGit(project.repo_path).run("check-ref-format", params.target_branch)
+                git = VerifiedGit(project.repo_path)
+                git.run("check-ref-format", params.target_branch)
             except IntegrationPrecheckError as exc:
                 raise ValueError("invalid Git target branch") from exc
+            if not git.ref(params.target_branch):
+                raise ValueError("delivery branch does not exist")
             metadata = project.metadata | {"integration_target_branch": params.target_branch,
                                            "verification_command": params.verification_command}
             if not IntegrationExecutor._verification_configured(metadata):

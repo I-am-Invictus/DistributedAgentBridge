@@ -57,6 +57,18 @@ def test_role_matrix_has_no_product_owner_action():
     assert not ROLE_ACTIONS["product_owner"]
 
 
+@pytest.mark.parametrize(("text", "diagnostic"), [
+    ('{"version":1,"kind":"create_milestone","payload":{}', "line 1, column"),
+    (json.dumps({"version": 1, "kind": "consolidate_deliverables", "payload": {
+        "responsibility_id": "r", "accepted_submission_ids": ["s"], "accepted_decision_ids": ["s"],
+        "scope_coverage": {"a": ["s"]}, "proposed_verification": {"steps": ["check"]},
+    }}), "proposed_verification: Input should be a valid list"),
+])
+def test_action_rejection_names_the_exact_validation_problem(text, diagnostic):
+    with pytest.raises(ActionError, match=diagnostic):
+        parse_action(text)
+
+
 @pytest.mark.asyncio
 async def test_completed_activation_applies_and_replays_one_action(tmp_path):
     config = tmp_path / "workers.yaml"

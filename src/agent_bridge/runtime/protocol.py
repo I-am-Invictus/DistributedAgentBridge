@@ -841,6 +841,7 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
             if record['activation_id'] in instructions:
                 record['instruction'] = instructions[record['activation_id']]
     if params.project_id is not None and principal.role == "product_owner" and records:
+        from ..organization_live import CORRECTION_LIMIT, CORRECTION_ORIGIN
         ids = [record["activation_id"] for record in records]
         placeholders = ",".join("?" for _ in ids)
         receipts = {
@@ -850,8 +851,29 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
                 "SELECT activation_id, action_kind, status, error, result FROM v2_action_receipts "
                 f"WHERE project_id = ? AND activation_id IN ({placeholders})", (params.project_id, *ids))
         }
+        origins = [CORRECTION_ORIGIN + aid for aid in ids]
+        corrections = {}
+        for row in service.store.connection.execute(
+            "SELECT a.origin_id, a.origin_revision, a.status, r.status AS action_status "
+            "FROM v2_activations a LEFT JOIN v2_action_receipts r ON r.action_id = a.activation_id || ':0' "
+            f"WHERE a.project_id = ? AND a.origin_id IN ({placeholders}) AND a.origin_revision BETWEEN 1 AND ? "
+            "ORDER BY a.origin_revision", (params.project_id, *origins, CORRECTION_LIMIT),
+        ):
+            corrections[row["origin_id"]] = row
         for record in records:
             record["action_receipt"] = receipts.get(record["activation_id"])
+            if attempt := corrections.get(CORRECTION_ORIGIN + record["activation_id"]):
+                number, execution, action = attempt["origin_revision"], attempt["status"], attempt["action_status"]
+            elif record["origin_id"].startswith(CORRECTION_ORIGIN) and 1 <= record["origin_revision"] <= CORRECTION_LIMIT:
+                number, execution = record["origin_revision"], record["status"]
+                action = (record["action_receipt"] or {}).get("status")
+            else:
+                continue
+            state = ("successful" if action == "applied" else
+                     "correcting" if execution in {"claimed", "sending"} else
+                     "exhausted" if action == "rejected" and number == CORRECTION_LIMIT else
+                     "execution_blocked" if execution != "completed" else "blocked")
+            record["action_correction"] = {"state": state, "attempt": number, "limit": CORRECTION_LIMIT}
     return V2ActivationListResponse(activations=records, count=len(rows))
 
 

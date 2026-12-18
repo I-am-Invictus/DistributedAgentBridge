@@ -32,6 +32,15 @@ class ActionError(ValueError):
     """A malformed, unauthorized, stale, or otherwise unappliable action."""
 
 
+class ActionRejected(ActionError):
+    """Validation rejected the action, rather than failing to execute it."""
+
+
+def validation_detail(exc: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}"
+                     for err in exc.errors(include_input=False, include_url=False)[:4])[:800]
+
+
 class ActionEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     version: Literal[1] = ACTION_PROTOCOL_VERSION
@@ -68,7 +77,7 @@ class ResponsibilityPayload(BaseModel):
 class StartExecutionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_milestone_revision: int = Field(ge=1, le=2**63 - 1)
-    assignments: list[dict[str, Any]] = Field(min_length=1, max_length=16)
+    assignments: list[org.Assignment] = Field(min_length=1, max_length=16)
 
 
 class SubmitPayload(BaseModel):
@@ -87,14 +96,17 @@ class ReviewPayload(BaseModel):
     feedback: str = Field(min_length=1, max_length=4000)
 
 
-class ConsolidatePayload(BaseModel):
+class ConsolidateByTaskPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     responsibility_id: str = Field(min_length=1, max_length=128)
+    scope_coverage: dict[str, list[org.Identifier]] = Field(min_length=1, max_length=64)
+    known_limitations: list[org.Text] = Field(default_factory=list, max_length=32)
+    proposed_verification: list[org.Text] = Field(default_factory=list, max_length=32)
+
+
+class ConsolidatePayload(ConsolidateByTaskPayload):
     accepted_submission_ids: list[str] = Field(min_length=1, max_length=64)
     accepted_decision_ids: list[str] = Field(min_length=1, max_length=64)
-    scope_coverage: dict[str, list[str]] = Field(max_length=64)
-    known_limitations: list[str] = Field(default_factory=list, max_length=32)
-    proposed_verification: list[str] = Field(default_factory=list, max_length=32)
 
 
 class PackageReviewPayload(BaseModel):
@@ -128,28 +140,33 @@ ROLE_ACTIONS = {
 }
 
 
-def parse_action(text: str) -> ActionEnvelope:
+def parse_action(text: str, *, by_task: bool = False) -> ActionEnvelope:
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_ACTION_CHARS:
-        raise ActionError("action output is empty or exceeds the action size budget")
+        raise ActionRejected("action output is empty or exceeds the action size budget")
     if text.rstrip().endswith("...") or "...[bounded]" in text:
-        raise ActionError("action output is explicitly truncated")
+        raise ActionRejected("action output is explicitly truncated")
     try:
         value = json.loads(text)
-    except (TypeError, ValueError) as exc:
-        raise ActionError("action output is not JSON") from exc
+    except json.JSONDecodeError as exc:
+        raise ActionRejected(f"action output is not JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ActionRejected("action output is not bounded JSON") from exc
     if not isinstance(value, dict):
-        raise ActionError("action output must be one JSON object")
+        raise ActionRejected("action output must be one JSON object")
     try:
         envelope = ActionEnvelope.model_validate(value)
     except ValidationError as exc:
-        raise ActionError("action envelope is invalid") from exc
+        raise ActionRejected(f"action envelope is invalid: {validation_detail(exc)}") from exc
     schema = _SCHEMAS.get(envelope.kind)
     if schema is None:
-        raise ActionError(f"unsupported engineering action: {envelope.kind}")
+        raise ActionRejected("unsupported engineering action kind")
+    if by_task and envelope.kind == "consolidate_deliverables" and not (
+            {"accepted_submission_ids", "accepted_decision_ids"} & envelope.payload.keys()):
+        schema = ConsolidateByTaskPayload
     try:
         schema.model_validate(envelope.payload)
     except ValidationError as exc:
-        raise ActionError(f"invalid payload for {envelope.kind}") from exc
+        raise ActionRejected(f"invalid payload for {envelope.kind}: {validation_detail(exc)}") from exc
     return envelope
 
 
@@ -263,16 +280,24 @@ class EngineeringActionProcessor:
         except IntegrationPrecheckError as exc:
             raise ActionError(str(exc)) from exc
 
-    def apply(self, activation_id: str, text: str) -> dict[str, Any]:
+    def apply(self, activation_id: str, text: str, *, action_kind=None, bindings=None,
+              accepted_deliverables=None) -> dict[str, Any]:
+        envelope = ActionEnvelope(kind="invalid", payload={})
         try:
-            envelope = parse_action(text)
-        except ActionError as exc:
+            envelope = parse_action(text, by_task=action_kind == "consolidate_deliverables")
+            return self._apply(activation_id, envelope, text, action_kind, bindings, accepted_deliverables)
+        except (ActionError, ValidationError) as exc:
             activation, principal = self._activation(activation_id)
             action_id = f"{activation_id}:0"
+            error = validation_detail(exc) if isinstance(exc, ValidationError) else str(exc)
             if self._receipt(action_id) is None:
                 self._record(activation, principal, action_id,
-                             ActionEnvelope(kind="invalid", payload={}), "rejected", error=str(exc))
+                             envelope, "rejected", error=error[:1000])
+            if isinstance(exc, ValidationError):
+                raise ActionRejected(error) from exc
             raise
+
+    def _apply(self, activation_id, envelope, text, action_kind, bindings, accepted_deliverables):
         action_id = f"{activation_id}:0"
         activation = self.service.live.ledger.get_activation(activation_id)
         principal = self.organization._principals.get(activation.principal_id)
@@ -302,12 +327,17 @@ class EngineeringActionProcessor:
         activation, principal = self._activation(activation_id)
         if envelope.kind not in ROLE_ACTIONS.get(activation.role, frozenset()):
             raise ActionError("role is not authorized for this action")
+        if action_kind is not None and envelope.kind != action_kind:
+            raise ActionRejected(f"expected action kind {action_kind or 'reply (no mutation)'}")
         payload = dict(envelope.payload)
+        for key, value in (bindings or {}).items():
+            if payload.get(key) != value:
+                raise ActionRejected(f"{key} does not match the authoritative action binding")
         project_id = activation.project_id
         request_id = action_id
         expected = activation.expected_responsibility_revision
         if activation.responsibility_id and payload.get("responsibility_id") not in {None, activation.responsibility_id}:
-            raise ActionError("payload responsibility does not match activation")
+            raise ActionRejected("payload responsibility does not match activation")
         payload.pop("responsibility_id", None)
         guard = None
         if envelope.kind == "submit_deliverable":
@@ -338,9 +368,27 @@ class EngineeringActionProcessor:
                                            expected_revision=expected, submission_id=typed.submission_id,
                                            verdict=typed.verdict, feedback=typed.feedback)
         elif envelope.kind == "consolidate_deliverables":
-            typed = ConsolidatePayload.model_validate(envelope.payload)
+            if accepted_deliverables is not None or "accepted_submission_ids" not in payload:
+                item = self.organization._responsibility(project_id, activation.responsibility_id)
+                accepted, _ = self.organization._accepted_projection(project_id, item.milestone_id)
+                if accepted_deliverables is not None and {
+                        (entry.submission.task_id, entry.submission.submission_id, entry.decision.responsibility_id)
+                        for entry in accepted} != {
+                        (entry["task_id"], entry["submission_id"], entry["review_responsibility_id"])
+                        for entry in accepted_deliverables}:
+                    raise ActionError("accepted deliverables changed since this decision was dispatched")
+            if "accepted_submission_ids" not in payload:
+                by_task = {entry.submission.task_id: entry.submission.submission_id for entry in accepted}
+                if len(by_task) != len(accepted):
+                    raise ActionRejected("accepted task mapping is ambiguous")
+                try:
+                    coverage = {label: [by_task[ref] for ref in refs] for label, refs in payload["scope_coverage"].items()}
+                except KeyError as exc:
+                    raise ActionRejected("scope_coverage must use exact task_id values from accepted_deliverables") from exc
+                payload.update(scope_coverage=coverage, accepted_submission_ids=list(by_task.values()),
+                               accepted_decision_ids=[entry.decision.submission_id for entry in accepted])
             params = org.ConsolidateDeliverables(project_id=project_id, request_id=request_id, responsibility_id=activation.responsibility_id,
-                                                 expected_revision=expected, **typed.model_dump(exclude={"responsibility_id"}))
+                                                  expected_revision=expected, **payload)
         elif envelope.kind == "review_consolidation":
             typed = PackageReviewPayload.model_validate(envelope.payload)
             params = org.ReviewConsolidation(project_id=project_id, request_id=request_id, responsibility_id=activation.responsibility_id,
@@ -351,6 +399,13 @@ class EngineeringActionProcessor:
         try:
             kwargs = {"secure_guard": guard} if guard is not None else {}
             result = getattr(self.organization, envelope.kind)(principal, params, **kwargs)
+        except org.OrganizationConflict as exc:
+            if envelope.kind == "consolidate_deliverables" and str(exc).startswith((
+                    "accepted submission", "accepted decision", "scope coverage", "consolidation scope",
+                    "required deliverable scope")):
+                raise ActionRejected(str(exc)) from exc
+            self._record(activation, principal, action_id, envelope, "rejected", error=str(exc)[:1000])
+            raise ActionError(str(exc)) from exc
         except Exception as exc:
             self._record(activation, principal, action_id, envelope, "rejected", error=str(exc)[:1000])
             raise ActionError(str(exc)) from exc

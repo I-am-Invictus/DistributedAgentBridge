@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent_bridge import organization as org
+from agent_bridge.adapters.v2_opencode import ExecutionObservation, ExecutionState
 from agent_bridge.organization_activation import ActivationLedger
+from agent_bridge.organization_live import ActivationCoordinator
 from agent_bridge.organization_live_prompt import build_isolated_instruction
 from agent_bridge.models import Project
 from agent_bridge.runtime.identity import EngineeringPrincipal
@@ -150,11 +152,45 @@ def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning)
     item = ack(runtime, "manager", next_item)
     rules, data = render(runtime, "manager", {"responsibility_record": item}, item["responsibility_id"])
     assert "Exact next action: consolidate_deliverables" in rules
-    assert data["action_bindings"]["accepted_submission_ids"] == [sid]
-    assert data["action_bindings"]["accepted_decision_ids"] == [sid]
-    package = organization.consolidate_deliverables(principals["manager"], org.ConsolidateDeliverables(
-        project_id="p", request_id="package", expected_revision=2, scope_coverage={"Both changes": [sid]},
-        **data["action_bindings"]))
+    [accepted] = data["accepted_deliverables"]
+    assert accepted["review_decision_key"] == accepted["submission_id"] == sid
+    assert accepted["review_responsibility_id"] == review_id != sid
+    assert "proposed_verification is an array of plain strings" in rules
+    prompt = rules + "\nContext (JSON):\n" + json.dumps(data)
+    service.live = live = ActivationCoordinator(service)
+    configured = SimpleNamespace(endpoint_key="systemd-s1-opencode-a", model="local-model")
+    service.secure_execution = SimpleNamespace(roles={"manager": configured})
+    started = []
+
+    def launch(activation, binding, text):
+        started.append((activation, text))
+        live.ledger.mark_sending(activation.activation_id, session_id=activation.activation_id)
+
+    live._launch_isolated = launch
+    first = live.ledger.claim(project_id="p", slot_kind="manager_turn", origin_id=item["responsibility_id"],
+        origin_revision=2, principal_id="manager", role="engineering_manager", context_digest="c" * 64,
+        endpoint_key=configured.endpoint_key, model=configured.model, responsibility_id=item["responsibility_id"],
+        expected_responsibility_revision=2)
+    launch(first, {}, prompt)
+    legacy = {**data["action_bindings"], "accepted_submission_ids": [sid], "accepted_decision_ids": [review_id],
+              "scope_coverage": {"Both changes": [sid]}}
+    valid = {**data["action_bindings"], "scope_coverage": {"Both changes": [accepted["task_id"]]},
+             "proposed_verification": ["Check exact output"]}
+    for index, payload in enumerate((legacy, {**valid, "proposed_verification": {"steps": ["check"]}}, valid)):
+        activation, instruction = started[index]
+        live.process_execution_result(activation.activation_id, ExecutionObservation(ExecutionState.SUCCEEDED,
+            activation.activation_id, result=json.dumps({"version": 1, "kind": "consolidate_deliverables", "payload": payload})),
+            decision_prompt=instruction)
+    assert len(started) == 3
+    assert "accepted decision set is stale or foreign" in started[1][1]
+    assert "proposed_verification: Input should be a valid list" in started[2][1]
+    assert "Correction attempt 1/2" not in started[2][1]
+    receipts = service.store.connection.execute("SELECT status, result FROM v2_action_receipts ORDER BY rowid").fetchall()
+    assert [row[0] for row in receipts] == ["rejected", "rejected", "applied"]
+    assert service.store.connection.execute("SELECT count(*) FROM deliverable_submissions").fetchone()[0] == 1
+    assert service.store.connection.execute("SELECT count(*) FROM consolidated_packages").fetchone()[0] == 1
+    package = json.loads(receipts[-1][1])
+    assert package["package"]["scope_coverage"] == {"Both changes": [sid]}
     handoff = ack(runtime, "chief", package["handoff"])
     rules, data = render(runtime, "chief", {"responsibility_record": handoff}, handoff["responsibility_id"])
     assert "Exact next action: review_consolidation" in rules
@@ -186,3 +222,46 @@ def test_chief_history_is_bounded_and_not_treated_as_current_instruction(runtime
 def test_oversize_instruction_fails_instead_of_truncating_current_request(runtime):
     with pytest.raises(ValueError, match="prompt budget"):
         render(runtime, "chief", "a" * 12_000)
+
+
+@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.asyncio
+async def test_malformed_chief_output_is_preserved_and_correction_is_bounded(runtime, recover):
+    from agent_bridge.runtime.protocol import V2ActivationListParams, _op_v2_activation_list
+
+    service, principals = runtime
+    live = service.live = ActivationCoordinator(service)
+    config = SimpleNamespace(endpoint_key="systemd-s1-opencode-a", model="local-model")
+    service.secure_execution = SimpleNamespace(roles={"chief": config})
+    attempts = []
+
+    def launch(activation, binding, prompt):
+        attempts.append((activation, prompt))
+        return live.ledger.mark_sending(activation.activation_id, session_id=activation.activation_id)
+
+    live._launch_isolated = launch
+    await live.start_chief_turn(principals["chief"], project_id="p", request_id="objective",
+                                instruction="Create a milestone for the test suite.")
+    valid = '{"version":1,"kind":"create_milestone","payload":{"title":"Tests","objective":"Run tests","scope":["tests"]}}'
+    malformed = valid[:-1]
+    owner = EngineeringPrincipal("owner", "product_owner", frozenset({"p"}))
+
+    async def records():
+        result = await _op_v2_activation_list(service, V2ActivationListParams(project_id="p"), owner)
+        return {record["activation_id"]: record for record in result.activations}
+
+    for index, output in enumerate([malformed, valid] if recover else [malformed] * 3):
+        turn, prompt = attempts[index]
+        live.process_execution_result(turn.activation_id, ExecutionObservation(ExecutionState.SUCCEEDED,
+            turn.activation_id, result=output), decision_prompt=prompt)
+        if index == 0:
+            first = (await records())[turn.activation_id]
+            assert first["action_receipt"]["status"] == "rejected"
+            assert first["action_correction"] == {"state": "correcting", "attempt": 1, "limit": 2}
+            assert json.loads(first["outcome"])["result"] == malformed
+            assert "not JSON at line 1" in attempts[1][1]
+            assert "Action schema:" in attempts[1][1]
+    root = (await records())[attempts[0][0].activation_id]
+    assert root["action_correction"]["state"] == ("successful" if recover else "exhausted")
+    assert len(attempts) == (2 if recover else 3)
+    assert service.store.connection.execute("SELECT count(*) FROM milestones").fetchone()[0] == int(recover)

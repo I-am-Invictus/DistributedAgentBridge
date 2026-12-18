@@ -86,6 +86,22 @@ async def runtime(tmp_path):
             await daemon.stop()
 
 
+@pytest.mark.asyncio
+async def test_runtime_service_can_prepare_delivery_for_opted_in_project_before_first_milestone(runtime):
+    start, call, _, _ = runtime
+    daemon = await start()
+    params = {"target_branch": TARGET, "verification_command": "/usr/bin/python3 -B -m unittest discover -s tests"}
+    await call(daemon, "operator", "v2_configure_integration", 409, request_id="no-v2-opt-in", **params)
+    daemon.service.task_store.update_project_metadata("p", {"activation_enabled": True})
+    await call(daemon, "owner", "v2_configure_integration", 403, request_id="no-runtime-authority", **params)
+    await call(daemon, "operator", "v2_configure_integration", 400, request_id="missing-ref",
+               **(params | {"target_branch": "refs/heads/missing"}))
+    result = await call(daemon, "operator", "v2_configure_integration", request_id="trusted-config", **params)
+    assert result["metadata"]["integration_target_branch"] == TARGET
+    assert result["metadata"]["verification_command"] == params["verification_command"]
+    assert not daemon.service.store.connection.execute("SELECT 1 FROM milestones").fetchone()
+
+
 def assignment(worker):
     return {"worker_id": worker, "title": f"Change {worker}.txt", "spec": "Create the bounded fixture",
             "acceptance_criteria": ["fixture has one line"], "authorized_files": [f"{worker}.txt"]}

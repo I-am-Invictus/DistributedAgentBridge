@@ -36,3 +36,41 @@ The trial-local S1 gateway requests JSON-object output and disables thinking for
 | 13 | Budget controls unchanged; S1 request output remains bounded at 4,096 tokens. |
 | 14 | Preserved: no model escalation was introduced. |
 | 15 | Implemented and verified at the tested seams: strict validation, browser regressions and the disposable real-runtime evidence described above. |
+
+## Bounded decision correction
+
+Confined Chief and Manager turns now use a compact typed action schema, an example, and the records bound to the decision. The trial-local gateway still requests JSON-object constrained decoding. The full action schema and authority checks are enforced by the runtime; the gateway's JSON mode is not full schema-constrained decoding. The Worker tool path and model routes are unchanged.
+
+Manager consolidation can map required scope labels to exact accepted task IDs. The runtime resolves them to the accepted submission and decision records in the bound milestone, checks the resolved records still match the dispatched snapshot, and invokes the same consolidation command. A deliverable review decision is keyed by its submission ID in this ledger; that key is not the review responsibility ID or Chief package decision ID. `proposed_verification` is descriptive `list[str]` data only and does not set the execution command.
+
+For a correctable rejection, a new isolated activation uses the same role, principal, model, project, responsibility revision, and original decision snapshot. Each chain is limited by its origin key to two correction activations. Each validation receipt and completed response is retained separately. Successful actions, failed or ambiguous model executions, and authorization/fencing conflicts do not trigger more inference. Existing terminal receipts are not replayed at startup; a correction interrupted by restart needs operator inspection. No schema migration is required.
+
+### EngineeringSandbox delivery approval
+
+The intact delivery branch for project `proj-e8a012a51c89` is `refs/heads/delivery` at `b8b0ecd`, separate from the checked-out `sandbox` branch. Its tree currently contains only `README.md`. For a standard-library Python application with tests under `tests/`, the proposed operator-owned command is:
+
+```sh
+/usr/bin/python3 -B -c 'import sys, unittest; suite = unittest.defaultTestLoader.discover("tests"); sys.exit(not (suite.countTestCases() and unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()))'
+```
+
+The S1 verifier executes an argv rather than a shell command and bounds the verifier unit to 20 seconds. The command fails without a discoverable, nonempty passing test suite. The first independently landable Python change must include its tests, because verification runs before each landing as well as against the final tip. This command is proposed, not applied or verified against an existing application. Once the Product Owner explicitly approves the target and policy, the existing runtime-service `v2_configure_integration` operation can bind the branch and command before a first milestone; only then opt in to autonomous integration through the operator control. Do not submit the historical objective as part of setup. Manual acceptance of exact evidence remains mandatory.
+
+### Cost-first check for bounded correction
+
+| Principle | Disposition and evidence |
+| --- | --- |
+| 1 | Preserved: reference resolution, receipts, scheduling and dashboard projection are deterministic. |
+| 2 | Implemented on the confined local routes (`organization_live.py`; disposable S1 browser harness). |
+| 3 | External authorization and budgeting unchanged; no external invocation. |
+| 4 | Correction uses existing local bindings and does not require external credentials. |
+| 5 | No automatic paid fallback. |
+| 6 | Correction is driven by a completed output rejection, not a poll. |
+| 7 | Existing handoff batching unchanged; related validation errors can be included in one correction. |
+| 8 | Reuses one bounded decision snapshot, without copying a worker transcript or previous model output into the prompt. |
+| 9 | The activation origin key and existing command checks prevent duplicate sends and mutations; exhaustion has no automatic follow-up. |
+| 10 | Role binding and model configuration remain server-owned and provider-specific transport is unchanged. |
+| 11 | Lowest-cost model selection was not added; no change of route/model during correction. |
+| 12 | Attempt count, receipts, activation timing and verified delivery evidence are durable; no new spend or token measurement. |
+| 13 | Existing output and runtime bounds retained; two correction turns at most. |
+| 14 | No escalation to a different model on rejection or slowness. |
+| 15 | Typed validation and acceptance fencing remain in place; deterministic cases exercised in `test_organization_live_prompt.py`, `test_v2_agent_actions.py`, and `test_organization_workflow.py`. |

@@ -1818,6 +1818,50 @@ restart the runtime.
   prompts under-count (Checkpoint C §C.5).
 - GPU utilization is not reliably reportable on this integrated-GPU platform
   (Checkpoint C §C.5); inference endpoint counters are the activity evidence.
+
+## Production Database-Path Correction (2026-12-15)
+
+The first isolated-worktree activation incorrectly relied on the runtime's
+relative default `data/agent_bridge.db`. It initialized an empty schema-v4
+database under the deployment worktree. The original production database was
+not overwritten or migrated and remains at:
+
+```
+/home/nmc220/code/DistributedAgentBridge/data/agent_bridge.db
+```
+
+The runtime unit now passes that path explicitly, independent of its working
+directory:
+
+```
+ExecStart=/home/nmc220/code/DistributedAgentBridge-deploy-e057/scripts/run-runtime.sh --db /home/nmc220/code/DistributedAgentBridge/data/agent_bridge.db
+```
+
+The deployed runtime code remains `05da0cd224510d099b13370d34af33726b78900d`.
+The empty deployment database is preserved as forensic evidence.
+
+Fresh correction backups:
+
+- `/home/nmc220/.local/share/agent-bridge/backups/runtime-db-correction-20261215-165222/production-database.sqlite3`
+- `/home/nmc220/.local/share/agent-bridge/backups/runtime-db-correction-20261215-165222/empty-deployment-database.sqlite3`
+- `/home/nmc220/.local/share/agent-bridge/backups/runtime-db-correction-20261215-165222/runtime.service.before`
+
+Before restart, the production database passed `PRAGMA integrity_check`, was
+schema v4, and contained 2 projects, 6 tasks, 17 jobs, 266 events, 2
+integrations, 4 manager batches, and 4 manager decisions. Runtime startup
+reported `reconciled=0`, `recovered=0`, `dispatched=0`, and
+`tasks_repaired=0`. The manager dispatcher and integration loop initialized
+without retrying preserved ForgeCAD assignments or dispatching READY tasks.
+
+The deployment validation command is:
+
+```
+.venv/bin/python scripts/verify_production_deployment.py --db /home/nmc220/code/DistributedAgentBridge/data/agent_bridge.db --unit /home/nmc220/.config/systemd/user/agent-bridge-runtime.service --runtime-repo /home/nmc220/code/DistributedAgentBridge-deploy-e057 --dashboard-repo /home/nmc220/code/DistributedAgentBridge-dashboard --runtime-revision 05da0cd224510d099b13370d34af33726b78900d --dashboard-revision e0574105880f5627eb1435ec7d3e41cd42ab146a --asset-fingerprint m20c-m20d-m24a-2
+```
+
+It fails closed on a missing explicit database path, missing or empty
+historical records, integrity or schema mismatch, revision mismatch, and
+stale dashboard asset fingerprints.
 - Full crash recovery and autonomous integration validation remain ahead
   (Phase 4F.4+); DD-2 fail-closed verification enforcement is implemented,
   regression-tested, and **activated in production** (2026-12-14, PID
