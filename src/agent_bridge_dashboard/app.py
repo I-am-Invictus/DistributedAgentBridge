@@ -43,8 +43,9 @@ READ_ONLY_OPS = frozenset({
     "v2_activation_list", "v2_activation_status", "v2_execution_roles", "v2_visible_projects",
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
+                           "project_update_metadata", "project_provision",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
-                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
+                           "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
