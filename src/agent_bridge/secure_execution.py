@@ -194,7 +194,7 @@ class SecureExecution:
             return True  # _start followed by the marker check cannot launch
         return self._stop_unit(kind, identity)
 
-    def _invoke(self, verb, identity, payload, limit):
+    def _invoke(self, verb, identity, payload, limit, *, timeout=None):
         kind = "verify" if verb == "verify" else "worker"
         with tempfile.TemporaryFile() as source:
             source.write(canonical(payload))
@@ -208,7 +208,7 @@ class SecureExecution:
             except OSError:
                 return None, b"", b"", "unavailable"
             output = {"stdout": bytearray(), "stderr": bytearray()}
-            deadline = time.monotonic() + (190 if verb == "opencode" else 24)
+            deadline = time.monotonic() + (timeout if timeout is not None else (190 if verb == "opencode" else 24))
             cancelled = self.root / f'{kind}-{identity}' / 'cancelled'
             failure = "unresolved"
             try:
@@ -307,7 +307,10 @@ class SecureExecution:
             raise IntegrationPrecheckError("worker execution outcome is unresolved", "infrastructure")
         if (directory / 'cancelled').exists():
             raise IsolatedTurnCancelled('isolated execution was fenced before launch')
-        code, out, err, failure = self._invoke(verb, identity, payload, 24000 if configured else 6000)
+        code, out, err, failure = self._invoke(
+            verb, identity, payload, 24000 if configured else 6000,
+            timeout=590 if verb == "opencode" and role == "worker" else None,
+        )
         if code != 0 or failure or (directory / "cancelled").exists():
             self._save(directory, "failure.json", canonical({"exit_code": code, "failure": failure,
                    "stderr": err.decode(errors="replace")}))

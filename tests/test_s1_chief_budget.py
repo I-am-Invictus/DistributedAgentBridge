@@ -14,6 +14,7 @@ def test_gateway_can_disable_thinking_without_increasing_token_limit():
     body = {'model': 'local', 'messages': [{'role': 'user', 'content': 'test'}], 'max_tokens': 8192}
     encoded = json.dumps(body).encode()
     regular = json.loads(gateway['chat_body'](encoded, {'local'}))
+    assert regular['max_tokens'] == 8192
     assert 'chat_template_kwargs' not in regular
     direct = json.loads(gateway['chat_body'](encoded, {'local'}, no_thinking=True))
     assert direct['max_tokens'] == 4096

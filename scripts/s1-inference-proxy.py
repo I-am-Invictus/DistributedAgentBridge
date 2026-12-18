@@ -14,7 +14,8 @@ import sys
 PATH = "/v1/chat/completions"
 MAX_BODY = 2 * 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
-MAX_TOKENS = 4096
+DECISION_MAX_TOKENS = 4096
+WORKER_MAX_TOKENS = 16384
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 CHAT_FIELDS = {
     "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
@@ -65,12 +66,13 @@ def chat_body(raw, models, *, no_thinking=False):
     limits = {key for key in ("max_tokens", "max_completion_tokens") if key in data}
     if len(limits) > 1:
         raise ValueError("ambiguous token limit")
+    max_tokens = DECISION_MAX_TOKENS if no_thinking else WORKER_MAX_TOKENS
     if not limits:
-        data["max_tokens"] = MAX_TOKENS
+        data["max_tokens"] = max_tokens
     for key in limits:
         if type(data[key]) is not int or data[key] < 1:
             raise ValueError("invalid token limit")
-        data[key] = min(data[key], MAX_TOKENS)
+        data[key] = min(data[key], max_tokens)
     if no_thinking:
         data["chat_template_kwargs"] = {"enable_thinking": False}
         # Decision-only turns (including Chief replies) use one JSON envelope.
@@ -84,7 +86,7 @@ class ChatHandler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         # No request can pin a child indefinitely by sending occasional bytes.
-        signal.alarm(120)
+        signal.alarm(600)
         self.connection.settimeout(30)
 
     def log_message(self, *args):
@@ -111,7 +113,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_error(400, "unsupported chat request or model")
             return
 
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=110)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=560)
         try:
             try:
                 conn.request("POST", PATH, body=body, headers={"Content-Type": "application/json"})

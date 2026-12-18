@@ -49,7 +49,7 @@ def main():
         properties.update({
             "RestrictAddressFamilies": "AF_UNIX AF_INET",
             "IPAddressDeny": "any", "IPAddressAllow": "127.0.0.1/32",
-            "MemoryMax": "1G", "TasksMax": "96", "RuntimeMaxSec": "180s",
+            "MemoryMax": "1G", "TasksMax": "96", "RuntimeMaxSec": "600s",
             "LimitCORE": "0", "LimitNOFILE": "256",
             "BindReadOnlyPaths": "/usr/bin /usr/lib /opt/dab-s1/opencode:/opencode "
                                  f"/run/dab-s1-inference/{route}.sock:/inference.sock",

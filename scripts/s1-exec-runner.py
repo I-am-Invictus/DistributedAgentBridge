@@ -99,7 +99,8 @@ def run_opencode(data, repo, env):
             "provider": {"dab-local": {
                 "npm": "@ai-sdk/openai-compatible", "name": "S1 local inference",
                 "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "local"},
-                "models": {model: {"name": model, "limit": {"context": 32768, "output": 4096},
+                "models": {model: {"name": model, "limit": {"context": 32768,
+                                    "output": 16384 if worker else 4096},
                                    "tool_call": worker, "attachment": False}},
             }},
             # OpenCode prepends a step-limit reminder on the last allowed step.
@@ -143,10 +144,10 @@ os.execve(program, [program, '--connections-max=4', sys.argv[2]],
                         [OPENCODE, "run", "--pure", "--format", "json", "--title", "S1 execution",
                          "--model", f"dab-local/{model}", "--agent", f"dab-{role}", "--dir", str(repo or work)],
                         cwd=work, env=env, input=data["instruction"].encode(), stdout=events,
-                        stderr=subprocess.DEVNULL, check=True, timeout=175,
+                        stderr=subprocess.DEVNULL, check=True, timeout=590 if worker else 175,
                     )
                     events.seek(0)
-                    return final_text(events, max_chars=12000 if not worker else 6000)
+                    return final_text(events, max_chars=24000 if worker else 12000)
             finally:
                 if proxy.poll() is None:
                     proxy.kill()
