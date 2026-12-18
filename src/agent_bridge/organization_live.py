@@ -303,7 +303,7 @@ class ActivationCoordinator:
             output = result.get("stdout", "") + result.get("stderr", "")
             failure_lines = list(dict.fromkeys(line for line in output.splitlines()
                 if line.startswith(("AssertionError:", "AttributeError:", "ImportError:", "ModuleNotFoundError:",
-                                    "ConfigError:", "OSError:", "FAILED", "Ran "))))
+                                    "ConfigError:", "OSError:", "FAILED", "Ran ")) or ".ConfigError:" in line))
             return {key: result.get(key) for key in ("status", "exit_code", "execution_id", "failure")} | {
                 "command": command, "candidates": commits, "tested_revision": tip,
                 "all_assignments_submitted": len(candidates) == len(rows),
