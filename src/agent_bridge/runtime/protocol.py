@@ -445,6 +445,15 @@ class V2ActivationRetryParams(_StrictParams):
     activation_id: str = Field(min_length=1)
 
 
+class V2ActivationReconcileParams(_StrictParams):
+    activation_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1, max_length=128)
+    authorization: str = Field(min_length=1, max_length=64)
+    expected_status: str = Field(min_length=1, max_length=32)
+    responsibility_id: Optional[str] = None
+    expected_responsibility_revision: Optional[int] = Field(default=None, ge=0)
+
+
 class V2ActivationListParams(_StrictParams):
     project_id: Optional[str] = None
     principal_id: Optional[str] = None
@@ -459,6 +468,7 @@ class V2ActivationListResponse(BaseModel):
 
 class V2ActivationResponse(BaseModel):
     activation: dict[str, Any] = Field(default_factory=dict)
+    reconciliation: Optional[dict[str, Any]] = None
 
 
 class V2ActivationStopParams(_StrictParams):
@@ -834,6 +844,19 @@ async def _op_v2_activation_retry(service: Any, params: V2ActivationRetryParams,
     return V2ActivationResponse(activation=result.model_dump(mode="json"))
 
 
+async def _op_v2_activation_reconcile(service: Any, params: V2ActivationReconcileParams, principal: Any) -> V2ActivationResponse:
+    activation = service.live.status(params.activation_id)
+    from .identity import authorize
+    authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
+    result, reconciliation = await service.live.reconcile_ambiguous(
+        principal, params.activation_id, request_id=params.request_id,
+        authorization=params.authorization, expected_status=params.expected_status,
+        responsibility_id=params.responsibility_id,
+        expected_responsibility_revision=params.expected_responsibility_revision,
+    )
+    return V2ActivationResponse(activation=result.model_dump(mode="json"), reconciliation=reconciliation)
+
+
 async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, principal: Any) -> V2ActivationListResponse:
     from .identity import authorize
     if params.project_id is not None:
@@ -874,6 +897,17 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
             corrections[row["origin_id"]] = row
         for record in records:
             record["action_receipt"] = receipts.get(record["activation_id"])
+            reconciliation = service.store.connection.execute(
+                "SELECT reconciliation_id, request_id, operator_id, expected_status, "
+                "checks, evidence_digest, status, outcome, created_at, updated_at "
+                "FROM v2_activation_reconciliations WHERE activation_id = ? "
+                "ORDER BY created_at DESC LIMIT 1", (record["activation_id"],)
+            ).fetchone()
+            if reconciliation is not None:
+                record["reconciliation"] = {
+                    key: (json.loads(reconciliation[key]) if key == "checks" else reconciliation[key])
+                    for key in reconciliation.keys()
+                }
             if attempt := corrections.get(CORRECTION_ORIGIN + record["activation_id"]):
                 number, execution, action = attempt["origin_revision"], attempt["status"], attempt["action_status"]
             elif record["origin_id"].startswith(CORRECTION_ORIGIN) and 1 <= record["origin_revision"] <= CORRECTION_LIMIT:
@@ -1141,6 +1175,7 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     OperationSpec("v2_start_chief_turn", V2StartChiefTurnParams, V2ActivationResponse, _op_v2_start_chief_turn, principal_bound=True),
     OperationSpec("v2_activation_status", V2ActivationStatusParams, V2ActivationResponse, _op_v2_activation_status, principal_bound=True),
     OperationSpec("v2_activation_retry", V2ActivationRetryParams, V2ActivationResponse, _op_v2_activation_retry, principal_bound=True),
+    OperationSpec("v2_activation_reconcile", V2ActivationReconcileParams, V2ActivationResponse, _op_v2_activation_reconcile, principal_bound=True),
     OperationSpec("v2_activation_list", V2ActivationListParams, V2ActivationListResponse, _op_v2_activation_list, principal_bound=True),
     OperationSpec('v2_execution_roles', V2ExecutionRolesParams, V2ExecutionRolesResponse, _op_v2_execution_roles, principal_bound=True),
     OperationSpec('v2_visible_projects', ProjectListParams, ProjectListResponse, _op_v2_visible_projects, principal_bound=True),

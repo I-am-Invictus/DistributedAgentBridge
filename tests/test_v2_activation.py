@@ -1121,3 +1121,64 @@ def test_reconciliation_requires_lease(tmp_path):
         assert ledger.get_activation(activation.activation_id).status == STATUS_CLAIMED
     finally:
         store.close()
+
+
+def test_operator_reconciliation_requires_complete_evidence_and_is_idempotent(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"), responsibility_owner="worker-1",
+                          responsibility_role="worker")
+    try:
+        ledger = _ledger(store)
+        activation = _claim(ledger, principal_id="worker-1", role="worker",
+                             slot_kind=SLOT_KIND_WORKER_TURN)
+        ledger.mark_sending(activation.activation_id, session_id="session-b")
+        ledger.mark_ambiguous(activation.activation_id, outcome="timeout")
+        checks = {name: True for name in (
+            "execution_terminated", "no_action_receipt", "no_submission",
+            "no_candidate", "no_transfer", "no_integration_intent",
+            "no_committed_action")}
+        with pytest.raises(ActivationConflict, match="stale"):
+            ledger.reconcile_ambiguous(
+                activation.activation_id, request_id="reconcile-1", operator_id="po",
+                expected_status=STATUS_SENDING, expected_responsibility_id="resp-1",
+                expected_responsibility_revision=1, checks=checks, evidence_digest="e1",
+            )
+        retired, record = ledger.reconcile_ambiguous(
+            activation.activation_id, request_id="reconcile-1", operator_id="po",
+            expected_status=STATUS_AMBIGUOUS, expected_responsibility_id="resp-1",
+            expected_responsibility_revision=1, checks=checks, evidence_digest="e1",
+        )
+        assert retired.status == STATUS_STOPPED
+        assert record["status"] == "applied"
+        replay, replay_record = ledger.reconcile_ambiguous(
+            activation.activation_id, request_id="reconcile-1", operator_id="po",
+            expected_status=STATUS_AMBIGUOUS, expected_responsibility_id="resp-1",
+            expected_responsibility_revision=1, checks=checks, evidence_digest="e1",
+        )
+        assert replay.status == STATUS_STOPPED
+        assert replay_record["reconciliation_id"] == record["reconciliation_id"]
+    finally:
+        store.close()
+
+
+def test_operator_reconciliation_rejects_failed_checks_without_releasing_slot(tmp_path):
+    store = _seeded_store(str(tmp_path / "jobs.db"), responsibility_owner="worker-1",
+                          responsibility_role="worker")
+    try:
+        ledger = _ledger(store)
+        activation = _claim(ledger, principal_id="worker-1", role="worker",
+                             slot_kind=SLOT_KIND_WORKER_TURN)
+        ledger.mark_ambiguous(activation.activation_id, outcome="timeout")
+        checks = {name: True for name in (
+            "execution_terminated", "no_action_receipt", "no_submission",
+            "no_candidate", "no_transfer", "no_integration_intent",
+            "no_committed_action")}
+        checks["execution_terminated"] = False
+        result, record = ledger.reconcile_ambiguous(
+            activation.activation_id, request_id="reconcile-active", operator_id="po",
+            expected_status=STATUS_AMBIGUOUS, expected_responsibility_id="resp-1",
+            expected_responsibility_revision=1, checks=checks, evidence_digest="e2",
+        )
+        assert result.status == STATUS_AMBIGUOUS
+        assert record["status"] == "rejected"
+    finally:
+        store.close()

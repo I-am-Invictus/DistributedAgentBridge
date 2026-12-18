@@ -600,7 +600,7 @@ def test_fresh_database_has_v15_action_receipt_table(tmp_path):
     with the full column set and the atomic duplicate-claim index."""
     store = JobStore(tmp_path / "jobs.db")
     try:
-        assert store.schema_version == SCHEMA_VERSION == 16
+        assert store.schema_version == SCHEMA_VERSION == 17
         cols = {row[1] for row in store.connection.execute("PRAGMA table_info(v2_activations)")}
         assert _V14_ACTIVATION_COLUMNS <= cols
         indexes = {
@@ -655,7 +655,7 @@ def test_v13_database_migrates_with_live_rows(tmp_path):
 
     store = JobStore(db_path)
     try:
-        assert store.schema_version == SCHEMA_VERSION == 16
+        assert store.schema_version == SCHEMA_VERSION == 17
         tables = {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "v2_activations" in tables
         # The pre-existing v13 row survived.

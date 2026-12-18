@@ -15,6 +15,7 @@ import tempfile
 
 OPENCODE = "/opencode"
 INFERENCE_SOCKET = "/inference.sock"
+WORKER_EXECUTION_SECONDS = 1200
 MAX_PAYLOAD = 24 * 1024 * 1024
 MAX_PACK = 16 * 1024 * 1024
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
@@ -144,7 +145,8 @@ os.execve(program, [program, '--connections-max=4', sys.argv[2]],
                         [OPENCODE, "run", "--pure", "--format", "json", "--title", "S1 execution",
                          "--model", f"dab-local/{model}", "--agent", f"dab-{role}", "--dir", str(repo or work)],
                         cwd=work, env=env, input=data["instruction"].encode(), stdout=events,
-                        stderr=subprocess.DEVNULL, check=True, timeout=590 if worker else 175,
+                         stderr=subprocess.DEVNULL, check=True,
+                         timeout=WORKER_EXECUTION_SECONDS if worker else 175,
                     )
                     events.seek(0)
                     return final_text(events, max_chars=24000 if worker else 12000)

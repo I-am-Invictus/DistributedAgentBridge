@@ -103,7 +103,7 @@ def test_registry_mirrors_mcp_tool_surface():
             "v2_communication_list", "v2_role_context", "v2_project_projection",
              "v2_configure_integration", "v2_request_integration", "v2_run_integration", "v2_integration_status",
         "v2_start_chief_turn", "v2_activation_status", "v2_activation_list",
-         "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled", "v2_execution_roles", "v2_visible_projects",
+         "v2_stop_activation", "v2_activation_retry", "v2_activation_reconcile", "v2_set_activation_enabled", "v2_execution_roles", "v2_visible_projects",
     }
     assert PROTOCOL_VERSION == 1
     assert RUNTIME_NAME == "agent-bridge-runtime"

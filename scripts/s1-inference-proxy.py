@@ -16,6 +16,7 @@ MAX_BODY = 2 * 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 DECISION_MAX_TOKENS = 4096
 WORKER_MAX_TOKENS = 16384
+WORKER_REQUEST_TIMEOUT_SECONDS = 1250
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 CHAT_FIELDS = {
     "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
@@ -113,7 +114,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_error(400, "unsupported chat request or model")
             return
 
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=560)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port,
+                                          timeout=WORKER_REQUEST_TIMEOUT_SECONDS)
         try:
             try:
                 conn.request("POST", PATH, body=body, headers={"Content-Type": "application/json"})

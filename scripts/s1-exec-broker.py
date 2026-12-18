@@ -7,13 +7,15 @@ import sys
 
 
 ROOT = "/opt/dab-s1/root"
+WORKER_EXECUTION_SECONDS = 1200
+WORKER_CLEANUP_SECONDS = 120
 
 
 def main():
     if os.geteuid() != 0 or len(sys.argv) < 3:
         return 2
     verb, identity, *extra = sys.argv[1:]
-    if verb not in {"worker", "export", "verify", "stop-worker", "stop-verify", "opencode"}:
+    if verb not in {"worker", "export", "verify", "stop-worker", "stop-verify", "inspect-worker", "opencode"}:
         return 2
     if not re.fullmatch(r"[a-f0-9]{32}", identity):
         return 2
@@ -27,6 +29,10 @@ def main():
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
     if verb.startswith("stop-"):
         os.execve("/usr/bin/systemctl", ["systemctl", "stop", "--", unit], env)
+    if verb == "inspect-worker":
+        os.execve("/usr/bin/systemctl", ["systemctl", "show", "--value",
+                                          "-p", "ActiveState", "-p", "SubState",
+                                          "--", unit], env)
     properties = {
         "Type": "exec", "RootDirectory": ROOT, "WorkingDirectory": "/tmp",
         "MountAPIVFS": "yes", "DynamicUser": "yes", "ProtectSystem": "strict",
@@ -49,7 +55,8 @@ def main():
         properties.update({
             "RestrictAddressFamilies": "AF_UNIX AF_INET",
             "IPAddressDeny": "any", "IPAddressAllow": "127.0.0.1/32",
-            "MemoryMax": "1G", "TasksMax": "96", "RuntimeMaxSec": "600s",
+            "MemoryMax": "1G", "TasksMax": "96",
+            "RuntimeMaxSec": f"{WORKER_EXECUTION_SECONDS + WORKER_CLEANUP_SECONDS}s",
             "LimitCORE": "0", "LimitNOFILE": "256",
             "BindReadOnlyPaths": "/usr/bin /usr/lib /opt/dab-s1/opencode:/opencode "
                                  f"/run/dab-s1-inference/{route}.sock:/inference.sock",

@@ -768,6 +768,98 @@ class ActivationLedger:
         """
         return self._apply_terminal(activation_id, STATUS_STOPPED, outcome, recheck=False)
 
+    def reconcile_ambiguous(
+        self,
+        activation_id: str,
+        *,
+        request_id: str,
+        operator_id: str,
+        expected_status: str,
+        expected_responsibility_id: Optional[str],
+        expected_responsibility_revision: Optional[int],
+        checks: dict[str, bool],
+        evidence_digest: str,
+    ) -> tuple[Activation, dict[str, Any]]:
+        """Retire an ambiguous slot after independent operator evidence.
+
+        This is deliberately separate from ``stop``: cancellation was not
+        confirmed, so the durable outcome names reconciliation rather than
+        claiming a successful cancellation.  The ledger validates the exact
+        binding and atomically releases the active responsibility reservation.
+        """
+        request_id = _require_identifier(request_id, "request_id")
+        operator_id = _require_identifier(operator_id, "operator_id")
+        expected_status = _require_identifier(expected_status, "expected_status")
+        evidence_digest = _require_digest(evidence_digest, "evidence_digest")
+        required = {
+            "execution_terminated", "no_action_receipt", "no_submission",
+            "no_candidate", "no_transfer", "no_integration_intent",
+            "no_committed_action",
+        }
+        if set(checks) != required or any(type(value) is not bool for value in checks.values()):
+            raise ValueError("reconciliation checks must contain the exact boolean evidence set")
+        with self._transaction():
+            self._require_lease()
+            row = self._get_row(activation_id)
+            existing_request = self._conn.execute(
+                "SELECT * FROM v2_activation_reconciliations WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if existing_request is not None:
+                if existing_request["activation_id"] != activation_id:
+                    raise ActivationConflict("reconciliation request was used for another activation")
+                return self._row_to_activation(self._get_row(activation_id)), dict(existing_request)
+            if row["status"] != expected_status or row["status"] != STATUS_AMBIGUOUS:
+                raise ActivationConflict("activation state or reconciliation revision is stale")
+            if row["responsibility_id"] != expected_responsibility_id or row["expected_responsibility_revision"] != expected_responsibility_revision:
+                raise ActivationConflict("activation responsibility binding is stale")
+            prior = self._conn.execute(
+                "SELECT * FROM v2_activation_reconciliations WHERE activation_id = ? "
+                "AND status = 'applied' ORDER BY created_at DESC LIMIT 1", (activation_id,)
+            ).fetchone()
+            if prior is not None:
+                raise ActivationConflict("activation was already reconciled")
+            outcome = "operator-authorized ambiguous execution reconciliation"
+            status = "applied" if all(checks.values()) else "rejected"
+            now = utc_now()
+            reconciliation_id = f"recon-{uuid.uuid4().hex}"
+            self._conn.execute(
+                """INSERT INTO v2_activation_reconciliations
+                   (reconciliation_id, request_id, activation_id, project_id,
+                    responsibility_id, expected_responsibility_revision,
+                    expected_status, operator_id, checks, evidence_digest,
+                    status, outcome, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (reconciliation_id, request_id, activation_id, row["project_id"],
+                 row["responsibility_id"], row["expected_responsibility_revision"],
+                 expected_status, operator_id, json.dumps(checks, sort_keys=True),
+                 evidence_digest, status, outcome, now, now),
+            )
+            if status == "applied":
+                self._conn.execute(
+                    "UPDATE v2_activations SET status = 'stopped', outcome = ?, "
+                    "updated_at = ?, completed_at = ? WHERE activation_id = ?",
+                    (outcome, now, now, activation_id),
+                )
+            self._audit(
+                kind="v2.activation.reconciled",
+                activation_id=activation_id,
+                project_id=row["project_id"],
+                reconciliation_id=reconciliation_id,
+                request_id=request_id,
+                operator_id=operator_id,
+                status=status,
+                checks=checks,
+                evidence_digest=evidence_digest,
+            )
+            recon = self._conn.execute(
+                "SELECT * FROM v2_activation_reconciliations WHERE reconciliation_id = ?",
+                (reconciliation_id,),
+            ).fetchone()
+            return self._row_to_activation(self._get_row(activation_id)), {
+                key: recon[key] for key in recon.keys()
+            }
+
     def supersede(self, activation_id: str, *, outcome: Optional[str] = None) -> Activation:
         """Retire an activation in favour of a newer explicit slot.
 

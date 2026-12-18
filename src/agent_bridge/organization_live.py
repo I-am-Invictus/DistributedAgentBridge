@@ -389,7 +389,80 @@ class ActivationCoordinator:
             if observed.state is ExecutionState.CANCELLED:
                 return self.ledger.stop(activation_id, outcome="confirmed cancellation")
             return self.ledger.mark_ambiguous(activation_id, outcome="cancellation uncertain")
-        return self.ledger.stop(activation_id, outcome="operator stop before session")
+            return self.ledger.stop(activation_id, outcome="operator stop before session")
+
+    def _reconciliation_evidence(self, activation: Activation) -> dict[str, Any]:
+        secure = getattr(self.service, "secure_execution", None)
+        if secure is None or activation.role != "worker":
+            raise ActivationConflict("operator reconciliation requires secure Worker execution")
+        execution = secure.inspect_worker(activation.activation_id)
+        conn = self.service.store.connection
+        receipt = conn.execute(
+            "SELECT 1 FROM v2_action_receipts WHERE activation_id = ? LIMIT 1",
+            (activation.activation_id,),
+        ).fetchone() is not None
+        submission = False
+        integration = False
+        if activation.responsibility_id:
+            responsibility = conn.execute(
+                "SELECT task_id FROM engineering_responsibilities WHERE project_id = ? "
+                "AND responsibility_id = ?",
+                (activation.project_id, activation.responsibility_id),
+            ).fetchone()
+            task_id = responsibility["task_id"] if responsibility else None
+            if task_id:
+                submission = conn.execute(
+                    "SELECT 1 FROM deliverable_submissions WHERE task_id = ? LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None
+                integration = conn.execute(
+                    "SELECT 1 FROM v2_integration_intents WHERE project_id = ? "
+                    "AND task_id = ? LIMIT 1", (activation.project_id, task_id),
+                ).fetchone() is not None
+        checks = {
+            "execution_terminated": execution["active_state"] in {"inactive", "dead", "failed"},
+            "no_action_receipt": not receipt and not execution["action_exists"],
+            "no_submission": not submission,
+            "no_candidate": not submission and not execution["candidate_exists"],
+            "no_transfer": not execution["transfer_exists"],
+            "no_integration_intent": not integration,
+            "no_committed_action": not receipt,
+        }
+        return {"checks": checks, "execution": execution,
+                "authoritative": {"action_receipt": receipt, "submission": submission,
+                                  "integration_intent": integration}}
+
+    async def reconcile_ambiguous(
+        self, principal: EngineeringPrincipal, activation_id: str, *,
+        request_id: str, authorization: str, expected_status: str,
+        responsibility_id: str | None, expected_responsibility_revision: int | None,
+    ) -> tuple[Activation, dict[str, Any]]:
+        """Operator-authorized retirement after independent stale-run checks."""
+        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
+                        project_id=self.ledger.get_activation(activation_id).project_id)
+        if authorization != "retire_ambiguous":
+            raise PermissionError("explicit retire_ambiguous authorization is required")
+        activation = self.ledger.get_activation(activation_id)
+        evidence = self._reconciliation_evidence(activation)
+        evidence_digest = canonical_digest({
+            "activation_id": activation.activation_id,
+            "session_id": activation.session_id,
+            "status": activation.status,
+            "responsibility_id": activation.responsibility_id,
+            "expected_responsibility_revision": activation.expected_responsibility_revision,
+            "evidence": evidence,
+        })
+        result, record = self.ledger.reconcile_ambiguous(
+            activation.activation_id, request_id=request_id, operator_id=principal.principal_id,
+            expected_status=expected_status,
+            expected_responsibility_id=responsibility_id,
+            expected_responsibility_revision=expected_responsibility_revision,
+            checks=evidence["checks"], evidence_digest=evidence_digest,
+        )
+        record["checks"] = evidence["checks"]
+        record["execution"] = evidence["execution"]
+        record["authoritative"] = evidence["authoritative"]
+        return result, record
 
     def status(self, activation_id: str) -> Activation:
         return self.ledger.get_activation(activation_id)
@@ -601,13 +674,17 @@ class ActivationCoordinator:
         )
 
     async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
-        """Explicitly retry one terminal execution failure without replaying an action."""
+        """Retry one failed or operator-reconciled turn without replaying an action."""
         self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
                         project_id=self.ledger.get_activation(activation_id).project_id)
         async with self._dispatch_lock:
             failed = self.ledger.get_activation(activation_id)
-            if failed.status != STATUS_FAILED:
-                raise ActivationConflict("only a terminal failed execution may be retried")
+            reconciled = self.service.store.connection.execute(
+                "SELECT 1 FROM v2_activation_reconciliations WHERE activation_id = ? "
+                "AND status = 'applied' LIMIT 1", (activation_id,)
+            ).fetchone() is not None
+            if failed.status != STATUS_FAILED and not (failed.status == STATUS_STOPPED and reconciled):
+                raise ActivationConflict("only a terminal failed or reconciled execution may be retried")
             if failed.role not in {"chief_engineer", "engineering_manager", "worker"} or not failed.responsibility_id:
                 raise ActivationConflict("only failed bound engineering turns may be retried")
             if self.actions is not None and self.actions._receipt(f"{activation_id}:0") is not None:

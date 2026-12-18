@@ -346,7 +346,7 @@ _V5_MILESTONE_COLUMNS: tuple[tuple[str, str], ...] = (
 #: Schema version this code implements. Databases recording a *higher*
 #: version were written by newer code and are rejected explicitly rather
 #: than risked on an unknown schema (Phase 4B brief §5).
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 _V6_DDL = (
     """CREATE UNIQUE INDEX IF NOT EXISTS v2_active_milestone ON milestones(project_id)
@@ -663,6 +663,29 @@ _V15_DDL = (
     "ON v2_action_receipts(project_id, created_at)",
 )
 
+_V17_DDL = (
+    """CREATE TABLE IF NOT EXISTS v2_activation_reconciliations (
+        reconciliation_id TEXT PRIMARY KEY NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
+        activation_id TEXT NOT NULL REFERENCES v2_activations,
+        project_id TEXT NOT NULL REFERENCES projects,
+        responsibility_id TEXT,
+        expected_responsibility_revision INTEGER,
+        expected_status TEXT NOT NULL,
+        operator_id TEXT NOT NULL,
+        checks TEXT NOT NULL,
+        evidence_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('applied', 'rejected')),
+        outcome TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS v2_activation_reconciliation_project "
+    "ON v2_activation_reconciliations(project_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS v2_activation_reconciliation_activation "
+    "ON v2_activation_reconciliations(activation_id, created_at)",
+)
+
 
 class SchemaVersionError(Exception):
     """Raised when the database records a newer schema than this code."""
@@ -924,6 +947,17 @@ def _migrate(conn: sqlite3.Connection) -> int:
                     backend TEXT NOT NULL, quarantine_root TEXT NOT NULL)""")
                 conn.execute("PRAGMA user_version = 16")
         version = max(current, 16)
+    if version < 17:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(f"database schema version {current} is newer than this code")
+            if current < 17:
+                for ddl in _V17_DDL:
+                    conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 17")
+        version = max(current, 17)
     return version
 
 

@@ -18,6 +18,7 @@ from .integration import IntegrationPrecheckError
 MAX_PACK = 16 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024
 BROKER = "/opt/dab-s1/broker"
+WORKER_BROKER_TIMEOUT_SECONDS = 1310
 
 
 class IsolatedTurnFailed(RuntimeError):
@@ -194,6 +195,48 @@ class SecureExecution:
             return True  # _start followed by the marker check cannot launch
         return self._stop_unit(kind, identity)
 
+    def inspect_worker(self, activation_id):
+        """Return authoritative bounded evidence for one isolated Worker.
+
+        The broker owns the systemd namespace; this method never infers
+        liveness from a missing temporary directory.
+        """
+        identity = digest(canonical({"activation": activation_id}))[:32]
+        directory = self.root / f"worker-{identity}"
+        try:
+            result = subprocess.run(
+                ["/usr/bin/sudo", "-n", BROKER, "inspect-worker", identity],
+                check=False, capture_output=True, timeout=5, env=GIT_ENV,
+            )
+            states = result.stdout.decode("ascii", "replace").splitlines()
+            active_state = states[0].strip() if states else "unknown"
+            sub_state = states[1].strip() if len(states) > 1 else "unknown"
+        except (OSError, subprocess.TimeoutExpired):
+            active_state, sub_state = "unknown", "unknown"
+        transfer = False
+        candidate = False
+        for candidate_binding in self.root.glob("transfer-*/binding.json"):
+            try:
+                binding = json.loads(candidate_binding.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if binding.get("activation") == activation_id:
+                transfer = True
+                candidate = (candidate_binding.parent / "candidate.pack").is_file()
+                break
+        return {
+            "identity": identity,
+            "active": active_state in {"active", "activating", "deactivating"},
+            "active_state": active_state,
+            "sub_state": sub_state,
+            "journal_exists": directory.is_dir(),
+            "result_exists": (directory / "result.json").is_file(),
+            "action_exists": (directory / "action.json").is_file(),
+            "failure_exists": (directory / "failure.json").is_file(),
+            "transfer_exists": transfer,
+            "candidate_exists": candidate,
+        }
+
     def _invoke(self, verb, identity, payload, limit, *, timeout=None):
         kind = "verify" if verb == "verify" else "worker"
         with tempfile.TemporaryFile() as source:
@@ -309,7 +352,7 @@ class SecureExecution:
             raise IsolatedTurnCancelled('isolated execution was fenced before launch')
         code, out, err, failure = self._invoke(
             verb, identity, payload, 24000 if configured else 6000,
-            timeout=590 if verb == "opencode" and role == "worker" else None,
+            timeout=WORKER_BROKER_TIMEOUT_SECONDS if verb == "opencode" and role == "worker" else None,
         )
         if code != 0 or failure or (directory / "cancelled").exists():
             self._save(directory, "failure.json", canonical({"exit_code": code, "failure": failure,
