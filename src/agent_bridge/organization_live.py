@@ -665,7 +665,10 @@ class ActivationCoordinator:
             )
         context = self.service.organization.role_context(
             principal,
-            org.ContextQuery(project_id=row["project_id"], responsibility_id=row["responsibility_id"]),
+            org.ContextQuery(
+                project_id=row["project_id"], responsibility_id=row["responsibility_id"],
+                budget_bytes=12000 if row["owner_role"] == "engineering_manager" else 8192,
+            ),
         )
         if hasattr(context, "model_dump"):
             context = context.model_dump(mode="json")
