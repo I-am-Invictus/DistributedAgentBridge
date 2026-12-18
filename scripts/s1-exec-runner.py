@@ -16,6 +16,8 @@ import tempfile
 OPENCODE = "/opencode"
 INFERENCE_SOCKET = "/inference.sock"
 WORKER_EXECUTION_SECONDS = 1200
+WORKER_CONTEXT_TOKENS = 131072
+WORKER_OUTPUT_TOKENS = 32768
 MAX_PAYLOAD = 24 * 1024 * 1024
 MAX_PACK = 16 * 1024 * 1024
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
@@ -109,8 +111,9 @@ def run_opencode(data, repo, env):
             "provider": {"dab-local": {
                 "npm": "@ai-sdk/openai-compatible", "name": "S1 local inference",
                 "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "local"},
-                "models": {model: {"name": model, "limit": {"context": 32768,
-                                    "output": 16384 if worker else 4096},
+                "models": {model: {"name": model, "limit": {
+                                    "context": WORKER_CONTEXT_TOKENS if worker else 32768,
+                                    "output": WORKER_OUTPUT_TOKENS if worker else 4096},
                                    "tool_call": worker, "attachment": False}},
             }},
             # OpenCode prepends a step-limit reminder on the last allowed step.
