@@ -261,7 +261,8 @@ class EngineeringActionProcessor:
                 expected = {"project": activation.project_id, "principal": activation.principal_id,
                             "responsibility": activation.responsibility_id,
                             "revision": activation.expected_responsibility_revision, "repo": git.identity(),
-                            "activation": activation.activation_id, "base": base, "files": files}
+                            "activation": activation.activation_id, "base": base,
+                            "start_revision": binding.get("start_revision", base), "files": files}
                 if binding != expected:
                     raise ActionError("candidate differs from the durable secure assignment")
                 current = lambda: self._activation(activation.activation_id)
