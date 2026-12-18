@@ -46,3 +46,36 @@ This change resumes project `proj-e8a012a51c89`, milestone
 | 13 | Preserved: no budget or execution-time increases; the one correction grant is a project-scoped lifecycle decision. |
 | 14 | Preserved: retries stay on the existing role/model; no slow-turn escalation. |
 | 15 | Partially implemented: regression and authenticated Chromium checks passed, and the real candidate check exposed defects; software delivery still requires successful trusted verification and manual acceptance. |
+
+## Component recovery
+
+Runtime `9ac040d` added bounded, operator-scoped notes on existing confined
+retries and instructed the Manager to put one identical interface contract
+in every interdependent assignment. It did not change workflow authorities,
+revision limits, execution limits, or inference routing.
+
+Manager activation `act-357739f4c8034ddb8517c5911ffa2db8` selected the existing
+`EndpointClient(endpoint).check_endpoint()` contract but also requested an
+inconsistent change to A. The runtime rejected the correction at A's existing
+limit. Identical contract communications were recorded for both Workers. No A
+revision extension was used because the selected API already exists on A.
+
+Worker B retry `act-6d16b2ebf1fc4a5e9f2f9a167edf07e3` left six modified files,
+no new commit, and no typed final action. The confined runner returned exit 1
+with `finish_reason=stop`, `parts=0`, and `final_chars=0`. The revision counter
+did not advance. Both unsubmitted patches are retained under root-only rollback
+directories; neither patch is an accepted artifact. There is no new combined
+candidate to verify. The latest trusted combined result is still 27 tests,
+7 errors, exit 1. The delivery branch and acceptance state did not change.
+
+Cost-first deltas by principle: **1** retry authorization and patch preservation
+were deterministic; **2, 4** the Manager and B used the deployed local routes;
+**3, 5, 10, 11, 13, 14** external authorization, paid fallback, configured
+routing, model selection, limits, and escalation policy were unchanged;
+**6** retries were explicit operator actions; **7** one Manager review attempted
+to reconcile both interfaces; **8** retry notes were bounded by the existing
+prompt ceiling; **9** existing responsibilities and revision counters were
+reused, but uncommitted work could not be replayed by the retry mechanism;
+**12** activation IDs, runner diagnostics and patches were retained; **15**
+781 runtime tests passed (4 skipped) and authenticated Chromium passed without
+placing credentials in the DOM, but the application is not acceptance-ready.
