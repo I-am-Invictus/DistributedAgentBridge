@@ -1030,7 +1030,7 @@ async def _op_v2_visible_projects(service: Any, params: ProjectListParams, princ
     if principal.role != 'product_owner':
         raise PermissionError('project portfolio requires a Product Owner')
     projects = [project for project in service.task_store.list_projects()
-                if project.project_id in principal.projects]
+                if project.project_id in principal.projects and not (project.metadata or {}).get('unregistered')]
     return ProjectListResponse(projects=projects, count=len(projects))
 
 
