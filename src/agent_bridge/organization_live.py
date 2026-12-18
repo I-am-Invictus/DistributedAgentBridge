@@ -474,7 +474,7 @@ class ActivationCoordinator:
                 self._wake_pending = False
                 self.wakeup()
 
-    async def _dispatch_secure_worker(self, row, principal) -> None:
+    async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None) -> None:
         secure = self.service.secure_execution
         pid, rid, revision = row["project_id"], row["responsibility_id"], row["revision"]
         self._authorize(principal, roles=frozenset({"worker"}), project_id=pid)
@@ -496,7 +496,9 @@ class ActivationCoordinator:
         if len(instruction.encode()) > 12000:
             raise ActivationConflict("secure Worker context exceeds the configured bound")
         activation = self.ledger.claim(project_id=pid, slot_kind=SLOT_KIND_WORKER_TURN,
-            origin_id=rid, origin_revision=revision, principal_id=principal.principal_id, role="worker",
+            origin_id=origin_id or rid,
+            origin_revision=revision if origin_revision is None else origin_revision,
+            principal_id=principal.principal_id, role="worker",
              context_digest=canonical_digest({"instruction": instruction}),
              endpoint_key=secure.roles[principal.principal_id].endpoint_key if secure.roles else 'systemd-s1',
              model=secure.roles[principal.principal_id].model if secure.roles else 'operator-worker-command',
@@ -510,8 +512,9 @@ class ActivationCoordinator:
             identity, _ = secure._journal('worker', binding)
             self.ledger.mark_sending(activation.activation_id, session_id=identity)
             await self._run_isolated(activation, identity, binding, instruction, git=git)
+            return activation
         else:
-            self._launch_isolated(activation, binding, instruction, git=git)
+            return self._launch_isolated(activation, binding, instruction, git=git)
 
     def _launch_isolated(self, activation, binding, instruction, *, git=None):
         secure = self.service.secure_execution
@@ -605,8 +608,8 @@ class ActivationCoordinator:
             failed = self.ledger.get_activation(activation_id)
             if failed.status != STATUS_FAILED:
                 raise ActivationConflict("only a terminal failed execution may be retried")
-            if failed.role not in {"chief_engineer", "engineering_manager"} or not failed.responsibility_id:
-                raise ActivationConflict("only failed bound planning or management turns may be retried")
+            if failed.role not in {"chief_engineer", "engineering_manager", "worker"} or not failed.responsibility_id:
+                raise ActivationConflict("only failed bound engineering turns may be retried")
             if self.actions is not None and self.actions._receipt(f"{activation_id}:0") is not None:
                 raise ActivationConflict("an engineering action receipt exists; inspect it instead of retrying")
             row = self.service.store.connection.execute(
@@ -620,6 +623,11 @@ class ActivationCoordinator:
                 raise ActivationConflict("failed execution responsibility is no longer retryable")
             bound, adapter = self._binding(failed.principal_id, failed.role)
             retry_origin = f"retry:{failed.activation_id}"
+            if failed.role == "worker":
+                return await self._dispatch_secure_worker(
+                    row, self.service.organization._principals[failed.principal_id],
+                    origin_id=retry_origin, origin_revision=0,
+                )
             return await self._dispatch_responsibility(
                 row, self.service.organization._principals[failed.principal_id], (bound, adapter),
                 origin_id=retry_origin, origin_revision=0,
