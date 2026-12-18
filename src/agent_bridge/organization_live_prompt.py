@@ -160,15 +160,11 @@ def build_isolated_instruction(
                     raise ValueError("isolated Worker correction requires an exact starting revision")
                 if start_revision != base:
                     latest = data.get("latest_submission", {})
-                    feedback = data.get("latest_feedback", {})
                     data["correction"] = {
                         "starting_revision": start_revision,
                         "previous_artifact": latest.get("artifact_ref"),
                         "previous_git_base": latest.get("git_base"),
-                        "manager_findings": _excerpt(
-                            f"{feedback.get('verdict', '')}: {feedback.get('feedback', '')}", 1800
-                        ),
-                        "expected_final_submission": "Return exactly one submit_deliverable JSON action after the required verification; reuse the prior artifact when findings require evidence or summary only.",
+                        "expected_final_submission": "Return one submit_deliverable JSON action after required verification; reuse the prior artifact when findings require evidence or summary only.",
                     }
             elif action == "review_deliverable":
                 if not submission or submission.submission_id != item.submission_id:
