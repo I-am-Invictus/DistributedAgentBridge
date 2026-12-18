@@ -503,7 +503,7 @@ class DashboardState:
         self.v2_owner = RuntimeClient(runtime.url, owner_token) if isinstance(runtime, RuntimeClient) and owner_token else None
         chief_token = self.session_config.get("_v2_chief_token")
         self.v2_chief = RuntimeClient(runtime.url, chief_token) if isinstance(runtime, RuntimeClient) and chief_token else None
-        self.v2_projects = frozenset(self.session_config.get("_v2_projects", []))
+        self.v2_projects = set(self.session_config.get("_v2_projects", []))
         self.bound_sessions_only = self.session_config.get("_bound_sessions_only", False)
         self.authorized_worktree_roots = self.session_config.get("_authorized_worktree_roots", [])
         self.session_clients = {role: OpenCodeSessionClient(item["url"], item["credentials_file"], pinned_model=item.get("model") if item.get("pin_model") else None)
@@ -658,7 +658,7 @@ class DashboardState:
     def authorized_projects(self) -> list[dict[str, Any]]:
         scoped = self.session_config.get('_v2_scoped')
         configured = [] if scoped else [item for item in self.session_config.get("_chief_projects", []) if isinstance(item, dict) and item.get("project_id")]
-        if configured and scoped:
+        if configured and scoped and self.v2_owner is None:
             return configured
         if self.runtime is None:
             return configured
@@ -682,7 +682,10 @@ class DashboardState:
                     visible.setdefault(item["project_id"], item)
             except (OSError, RuntimeError):
                 continue
-        return list(visible.values())
+        result = list(visible.values())
+        if scoped:
+            self.v2_projects.update(item["project_id"] for item in result if item.get("project_id"))
+        return result
 
     def _authorized_project(self, project_id: str) -> dict[str, Any]:
         project = next((item for item in self.authorized_projects() if item.get("project_id") == project_id), None)
