@@ -27,6 +27,12 @@ class FakeRuntime:
         if operation == "project_update_metadata":
             self.projects[0]["metadata"].update(params["updates"])
             return {"result": self.projects[0]}
+        if operation == "project_provision":
+            self.projects[0]["metadata"]["engineering_bindings"] = {
+                "chief_engineer": "chief", "engineering_manager": "manager",
+                "worker_a": "worker-a", "worker_b": "worker-b",
+            }
+            return {"result": self.projects[0]}
         raise AssertionError(operation)
 
 

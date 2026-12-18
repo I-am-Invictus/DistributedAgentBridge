@@ -42,7 +42,8 @@ READ_ONLY_OPS = frozenset({
     "v2_activation_list", "v2_activation_status",
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
-                           "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
+                            "project_update_metadata", "project_provision",
+                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
                            "v2_start_chief_turn", "v2_stop_activation", "v2_set_activation_enabled"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
@@ -740,10 +741,15 @@ class DashboardState:
                         "integration_target_branch": f"refs/heads/{info.get('branch') or 'main'}",
                         "autonomous_integration": False, "verification_command": ""}
             project = self.runtime.mutate("project_update_metadata", {"project_id": project_id, "updates": metadata}).get("result", project)
+            provisioned = self.runtime.mutate(
+                "project_provision", {"project_id": project_id,
+                                      "delivery_branch": metadata["integration_target_branch"],
+                                      "verification_command": metadata["verification_command"]},
+            )
+            project = provisioned.get("result", provisioned)
             response = {"accepted": True, "project": project, "repository": info,
-                        "team": {"chief_engineer": "runtime-managed", "engineering_manager": "runtime-managed",
-                                 "worker_a": "runtime-managed", "worker_b": "runtime-managed"},
-                        "readiness": "registered; no engineering work was started; verify project-scoped role authorization before the first objective"}
+                        "team": project.get("metadata", {}).get("engineering_bindings", {}),
+                        "readiness": "registered and provisioned; no engineering work was started"}
             self.operator_store.save_request(request_id, "register_project", body, response, now_value)
             self.operator_store.audit("register_project", project_id, None, request_id, "project registered", now_value)
             return response
