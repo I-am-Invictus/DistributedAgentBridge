@@ -45,6 +45,7 @@ def final_text(events, max_chars=6000):
     parts = {}
     final = None
     last_completed = None
+    last_text = None
     event_types = []
     finish_reason = None
     remaining = 8 * 1024 * 1024
@@ -67,6 +68,8 @@ def final_text(events, max_chars=6000):
         elif kind == "text":
             part = event["part"]
             parts[part["id"]] = part["text"]
+            if part["text"].strip():
+                last_text = part["text"].strip()
         elif kind == "step_finish":
             reason = event["part"]["reason"]
             finish_reason = reason
@@ -81,7 +84,7 @@ def final_text(events, max_chars=6000):
                 final = None
             parts.clear()
     if not final:
-        final = last_completed
+        final = last_completed or last_text
     if not final or parts or len(final) > max_chars or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
         raise ValueError("no bounded final OpenCode text; events=%s finish_reason=%s parts=%d final_chars=%d" %
                          (','.join(event_types), finish_reason, len(parts), len(final or '')))
