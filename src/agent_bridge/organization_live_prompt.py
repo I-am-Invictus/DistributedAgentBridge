@@ -27,7 +27,7 @@ _GUIDANCE = {
     "create_milestone": "Use a concise title, objective, and a nonempty scope (array of strings). Preserve requested task divisions, exact paths, deliverables, exclusions and checks in the milestone. Omit priority unless an integer priority was specified. Use only recorded IDs in depends_on.",
     "advance_milestone": "Copy milestone_id, expected_revision and target from action_bindings, and give a factual reason. For planning choose an exact registered manager_id; for ready omit manager_id.",
     "acknowledge_responsibility": "Copy responsibility_id from action_bindings. Acknowledge only; do not start work, edit files or commit in this turn.",
-    "start_execution": "Copy expected_milestone_revision from action_bindings. Each assignment needs worker_id, title, spec, acceptance_criteria (nonempty array of strings), and authorized_files (nonempty array of unique repository-relative file paths, no globs). Copy worker_id exactly from registered_workers; honor Worker A/B assignments using worker_aliases when provided. When both are requested, make distinct assignments for both. Give each task concrete instructions including its exact file scope and relevant checks; avoid overlapping file scopes.",
+    "start_execution": "Copy expected_milestone_revision from action_bindings. Each assignment needs worker_id, title, spec, acceptance_criteria (nonempty array of strings), and authorized_files (nonempty array of unique repository-relative file paths, no globs). Copy worker_id exactly from registered_workers; honor Worker A/B assignments using worker_aliases when provided. When both are requested, make distinct assignments for both. Before delegating interdependent components, define one concise shared interface contract (public entry points, inputs, results/errors, security constraints and compatibility checks) and include the same contract verbatim in every affected assignment spec. Give each task concrete instructions including its exact file scope and relevant checks; avoid overlapping file scopes.",
     "submit_deliverable": "Work only in the isolated checkout. For a correction, preserve the existing implementation at start_revision and apply only the exact latest_feedback finding; do not recreate unrelated files or rerun broad implementation. For a new assignment, verify HEAD starts at base. Run relevant tests, then ensure the final staged tree is based on base and make exactly one commit with base as its sole parent (for a correction, use git reset --soft base after making the narrow fix). Verify the actual commit SHA, sole parent and changed files. Copy responsibility_id and git_base from action_bindings. The turn is incomplete until you return exactly one submit_deliverable JSON action; do not finish with prose or a work summary outside that action. Keep summary concise and under 3500 characters; include only changed files, verification commands/results, and the exact review finding addressed. Return artifact_ref as git:<actual full commit SHA>. Do not push, merge, fabricate a SHA or claim tests you did not run.",
     "review_deliverable": "Copy responsibility_id and submission_id from action_bindings. Judge the exact candidate against the original task and milestone criteria. Runtime Git excerpts are verified contents, not test results; worker claims are unverified. Never request resubmission just because the prompt omitted or excerpted a summary. For a correction state the unmet requirement, concrete evidence, minimal corrective action and resolution check; distinguish implementation from missing verification. Do not reopen resolved findings without new evidence. Do not invent checks or artifacts.",
     "consolidate_deliverables": "Copy responsibility_id. Map every exact required deliverable label to an array of supporting task_id values from accepted_deliverables, covering all accepted tasks. Do not use submission IDs, review responsibility IDs, package decision IDs, or task titles in scope_coverage. The runtime resolves accepted submission and review decision references. A deliverable review decision is keyed by submission_id in this ledger, not by review_responsibility_id. proposed_verification is an array of plain strings (for example [\"Check exact marker contents\"]), not an object or an executable configuration.",
@@ -157,6 +157,8 @@ def build_isolated_instruction(
                 raise org.OrganizationConflict("no matching action for this responsibility turn")
             milestone = organization._milestone(project_id, item.milestone_id)
             data["responsibility"] = item.model_dump(exclude_none=True, exclude={"created_at", "updated_at"})
+            if raw.get("operator_retry_note"):
+                data["operator_retry_note"] = raw["operator_retry_note"]
             data["milestone"] = milestone.model_dump(include={"milestone_id", "title", "objective", "scope",
                 "exclusions", "required_deliverables", "verification_requirements", "status", "revision"})
             if action != "start_execution":
@@ -338,7 +340,7 @@ def build_isolated_instruction(
                           {"version": ACTION_PROTOCOL_VERSION, "kind": action, "payload": bindings | example},
                           separators=(",", ":"))])
     prefix = "\n".join(lines) + CONTEXT_MARKER
-    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "review_context", "source_excerpts", "verification_output", "minimal_review", None):
+    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "review_context", "source_excerpts", "verification_output", "minimal_review", "worker_retry_context", None):
         prompt = prefix + json.dumps(data, separators=(",", ":"))
         if len(prompt.encode()) <= _PROMPT_BYTES - (1000 if role != "worker" else 0):
             return prompt
@@ -361,6 +363,9 @@ def build_isolated_instruction(
         elif optional_context == "minimal_review" and action == "review_deliverable":
             data["review_evidence"]["git"].pop("selected_added_lines", None)
             data["latest_submission"].pop("worker_reported_summary", None)
+            data["milestone"].pop("objective", None)
+        elif optional_context == "worker_retry_context" and action == "submit_deliverable" and data.get("operator_retry_note"):
+            data.get("latest_submission", {}).pop("summary", None)
             data["milestone"].pop("objective", None)
         elif optional_context:
             data.pop(optional_context, None)

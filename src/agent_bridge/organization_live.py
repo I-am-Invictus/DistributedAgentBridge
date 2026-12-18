@@ -604,7 +604,7 @@ class ActivationCoordinator:
                 self._wake_pending = False
                 self.wakeup()
 
-    async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None) -> None:
+    async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None, operator_note="") -> None:
         secure = self.service.secure_execution
         pid, rid, revision = row["project_id"], row["responsibility_id"], row["revision"]
         self._authorize(principal, roles=frozenset({"worker"}), project_id=pid)
@@ -629,7 +629,7 @@ class ActivationCoordinator:
         context = self.service.organization.role_context(principal, org.ContextQuery(project_id=pid, responsibility_id=rid))
         instruction = json.dumps({"responsibility": context.model_dump(mode="json"),
                                   "responsibility_record": dict(self.service.organization._responsibility(pid, rid)),
-                                  "base": base, "start_revision": start_revision,
+                                   "base": base, "start_revision": start_revision, "operator_retry_note": operator_note,
                                   "action_protocol": action_protocol("worker")}, sort_keys=True)
         if secure.roles:
             instruction = build_isolated_instruction(self.service, principal, pid, instruction, responsibility_id=rid)
@@ -703,7 +703,7 @@ class ActivationCoordinator:
             except ActivationConflict:
                 pass
 
-    async def _dispatch_responsibility(self, row, principal, item, *, origin_id=None, origin_revision=None) -> None:
+    async def _dispatch_responsibility(self, row, principal, item, *, origin_id=None, origin_revision=None, operator_note="") -> None:
         binding, adapter = item
         if row["owner_role"] == "worker":
             project = self.service.organization._project(row["project_id"])
@@ -731,6 +731,7 @@ class ActivationCoordinator:
             context = context.model_dump(mode="json")
         instruction = json.dumps({
             "responsibility": context,
+            "operator_retry_note": operator_note,
             "responsibility_record": dict(self.service.organization._responsibility(
                 row["project_id"], row["responsibility_id"])),
             "directive": "execute the assigned responsibility and return exactly one typed engineering action",
@@ -743,7 +744,7 @@ class ActivationCoordinator:
             expected_revision=row["revision"],
         )
 
-    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str) -> Activation:
+    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str, *, operator_note="") -> Activation:
         """Retry one failed or operator-reconciled turn without replaying an action."""
         self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
                         project_id=self.ledger.get_activation(activation_id).project_id)
@@ -775,15 +776,17 @@ class ActivationCoordinator:
                     or row["state"] not in {"assigned", "acknowledged"}:
                 raise ActivationConflict("failed execution responsibility is no longer retryable")
             bound, adapter = self._binding(failed.principal_id, failed.role)
+            if operator_note and (adapter is not None or not getattr(getattr(self.service, "secure_execution", None), "roles", None)):
+                raise ActivationConflict("operator notes require a confined role binding")
             retry_origin = f"retry:{failed.activation_id}"
             if failed.role == "worker":
                 return await self._dispatch_secure_worker(
                     row, self.service.organization._principals[failed.principal_id],
-                    origin_id=retry_origin, origin_revision=0,
+                    origin_id=retry_origin, origin_revision=0, operator_note=operator_note,
                 )
             return await self._dispatch_responsibility(
                 row, self.service.organization._principals[failed.principal_id], (bound, adapter),
-                origin_id=retry_origin, origin_revision=0,
+                origin_id=retry_origin, origin_revision=0, operator_note=operator_note,
             )
 
     async def startup_recovery(self) -> None:
