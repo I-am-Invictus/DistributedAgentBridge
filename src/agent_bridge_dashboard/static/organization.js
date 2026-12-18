@@ -211,6 +211,9 @@
       const activation = state.activationIndex.get(row.activation?.activation_id) || row.activation;
       const problem = activationProblem(activation);
       const [lane, stage, explanation] = taskStage(task.state);
+      const submissionLimit = task.metadata?.max_deliverable_revisions;
+      const submissionRevision = submissions?.[0]?.revision || 0;
+      const budget = Number.isInteger(submissionLimit) ? `${submissionRevision} of ${submissionLimit} submission revisions used${submissionRevision >= submissionLimit && task.state === "AWAITING_REVIEW" ? "; correction budget exhausted. If another correction is needed, operator action is required." : ""}${task.metadata?.operator_correction_granted ? " (includes one operator-authorized revision)" : ""}` : "";
       const next = row.next_action && row.next_action !== "None" ? row.next_action : "";
       const milestone = state.milestones?.get(task.milestone_id) || task.milestone_id;
       const owner = assigned?.owner_id || submissions?.[0]?.worker_id;
@@ -219,7 +222,7 @@
         ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
         ${detail("Task lifecycle", task.state)}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
         ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : detail("Runtime activation", "Not observed")}
-        ${detail("Waiting", row.waiting_reason)}${detail("Next action", next)}
+        ${detail("Waiting", row.waiting_reason)}${detail("Next action", next)}${budget ? detail("Correction budget", budget) : ""}
         <h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}
         <h4>Submissions</h4>${list(submissions, s => `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`)}
         <h4>Manager decisions</h4>${list(decisions, d => `${label(d.verdict)}: ${esc(d.feedback)} <small>${esc(d.submission_id)}</small>`)}
