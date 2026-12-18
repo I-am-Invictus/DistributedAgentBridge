@@ -431,6 +431,14 @@ class ProjectProvisionParams(_StrictParams):
     verification_command: str = ""
 
 
+class ProjectRegisterParams(_StrictParams):
+    name: str = Field(min_length=1)
+    repo_path: str = Field(min_length=1)
+    mode: str = Field(min_length=1)
+    delivery_branch: str = Field(pattern=r"^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+    verification_command: str = ""
+
+
 class ProjectSetExecutionParams(_StrictParams):
     project_id: str = Field(min_length=1)
     suspended: bool
@@ -827,6 +835,22 @@ async def _op_project_provision(service: Any, params: ProjectProvisionParams) ->
     return Project.model_validate(result)
 
 
+async def _op_project_register(service: Any, params: ProjectRegisterParams, principal: Any) -> Project:
+    if principal.role != "product_owner":
+        raise PermissionError("project registration requires a product owner")
+    result = service.register_project(
+        name=params.name,
+        repo_path=params.repo_path,
+        mode=params.mode,
+        delivery_branch=params.delivery_branch,
+        verification_command=params.verification_command,
+        owner_principal_id=principal.principal_id,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return Project.model_validate(result)
+
+
 async def _op_project_set_execution(
     service: Any, params: ProjectSetExecutionParams
 ) -> Project:
@@ -1190,6 +1214,10 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     ),
     OperationSpec(
         "project_provision", ProjectProvisionParams, Project, _op_project_provision
+    ),
+    OperationSpec(
+        "project_register", ProjectRegisterParams, Project, _op_project_register,
+        principal_bound=True,
     ),
     OperationSpec(
         "project_set_execution",

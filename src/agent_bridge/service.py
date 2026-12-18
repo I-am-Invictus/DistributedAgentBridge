@@ -1294,6 +1294,10 @@ class BridgeService:
                 principal = self.organization._principals.get(principal_id)
                 if principal is not None:
                     principal.grant_project(project.project_id)
+            owner_id = (project.metadata or {}).get("registration_owner")
+            owner = self.organization._principals.get(owner_id) if owner_id else None
+            if owner is not None:
+                owner.grant_project(project.project_id)
 
     def provision_project(
         self,
@@ -1367,6 +1371,35 @@ class BridgeService:
             project_id=project_id, payload={"roles": bindings, "delivery_branch": delivery_branch},
         )
         return updated
+
+    def register_project(
+        self,
+        *,
+        name: str,
+        repo_path: str,
+        mode: str,
+        delivery_branch: str,
+        verification_command: str,
+        owner_principal_id: str,
+    ) -> Project:
+        """Create and provision a project for an authenticated product owner."""
+        owner = self.organization._principals.get(owner_principal_id)
+        if owner is None or owner.role != "product_owner":
+            raise PermissionError("project registration requires a product owner")
+        project = self.create_project(name=name, repo_path=repo_path)
+        project = self.set_project_mode(project.project_id, mode)
+        project = self.provision_project(
+            project.project_id,
+            delivery_branch=delivery_branch,
+            verification_command=verification_command,
+        )
+        owner.grant_project(project.project_id)
+        project = self._task_store.update_project_metadata(
+            project.project_id, {"registration_owner": owner_principal_id}
+        )
+        if project is None:
+            raise ValueError(f"unknown project: {project.project_id}")
+        return project
 
     def set_project_mode(self, project_id: str, mode: str) -> Project:
         """Set a project's orchestration mode (Phase 4D). Only projects in
