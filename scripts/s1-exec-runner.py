@@ -41,6 +41,8 @@ def check_opencode(data, route):
 def final_text(events):
     parts = {}
     final = None
+    event_types = []
+    finish_reason = None
     remaining = 8 * 1024 * 1024
     while line := events.readline(min(remaining, 1024 * 1024) + 1):
         remaining -= len(line)
@@ -51,6 +53,8 @@ def final_text(events):
             continue
         event = json.loads(line)
         kind = event["type"]
+        if len(event_types) < 16:
+            event_types.append(kind)
         if kind == "error":
             raise ValueError("OpenCode emitted a session error")
         if kind == "step_start":
@@ -61,12 +65,14 @@ def final_text(events):
             parts[part["id"]] = part["text"]
         elif kind == "step_finish":
             reason = event["part"]["reason"]
+            finish_reason = reason
             if reason == "length":
                 raise ModelOutputLimit("model output token limit reached")
             final = "\n".join(parts.values()).strip() if reason == "stop" else None
             parts.clear()
     if not final or parts or len(final) > 6000 or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", final):
-        raise ValueError("no bounded final OpenCode text")
+        raise ValueError("no bounded final OpenCode text; events=%s finish_reason=%s parts=%d final_chars=%d" %
+                         (','.join(event_types), finish_reason, len(parts), len(final or '')))
     return final.encode("utf-8")
 
 
