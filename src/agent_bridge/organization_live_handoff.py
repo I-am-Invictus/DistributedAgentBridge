@@ -336,6 +336,7 @@ class EngineeringHandoffCoordinator:
         if not isinstance(target_ref, str) or not isinstance(command, str):
             raise OrganizationConflict("automatic delivery is not configured")
         git = VerifiedGit(project.repo_path)
+        pending = []
         for submission_id in sorted(package.submission_ids):
             row = self.store.connection.execute(
                 "SELECT s.*, t.task_id FROM deliverable_submissions s JOIN tasks t USING(task_id) "
@@ -365,8 +366,18 @@ class EngineeringHandoffCoordinator:
                 integration_id, status = intent[0], intent[1]
             if status == "merged":
                 continue
+            if status == "verification_failed":
+                recovered = self.organization.retry_failed_integration(
+                    chief, project_id, integration_id
+                )
+                status = recovered.integration.status
             if status != "v2_requested":
                 raise OrganizationConflict(f"automatic integration is blocked in state {status}")
+            pending.append(integration_id)
+        # Request the complete approved set before running any one intent. The
+        # integration executor then stages and verifies the package, not an
+        # independently incomplete worker checkout.
+        for integration_id in pending[:1]:
             result = await asyncio.to_thread(
                 self.organization.run_integration, chief,
                 org.RunIntegration(project_id=project_id, integration_id=integration_id),

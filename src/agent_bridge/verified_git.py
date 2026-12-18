@@ -150,6 +150,43 @@ class VerifiedGit:
             except OSError:
                 pass
 
+    @contextmanager
+    def staged_package(self, sources, target_tip, files, message):
+        """Stage a set of approved sources as one delivery candidate.
+
+        Each source is still validated by the caller against its immutable
+        submission base.  The package is merged into one detached checkout so
+        verification observes the application that will actually be landed.
+        """
+        root = tempfile.mkdtemp(prefix="agent-bridge-v2-package-", dir=tempfile.gettempdir())
+        staging = os.path.join(root, "staging")
+        try:
+            self.run("-c", "core.sparseCheckout=false", "worktree", "add", "--detach", staging, target_tip)
+            env = None
+            if self.executor is not None:
+                timestamp = self.run("show", "-s", "--format=%ct", target_tip).stdout.strip().decode("ascii")
+                env = {"GIT_AUTHOR_DATE": f"@{timestamp} +0000", "GIT_COMMITTER_DATE": f"@{timestamp} +0000",
+                       "GIT_AUTHOR_NAME": "Agent Bridge", "GIT_AUTHOR_EMAIL": "bridge@example.invalid",
+                       "GIT_COMMITTER_NAME": "Agent Bridge", "GIT_COMMITTER_EMAIL": "bridge@example.invalid"}
+            for source in sources:
+                result = self.run("-c", "commit.gpgSign=false", "merge", "--no-ff", "--no-edit",
+                                  "-m", message, source, cwd=staging, allowed=(0, 1), env_overrides=env)
+                if result.returncode:
+                    conflicts = self.run("diff", "--name-only", "--diff-filter=U", cwd=staging).stdout
+                    raise IntegrationPrecheckError("staging package merge did not succeed",
+                                                   "conflict" if conflicts else "git")
+            candidate = self.run("rev-parse", "HEAD", cwd=staging).stdout.decode().strip()
+            yield staging, candidate, self._check_paths(target_tip, candidate, files)
+        finally:
+            try:
+                self.run("worktree", "remove", "--force", staging)
+            except IntegrationPrecheckError:
+                pass
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+
     def verify(self, command, staging, candidate, *, binding=None):
         if self.executor is not None:
             return self.executor.verify(self, command, candidate, binding)
@@ -200,3 +237,15 @@ class VerifiedGit:
                 f"option no-deref\ncreate {marker} {candidate}\nprepare\ncommit\n").encode()
         return self.run("update-ref", "--stdin", "-m", "agent-bridge V2 verified integration",
                         data=data, allowed=(0, 1, 128), lock_fd=lock_fd)
+
+    def land_package(self, ref, target_tip, candidate, markers, lock_fd):
+        """CAS-land one package and publish evidence markers for its intents."""
+        lines = ["start", "option no-deref", f"update {ref} {candidate} {target_tip}"]
+        for marker in markers:
+            # ``update`` is intentionally used for both new and recovered
+            # package members: recovery may replace a marker from an earlier
+            # independently verified attempt without a second delivery ref.
+            lines.extend(["option no-deref", f"update {marker} {candidate}"])
+        lines.extend(["prepare", "commit", ""])
+        return self.run("update-ref", "--stdin", "-m", "agent-bridge V2 verified package integration",
+                        data="\n".join(lines).encode(), allowed=(0, 1, 128), lock_fd=lock_fd)

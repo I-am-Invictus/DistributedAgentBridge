@@ -1971,6 +1971,115 @@ class Organization:
                     observed_marker=marker)
         return result
 
+    def _package_records(self, project_id, package_id, package_revision):
+        """Return every intent belonging to one approved package."""
+        rows = self._conn.execute(
+            "SELECT v.integration_id FROM v2_integration_intents v "
+            "JOIN integrations i USING(integration_id) "
+            "WHERE v.project_id = ? AND json_extract(i.authorization, '$.package_id') = ? "
+            "AND json_extract(i.authorization, '$.package_revision') = ? "
+            "ORDER BY v.submission_id", (project_id, package_id, package_revision),
+        ).fetchall()
+        return [self._integration_record(project_id, row[0])[0] for row in rows]
+
+    def _run_package_integration(self, principal, params, fd, ownership_guard, record, command):
+        """Integrate all exact sources in an approved package as one candidate."""
+        integration = record.integration
+        package_id = integration.authorization["package_id"]
+        package_revision = integration.authorization["package_revision"]
+        package = self._package(params.project_id, package_id, package_revision)
+        records = self._package_records(params.project_id, package_id, package_revision)
+        if {r.submission_id for r in records} != set(package.submission_ids):
+            raise OrganizationConflict("approved package does not have one integration intent per submission")
+        if any(r.integration.status not in {"v2_requested", "merged"} for r in records):
+            return record
+        if any(r.integration.target_branch != integration.target_branch
+               or (r.integration.status == "v2_requested" and
+                   r.integration.rollback_ref != integration.rollback_ref) for r in records):
+            raise OrganizationConflict("package integration intents do not share one delivery tip")
+
+        git = VerifiedGit(record.repository["path"], executor=self.secure_execution)
+        if git.identity() != record.repository:
+            raise IntegrationPrecheckError("repository identity changed")
+        git.require_target(integration.target_branch, integration.rollback_ref)
+        sources, authorized = [], set()
+        for item in records:
+            source = item.integration.worker_commit
+            files = item.integration.authorization["authorized_files"]
+            if git.ancestor(source, integration.rollback_ref):
+                paths = git.check_candidate_paths(item.integration.base, source, files)
+            else:
+                paths = git.validate_source(source, item.integration.base, integration.rollback_ref, files)
+                sources.append(source)
+            authorized.update(paths)
+        with git.staged_package(
+            sources, integration.rollback_ref, sorted(authorized),
+            f"Agent Bridge V2 verified package integration {package_id}",
+        ) as staged:
+            staging, candidate, landed_paths = staged
+            binding = {"operation": "package_integration", "project": params.project_id,
+                       "package": package_id, "package_revision": package_revision,
+                       "submissions": sorted(package.submission_ids)}
+            verification = git.verify(command, staging, candidate, binding=binding) \
+                if self.secure_execution is not None else git.verify(command, staging, candidate)
+            verification.update(source_paths=sorted(authorized), landed_paths=landed_paths,
+                                package_id=package_id, package_revision=package_revision)
+            with self._transaction(write=True):
+                if verification.get("status") != "passed":
+                    return self._integration_outcome(
+                        principal, params, "verification_failed", candidate=candidate,
+                        failure="verification", verification=verification)
+                for item in records:
+                    if item.integration.status != "v2_requested":
+                        continue
+                    self._integration_outcome(
+                        principal, params.model_copy(update={"integration_id": item.integration.integration_id}),
+                        "v2_landing", candidate=candidate, verification=verification)
+            if not ownership_guard():
+                raise OrganizationConflict("runtime ownership lost")
+            git.require_target(integration.target_branch, integration.rollback_ref)
+            markers = [f"refs/agent-bridge/verified/{item.integration.integration_id}" for item in records]
+            landed = git.land_package(integration.target_branch, integration.rollback_ref, candidate, markers, fd)
+            if landed.returncode != 0:
+                with self._transaction(write=True):
+                    return self._integration_outcome(principal, params, "v2_unknown",
+                                                     failure="landing_unknown", note="package landing CAS failed")
+            with self._transaction(write=True):
+                results = []
+                for item in records:
+                    if item.integration.status != "v2_requested":
+                        continue
+                    results.append(self._integration_outcome(
+                        principal, params.model_copy(update={"integration_id": item.integration.integration_id}),
+                        "merged", candidate=candidate, verification=verification,
+                        tip=candidate, marker=candidate))
+                return next(result for result in results if result.integration.integration_id == integration.integration_id)
+
+    def retry_failed_integration(self, principal, project_id, integration_id):
+        """Reopen one failed package intent without creating a duplicate intent."""
+        self._authorize(principal, "chief_engineer", project_id)
+        with self._transaction(write=True):
+            record, _ = self._integration_record(project_id, integration_id)
+            if record.integration.status != "verification_failed":
+                return record
+            history = record.integration.verification or {}
+            history = {"previous": history, "reason": "package recovery"}
+            target = VerifiedGit(record.repository["path"]).ref(record.integration.target_branch)
+            if not target:
+                raise OrganizationConflict("delivery target has no tip for package recovery")
+            self._conn.execute(
+                "UPDATE integrations SET status='v2_requested', merged_commit=NULL, "
+                "conflict_notes=NULL, failure_class=NULL, verification=?, rollback_ref=?, "
+                "authorization=json_set(authorization, '$.package_recovery', 1) WHERE integration_id=?",
+                (json.dumps(history), target, integration_id),
+            )
+            self._store._insert_event(
+                kind="v2.integration.retried", entity_type="integration", entity_id=integration_id,
+                project_id=project_id, payload={"actor": principal.principal_id,
+                                                "reason": "recover approved package"},
+            )
+            return self._integration_record(project_id, integration_id)[0]
+
     def _observe_integration(self, principal, params, git, record):
         """Called only under the write transaction; never writes to Git."""
         integration = record.integration
@@ -2018,6 +2127,7 @@ class Organization:
             os.close(fd)
 
     def _run_integration_locked(self, principal, params, fd, ownership_guard):
+        package_integration = False
         with self._transaction(write=True):
             record, command = self._integration_record(params.project_id, params.integration_id)
             integration = record.integration
@@ -2031,8 +2141,27 @@ class Organization:
             if params.abandon_unobserved:
                 raise OrganizationConflict("only an ambiguous landing can be abandoned")
             self._integration_gate(principal, params, record, command, landing=True)
+            if integration.authorization.get("package_id"):
+                package_records = self._package_records(
+                    params.project_id, integration.authorization["package_id"],
+                    integration.authorization["package_revision"],
+                )
+                pending_package = all(item.integration.status == "v2_requested" for item in package_records)
+                recovery_package = any(
+                    item.integration.authorization.get("package_recovery")
+                    for item in package_records
+                )
+                package_integration = (
+                    len(package_records) > 1
+                    and any(item.integration.status == "v2_requested" for item in package_records)
+                    and all(item.integration.status in {"v2_requested", "merged"}
+                            for item in package_records)
+                    and (pending_package or recovery_package)
+                )
 
         try:
+            if package_integration:
+                return self._run_package_integration(principal, params, fd, ownership_guard, record, command)
             if git.identity() != record.repository:
                 raise IntegrationPrecheckError("repository identity changed")
             git.require_target(integration.target_branch, integration.rollback_ref)
