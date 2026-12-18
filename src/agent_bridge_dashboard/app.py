@@ -44,7 +44,7 @@ READ_ONLY_OPS = frozenset({
 })
 MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_execution", "task_cancel",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
-                           "v2_start_chief_turn", "v2_stop_activation", "v2_set_activation_enabled"})
+                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
@@ -547,6 +547,19 @@ class DashboardState:
         result = self.v2_owner.mutate("v2_stop_activation", {"activation_id": activation_id})
         response = {"accepted": True, "activation": result.get("result", result).get("activation", {})}
         self.operator_store.save_request(request_id, "v2_stop_activation", body, response, now_value)
+        return response
+
+    def v2_activation_retry(self, project_id: str, activation_id: str, request_id: str, now_value: str) -> dict[str, Any]:
+        body = {"project_id": project_id, "activation_id": activation_id}
+        previous = self.operator_store.request(request_id, "v2_activation_retry", body, now_value)
+        if previous is not None:
+            return previous
+        activations = self.v2_activation_list(project_id)
+        if not any(item.get("activation_id") == activation_id and item.get("status") == "failed" for item in activations):
+            raise RuntimeRejection(409, "only an observed terminal failed activation may be retried")
+        result = self.v2_owner.mutate("v2_activation_retry", {"activation_id": activation_id})
+        response = {"accepted": True, "activation": result.get("result", result).get("activation", {})}
+        self.operator_store.save_request(request_id, "v2_activation_retry", body, response, now_value)
         return response
 
     def v2_set_activation_enabled(self, project_id: str, enabled: bool, request_id: str, now_value: str) -> dict[str, Any]:
@@ -1415,7 +1428,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         org_action = path.removeprefix("/api/organization/")
-        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/projects/mode", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
+        if org_action in V2_ACTIONS or path in {"/api/projects/register", "/api/projects/mode", "/api/chief-engineer/session", "/api/chief-engineer/prompt", "/api/v2/chief-turn", "/api/v2/activation-stop", "/api/v2/activation-retry", "/api/v2/activation-enabled", "/api/agents/stop", "/api/projects/stop", "/api/projects/resume"}:
             if not self._auth():
                 self._send(401, safe_error("authentication required"))
                 return
@@ -1443,6 +1456,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = self._app().state.v2_start_chief_turn(body["project_id"], body["instruction"], request_id, now())
                 elif path == "/api/v2/activation-stop":
                     result = self._app().state.v2_activation_stop(str(body.get("project_id", "")), str(body.get("activation_id", "")), request_id, now())
+                elif path == "/api/v2/activation-retry":
+                    result = self._app().state.v2_activation_retry(str(body.get("project_id", "")), str(body.get("activation_id", "")), request_id, now())
                 elif path == "/api/v2/activation-enabled":
                     if set(body) != {"project_id", "enabled"} or not isinstance(body["project_id"], str) or not isinstance(body["enabled"], bool):
                         raise ValueError("A project ID and boolean activation policy are required")

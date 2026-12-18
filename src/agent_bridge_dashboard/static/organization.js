@@ -167,7 +167,9 @@
     const problem = activationProblem(activation);
     if (!problem) return "";
     const message = typeof problem.message === "string" ? problem.message : problem.message ? JSON.stringify(problem.message) : "";
-    return `<div class="org-problem">${pill(problem.title)}${message ? `<p>${esc(message.length > 240 ? `${message.slice(0, 240)}…` : message)}</p>` : ""}<p><strong>Next:</strong> ${esc(problem.next)}</p></div>`;
+    const retry = activation.status === "failed" && !activation.action_receipt && !activation.action_correction
+      ? `<button type="button" class="secondary" data-org-retry="${esc(activation.activation_id)}">Retry failed execution</button>` : "";
+    return `<div class="org-problem">${pill(problem.title)}${message ? `<p>${esc(message.length > 240 ? `${message.slice(0, 240)}…` : message)}</p>` : ""}<p><strong>Next:</strong> ${esc(problem.next)}</p>${retry}</div>`;
   }
 
   function agents(state) {
@@ -367,7 +369,7 @@
 
   async function action(state, name, payload) {
     const {csrf_token} = await request("/api/session-mutation-token"); const key = JSON.stringify([name, payload]); const requestId = state.pending.get(key) || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""); state.pending.set(key, requestId);
-    await request(`/api/organization/${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": requestId}, body: JSON.stringify({project_id: state.project, ...payload})}); state.pending.delete(key);
+    await request(`${name.startsWith("v2/") ? "/api/" : "/api/organization/"}${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": requestId}, body: JSON.stringify({project_id: state.project, ...payload})}); state.pending.delete(key);
   }
 
   window.organizationView = {
@@ -384,7 +386,21 @@
       observeActivations(state, agents, agentError, observation);
       root.addEventListener("change", event => { if (event.target.matches("[data-org-activity-role]")) { state.activityRole = event.target.value; draw(state); } if (event.target.matches("[data-org-activity-milestone]")) { state.activityMilestone = event.target.value; draw(state); } });
       root.addEventListener("input", event => event.target.closest("form[data-org-accept]")?.setAttribute("data-dirty", ""));
-      root.addEventListener("click", event => { const target = event.target.closest("button"); if (target?.matches("[data-org-more]")) load(state, true); if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument); });
+      root.addEventListener("click", async event => {
+        const target = event.target.closest("button");
+        if (target?.matches("[data-org-more]")) load(state, true);
+        if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument);
+        if (!target?.matches("[data-org-retry]") || target.disabled) return;
+        target.disabled = true;
+        try {
+          await action(state, "v2/activation-retry", {activation_id: target.dataset.orgRetry});
+          target.replaceWith(document.createTextNode("Retry requested; monitoring the new execution."));
+          await load(state);
+        } catch (error) {
+          target.disabled = false;
+          state.status.textContent = `${error.message}. No retry was confirmed.`;
+        }
+      });
       root.addEventListener("submit", async event => {
         const form = event.target;
         if (!form.matches("[data-org-accept]")) return;
