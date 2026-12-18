@@ -127,6 +127,23 @@ def inspect_repository(path: Path) -> dict[str, Any]:
                 "validation": "blocked", "error": "Git repository is not readable or has no valid HEAD"}
 
 
+def _make_managed_repository_runtime_removable(path: Path) -> None:
+    group_name = os.getenv("DASHBOARD_MANAGED_REPOSITORY_GROUP", "")
+    if not group_name:
+        return
+    try:
+        group_id = grp.getgrnam(group_name).gr_gid
+        for current, directories, files in os.walk(path):
+            os.chown(current, -1, group_id)
+            os.chmod(current, 0o775)
+            for name in (*directories, *files):
+                item = Path(current) / name
+                os.chown(item, -1, group_id)
+                os.chmod(item, 0o775 if item.is_dir() else 0o664)
+    except (OSError, KeyError) as exc:
+        raise RuntimeErrorState("Could not establish managed repository cleanup permissions") from exc
+
+
 class RuntimeErrorState(Exception):
     pass
 
@@ -727,6 +744,7 @@ class DashboardState:
                     directory.chmod(0o775)
                     subprocess.run(["git", "init", "--initial-branch=main"], cwd=directory, check=True,
                                    capture_output=True, text=True, timeout=8)
+                    _make_managed_repository_runtime_removable(directory)
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise RuntimeErrorState("Could not create and initialize the project repository") from exc
             else:
