@@ -425,6 +425,12 @@ class ProjectUpdateMetadataParams(_StrictParams):
     updates: dict[str, Any]
 
 
+class ProjectProvisionParams(_StrictParams):
+    project_id: str = Field(min_length=1)
+    delivery_branch: str = Field(pattern=r"^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+    verification_command: str = ""
+
+
 class ProjectSetExecutionParams(_StrictParams):
     project_id: str = Field(min_length=1)
     suspended: bool
@@ -810,6 +816,17 @@ async def _op_project_update_metadata(
     return Project.model_validate(result)
 
 
+async def _op_project_provision(service: Any, params: ProjectProvisionParams) -> Project:
+    result = service.provision_project(
+        project_id=params.project_id,
+        delivery_branch=params.delivery_branch,
+        verification_command=params.verification_command,
+    )
+    if inspect.isawaitable(result):
+        result = await result
+    return Project.model_validate(result)
+
+
 async def _op_project_set_execution(
     service: Any, params: ProjectSetExecutionParams
 ) -> Project:
@@ -1170,6 +1187,9 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
         ProjectUpdateMetadataParams,
         Project,
         _op_project_update_metadata,
+    ),
+    OperationSpec(
+        "project_provision", ProjectProvisionParams, Project, _op_project_provision
     ),
     OperationSpec(
         "project_set_execution",

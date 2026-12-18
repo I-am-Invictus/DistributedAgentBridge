@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
@@ -190,6 +191,7 @@ class BridgeService:
         #: Phase 4B durable task layer (additive; direct-mode jobs without a
         #: task_id are unaffected).
         self._task_store = TaskStore(self._store)
+        self._restore_project_grants()
         from .organization_live import ActivationCoordinator
         self._live = ActivationCoordinator(self)
         from .organization_live_handoff import EngineeringHandoffCoordinator
@@ -1281,6 +1283,90 @@ class BridgeService:
         )
         self._task_store.insert_project(project)
         return project
+
+    def _restore_project_grants(self) -> None:
+        """Restore server-recorded role grants before any V2 auth checks."""
+        for project in self._task_store.list_projects():
+            bindings = (project.metadata or {}).get("engineering_bindings", {})
+            if not isinstance(bindings, dict):
+                continue
+            for principal_id in bindings.values():
+                principal = self.organization._principals.get(principal_id)
+                if principal is not None:
+                    principal.grant_project(project.project_id)
+
+    def provision_project(
+        self,
+        project_id: str,
+        *,
+        delivery_branch: str,
+        verification_command: str = "",
+    ) -> Project:
+        """Provision the configured local organization for one project.
+
+        This is a trusted runtime operation. It selects only principals and
+        routes already loaded from the operator-owned runtime configuration;
+        request data cannot name credentials, endpoints, or models.
+        """
+        if not isinstance(delivery_branch, str) or not re.fullmatch(
+            r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", delivery_branch
+        ):
+            raise ValueError("delivery_branch must be a valid refs/heads branch")
+        if not isinstance(verification_command, str) or len(verification_command) > 1000:
+            raise ValueError("verification_command must be bounded text")
+        project = self._task_store.get_project(project_id)
+        if project is None:
+            raise ValueError(f"unknown project: {project_id}")
+        existing = (project.metadata or {}).get("engineering_bindings")
+        if existing:
+            if project.metadata.get("integration_target_branch") != delivery_branch:
+                raise ValueError("project already has a different delivery branch")
+            return project
+
+        principals = self.organization._principals
+        candidates = {role: sorted(p.principal_id for p in principals.values() if p.role == role)
+                      for role in ("chief_engineer", "engineering_manager", "worker")}
+        secure = self.secure_execution
+        bindings: dict[str, str] = {}
+        if secure is not None:
+            roles = secure.roles
+            bindings["chief_engineer"] = next(
+                (pid for pid in roles if principals.get(pid) and principals[pid].role == "chief_engineer"), ""
+            )
+            bindings["engineering_manager"] = next(
+                (pid for pid in roles if principals.get(pid) and principals[pid].role == "engineering_manager"), ""
+            )
+            for slot in ("a", "b"):
+                bindings[f"worker_{slot}"] = next(
+                    (pid for pid, role in roles.items()
+                     if role.worker_slot == slot and principals.get(pid) and principals[pid].role == "worker"), ""
+                )
+        else:
+            bindings = {
+                "chief_engineer": candidates["chief_engineer"][0] if candidates["chief_engineer"] else "",
+                "engineering_manager": candidates["engineering_manager"][0] if candidates["engineering_manager"] else "",
+                "worker_a": candidates["worker"][0] if candidates["worker"] else "",
+                "worker_b": candidates["worker"][1] if len(candidates["worker"]) > 1 else "",
+            }
+        if any(not value for value in bindings.values()) or len(set(bindings.values())) != len(bindings):
+            raise ValueError("runtime lacks distinct Chief, Manager, Worker A and Worker B bindings")
+        metadata = {
+            "engineering_bindings": bindings,
+            "integration_target_branch": delivery_branch,
+            "verification_command": verification_command.strip(),
+            "autonomous_integration": False,
+            "execution_isolation": "runtime-configured",
+        }
+        updated = self._task_store.update_project_metadata(project_id, metadata)
+        if updated is None:
+            raise ValueError(f"unknown project: {project_id}")
+        for principal_id in set(bindings.values()):
+            principals[principal_id].grant_project(project_id)
+        self._store.append_event(
+            kind="project.provisioned", entity_type="project", entity_id=project_id,
+            project_id=project_id, payload={"roles": bindings, "delivery_branch": delivery_branch},
+        )
+        return updated
 
     def set_project_mode(self, project_id: str, mode: str) -> Project:
         """Set a project's orchestration mode (Phase 4D). Only projects in

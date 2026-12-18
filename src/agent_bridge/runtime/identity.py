@@ -23,6 +23,18 @@ class EngineeringPrincipal:
         if not isinstance(self.projects, frozenset) or any(not isinstance(p, str) or not p.strip() for p in self.projects):
             raise ValueError("projects must be explicit non-empty project identifiers")
 
+    def grant_project(self, project_id: str) -> None:
+        """Apply a durable, runtime-approved project grant in place.
+
+        Principal objects are shared by the runtime transport and organization
+        layers.  Keeping the object identity while extending its server-owned
+        project set makes a provisioning grant immediately visible at every
+        authorization boundary without exposing or rewriting credentials.
+        """
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("project_id must be non-empty")
+        object.__setattr__(self, "projects", frozenset((*self.projects, project_id.strip())))
+
 
 def authorize(principal: EngineeringPrincipal, *, roles: frozenset[str], project_id: str,
               assignment_owner: str | None = None) -> None:
