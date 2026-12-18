@@ -165,7 +165,9 @@ def build_isolated_instruction(
                         "starting_revision": start_revision,
                         "previous_artifact": latest.get("artifact_ref"),
                         "previous_git_base": latest.get("git_base"),
-                        "manager_findings": feedback,
+                        "manager_findings": _excerpt(
+                            f"{feedback.get('verdict', '')}: {feedback.get('feedback', '')}", 1800
+                        ),
                         "expected_final_submission": "Return exactly one submit_deliverable JSON action after the required verification; reuse the prior artifact when findings require evidence or summary only.",
                     }
             elif action == "review_deliverable":
