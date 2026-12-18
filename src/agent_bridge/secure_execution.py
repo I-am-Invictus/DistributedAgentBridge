@@ -376,8 +376,6 @@ class SecureExecution:
         return identity, text
 
     def transfer(self, git, identity, binding, revision, current):
-        from .verified_git import VerifiedGit
-
         transfer, directory = self._journal("transfer", {**binding, "candidate": oid(revision), "worker": identity})
         candidate = directory / "candidate.pack"
         if candidate.exists():
@@ -390,6 +388,37 @@ class SecureExecution:
             self._save(directory, candidate.name, raw)
         if len(raw) > MAX_PACK:
             raise IntegrationPrecheckError("candidate transfer exceeds pack limit", "artifact")
+        self._import_snapshot(git, binding, revision, current, raw, directory,
+                              f"refs/agent-bridge/candidates/{transfer}")
+
+    def checkpoint(self, git, activation, expected, current):
+        identity, origin, binding = self.assignment(activation.activation_id)
+        if identity != activation.session_id or any(binding.get(k) != v for k, v in expected.items()):
+            raise IntegrationPrecheckError("checkpoint origin does not match current assignment", "artifact")
+        if not ((origin / "failure.json").is_file() or (origin / "action.json").is_file()):
+            raise IntegrationPrecheckError("checkpoint requires a recorded terminal runner outcome", "artifact")
+        current()
+        ref = f"refs/agent-bridge/checkpoints/{identity}"
+        record = origin / "checkpoint.json"
+        if record.exists():
+            revision = oid(json.loads(record.read_bytes())["candidate"])
+            if git.ref(ref) != revision:
+                raise IntegrationPrecheckError("checkpoint anchor changed", "artifact")
+            git.validate_source(revision, binding["base"], binding["base"], binding["files"])
+            return revision
+        code, out, _, failure = self._invoke("export", identity, {"revision": binding["base"],
+            "base": binding["base"], "checkpoint_files": binding["files"]}, MAX_PACK + 41)
+        if code != 0 or failure or out[40:45] != b"\nPACK":
+            raise IntegrationPrecheckError("confined checkpoint export failed", "artifact")
+        revision = oid(out[:40].decode("ascii", errors="replace"))
+        self._import_snapshot(git, binding, revision, current, out[41:], origin, ref, record.name)
+        return revision
+
+    def _import_snapshot(self, git, binding, revision, current, raw, directory, ref, record="validated.json"):
+        from .verified_git import VerifiedGit
+
+        if len(raw) > MAX_PACK or not raw.startswith(b"PACK"):
+            raise IntegrationPrecheckError("invalid snapshot pack", "artifact")
         base = binding["base"]
         with tempfile.TemporaryDirectory(dir=self.root, prefix="index-") as temp:
             git_bounded(temp, "init", "--bare", "--template=", "--object-format=sha1")
@@ -402,11 +431,10 @@ class SecureExecution:
         git_bounded(git.path, "index-pack", "--stdin", "--strict", data=exact)
         git.validate_source(revision, base, base, binding["files"])
         current()
-        ref = f"refs/agent-bridge/candidates/{transfer}"
         existing = git.ref(ref)
         if existing is None:
             git.run("update-ref", "--no-deref", ref, revision, "0" * 40)
         elif existing != revision:
             raise IntegrationPrecheckError("candidate anchor identity changed", "artifact")
-        self._save(directory, "validated.json", canonical({"transfer_id": transfer, "pack_sha256": digest(raw),
+        self._save(directory, record, canonical({"transfer_id": ref.rsplit("/", 1)[-1], "pack_sha256": digest(raw),
                    "bytes": len(raw), "candidate": revision, "import_sha256": digest(exact)}))

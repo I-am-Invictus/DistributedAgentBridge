@@ -444,6 +444,7 @@ class V2ActivationStatusParams(_StrictParams):
 class V2ActivationRetryParams(_StrictParams):
     activation_id: str = Field(min_length=1)
     operator_note: str = Field(default="", max_length=1800)
+    recover_checkpoint: bool = False
 
 
 class V2ActivationReconcileParams(_StrictParams):
@@ -842,7 +843,8 @@ async def _op_v2_activation_retry(service: Any, params: V2ActivationRetryParams,
     from .identity import authorize
     authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
     result = await service.live.retry_failed_activation(principal, params.activation_id,
-                                                        operator_note=params.operator_note)
+                                                        operator_note=params.operator_note,
+                                                        recover_checkpoint=params.recover_checkpoint)
     return V2ActivationResponse(activation=result.model_dump(mode="json"))
 
 

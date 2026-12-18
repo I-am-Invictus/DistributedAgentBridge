@@ -208,6 +208,12 @@ def build_isolated_instruction(
                         "previous_git_base": latest.get("git_base"),
                         "expected_final_submission": "Return one submit_deliverable JSON action after required verification; reuse the prior artifact when findings require evidence or summary only.",
                     }
+                    if raw.get("checkpoint_origin"):
+                        data["correction"]["checkpoint_origin"] = raw["checkpoint_origin"]
+                        data["correction"]["expected_final_submission"] = (
+                            "HEAD is a validated but unsubmitted work checkpoint, not an accepted deliverable. "
+                            "Preserve its changes; inspect only outstanding findings. If sufficient, submit HEAD as-is; "
+                            "otherwise minimally correct and commit on the original base. Return one final submit_deliverable JSON.")
             elif action == "review_deliverable":
                 if not submission or submission.submission_id != item.submission_id:
                     raise org.OrganizationConflict("review submission is stale or missing")

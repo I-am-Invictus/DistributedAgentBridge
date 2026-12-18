@@ -226,6 +226,30 @@ def main():
         base = data["base"]
         if not re.fullmatch(r"[a-f0-9]{40}", base):
             raise ValueError("exact base required")
+        if "checkpoint_files" in data:
+            files = data["checkpoint_files"]
+            if not isinstance(files, list) or not 1 <= len(files) <= 32 or any(
+                    not isinstance(p, str) or any(part in {"", ".", "..", ".git"}
+                    for part in p.split("/")) for p in files):
+                raise ValueError("invalid checkpoint scope")
+            # Start from the assignment base, not the worker-controlled index or HEAD.
+            with tempfile.TemporaryDirectory(prefix="checkpoint-") as temp:
+                env["GIT_INDEX_FILE"] = str(Path(temp) / "index")
+                git("read-tree", base)
+                tracked = set(git("ls-files", "-z", stdout=subprocess.PIPE).stdout.split(b"\0"))
+                for path in files:
+                    candidate = repo / path
+                    if candidate.is_dir() and not candidate.is_symlink():
+                        raise ValueError("checkpoint path must be a file")
+                    if os.path.lexists(candidate) or os.fsencode(path) in tracked:
+                        git("--literal-pathspecs", "add", "-A", "--", path)
+                tree = git("write-tree", stdout=subprocess.PIPE).stdout.strip().decode("ascii")
+                env.update(GIT_AUTHOR_DATE="@1 +0000", GIT_COMMITTER_DATE="@1 +0000")
+                revision = git("-c", "commit.gpgSign=false", "-c", "user.name=Worker Checkpoint", "-c",
+                               "user.email=checkpoint@example.invalid", "commit-tree", tree, "-p", base,
+                               input=b"Unsubmitted worker checkpoint\n", stdout=subprocess.PIPE).stdout.strip().decode("ascii")
+            sys.stdout.buffer.write((revision + "\n").encode())
+            sys.stdout.buffer.flush()
         git("pack-objects", "--revs", "--stdout", "--threads=1", input=f"{revision}\n^{base}\n".encode())
         return 0
     if verb == "verify":

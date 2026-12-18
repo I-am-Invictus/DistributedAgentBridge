@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -37,6 +39,41 @@ def repo(tmp_path):
     git(path, "commit", "-qm", "base")
     git(path, "branch", "delivery")
     return path
+
+
+def test_recover_worktree_without_mutating_or_submitting(repo, tmp_path, monkeypatch):
+    state = tmp_path / "worker"
+    subprocess.run(["git", "clone", "-q", str(repo), str(state / "repo")], check=True)
+    work = state / "repo"
+    (work / "source.txt").write_text("checkpoint\n")
+    (work / "scratch.txt").write_text("outside scope\n")
+    base = git(repo, "rev-parse", "HEAD")
+    secure = SecureExecution(SecureExecutionConfig(tmp_path / "quarantine", ("/usr/bin/false",)))
+    authoritative = VerifiedGit(repo, hardened=True)
+    binding = {"activation": "act-test", "base": base, "files": ["source.txt", "not-yet-created"],
+               "repo": authoritative.identity()}
+    identity, journal = secure._journal("worker", binding)
+    secure._save(journal, "failure.json", b"{}")
+
+    def invoke(verb, worker, payload, limit):
+        assert verb == "export" and worker == identity
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/s1-exec-runner.py"), verb],
+                                env=os.environ | {"STATE_DIRECTORY": str(state)}, input=json.dumps(payload).encode(),
+                                capture_output=True, check=True)
+        return result.returncode, result.stdout, result.stderr, None
+
+    monkeypatch.setattr(secure, "_invoke", invoke)
+    activation = SimpleNamespace(activation_id="act-test", session_id=identity)
+    checkpoint = secure.checkpoint(authoritative, activation, binding, lambda: None)
+    assert git(repo, "rev-parse", checkpoint + "^") == base
+    assert git(repo, "show", checkpoint + ":source.txt") == "checkpoint"
+    assert git(repo, "diff", "--name-only", base, checkpoint) == "source.txt"
+    assert git(work, "rev-parse", "HEAD") == base
+    assert git(work, "diff", "--cached", "--name-only") == ""
+    assert git(repo, "for-each-ref", "refs/agent-bridge/candidates") == ""
+    assert secure.checkpoint(authoritative, activation, binding, lambda: None) == checkpoint
+    with pytest.raises(IntegrationPrecheckError, match="origin does not match"):
+        secure.checkpoint(authoritative, activation, binding | {"files": ["scratch.txt"]}, lambda: None)
 
 
 def denial_script(paths, repo):

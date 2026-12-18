@@ -604,7 +604,8 @@ class ActivationCoordinator:
                 self._wake_pending = False
                 self.wakeup()
 
-    async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None, operator_note="") -> None:
+    async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None, operator_note="",
+                                      checkpoint_origin=None) -> None:
         secure = self.service.secure_execution
         pid, rid, revision = row["project_id"], row["responsibility_id"], row["revision"]
         self._authorize(principal, roles=frozenset({"worker"}), project_id=pid)
@@ -626,10 +627,29 @@ class ActivationCoordinator:
             if previous.git_base != base or not git.ancestor(base, candidate) or git.ancestor(candidate, base):
                 raise ActivationConflict("correction submission is not a verified child of the delivery base")
             start_revision = candidate
+        if checkpoint_origin is not None:
+            existing = self.ledger.find_by_origin(pid, SLOT_KIND_WORKER_TURN, origin_id, origin_revision)
+            if existing is not None:
+                return existing
+            expected = {"project": pid, "principal": principal.principal_id, "responsibility": rid,
+                        "revision": revision, "repo": git.identity(), "activation": checkpoint_origin.activation_id,
+                        "base": base, "files": task.authorized_files}
+
+            def current():
+                if not self.lease.owns() or git.ref(target) != base:
+                    raise ActivationConflict("checkpoint assignment base or runtime lease changed")
+                if self.service.organization._project(pid).metadata.get("execution_suspended"):
+                    raise ActivationConflict("checkpoint project execution is suspended")
+                item = self.service.organization._responsibility(pid, rid)
+                if (item.owner_id, item.revision, item.state) != (principal.principal_id, revision, "acknowledged"):
+                    raise ActivationConflict("checkpoint responsibility is no longer current")
+
+            start_revision = secure.checkpoint(git, checkpoint_origin, expected, current)
         context = self.service.organization.role_context(principal, org.ContextQuery(project_id=pid, responsibility_id=rid))
         instruction = json.dumps({"responsibility": context.model_dump(mode="json"),
                                   "responsibility_record": dict(self.service.organization._responsibility(pid, rid)),
                                    "base": base, "start_revision": start_revision, "operator_retry_note": operator_note,
+                                   "checkpoint_origin": checkpoint_origin.activation_id if checkpoint_origin else None,
                                   "action_protocol": action_protocol("worker")}, sort_keys=True)
         if secure.roles:
             instruction = build_isolated_instruction(self.service, principal, pid, instruction, responsibility_id=rid)
@@ -744,7 +764,8 @@ class ActivationCoordinator:
             expected_revision=row["revision"],
         )
 
-    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str, *, operator_note="") -> Activation:
+    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str, *, operator_note="",
+                                      recover_checkpoint=False) -> Activation:
         """Retry one failed or operator-reconciled turn without replaying an action."""
         self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
                         project_id=self.ledger.get_activation(activation_id).project_id)
@@ -776,6 +797,8 @@ class ActivationCoordinator:
                     or row["state"] not in {"assigned", "acknowledged"}:
                 raise ActivationConflict("failed execution responsibility is no longer retryable")
             bound, adapter = self._binding(failed.principal_id, failed.role)
+            if recover_checkpoint and (failed.role != "worker" or adapter is not None or row["state"] != "acknowledged"):
+                raise ActivationConflict("checkpoint recovery requires a confined acknowledged Worker assignment")
             if operator_note and (adapter is not None or not getattr(getattr(self.service, "secure_execution", None), "roles", None)):
                 raise ActivationConflict("operator notes require a confined role binding")
             retry_origin = f"retry:{failed.activation_id}"
@@ -783,6 +806,7 @@ class ActivationCoordinator:
                 return await self._dispatch_secure_worker(
                     row, self.service.organization._principals[failed.principal_id],
                     origin_id=retry_origin, origin_revision=0, operator_note=operator_note,
+                    checkpoint_origin=failed if recover_checkpoint else None,
                 )
             return await self._dispatch_responsibility(
                 row, self.service.organization._principals[failed.principal_id], (bound, adapter),
