@@ -36,7 +36,14 @@
   const countText = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
   const sectionLink = (state, view, title) => link(state.project, view, title);
   const activationLabels = {claimed: "Claimed; dispatch not confirmed", sending: "Dispatch in flight; live execution not confirmed", ambiguous: "Delivery uncertain", completed: "Activation completed", failed: "Activation failed", stopped: "Activation stopped", superseded: "Activation superseded", running: "Execution reported running", rejected: "Activation rejected"};
-  const activationLabel = a => Object.hasOwn(activationLabels, a?.status) ? activationLabels[a.status] : a?.status || "No activation observed";
+  const correctionLabel = a => {
+    const c = a?.action_correction;
+    const title = {correcting: "Correcting engineering action", successful: "Correction successful",
+      exhausted: "Blocked after correction attempts exhausted", blocked: "Engineering action correction blocked",
+      execution_blocked: "Correction model execution did not complete"}[c?.state];
+    return title ? `${title} (attempt ${c.attempt} of ${c.limit})` : "";
+  };
+  const activationLabel = a => correctionLabel(a) || (Object.hasOwn(activationLabels, a?.status) ? activationLabels[a.status] : a?.status || "No activation observed");
   const isActive = a => ["claimed", "sending", "ambiguous", "running"].includes(a.status);
   const activationRole = (state, a) => state.agents?.find(agent => (agent.principal_id && agent.principal_id === a.principal_id) || agent.activations?.some(item => item.activation_id === a.activation_id))?.role || (["a", "b"].includes(a.worker_slot) ? `worker_${a.worker_slot}` : a.role);
   const newestFirst = (a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) || String(b.activation_id || "").localeCompare(String(a.activation_id || ""));
@@ -50,6 +57,12 @@
     if (typeof outcome === "string") {
       try { outcome = JSON.parse(outcome); } catch (_) { /* Unstructured outcomes are available in diagnostics. */ }
     }
+    const correction = a.action_correction;
+    if (correction?.state === "correcting" || correction?.state === "successful") return null;
+    if (correction) return {
+      title: correctionLabel(a), message: receipt?.error || outcome?.diagnostic,
+      next: "Operator action required: inspect the original rejection and latest attempt before issuing new instructions. Do not rerun completed work.",
+    };
     if (["rejected", "failed"].includes(receipt?.status)) return {
       title: receipt.status === "rejected" ? "Action rejected" : "Action failed",
       message: receipt.error || outcome?.diagnostic,
@@ -65,7 +78,7 @@
   function activationDetails(a, key) {
     const receipt = a.action_receipt;
     const block = (title, value) => value != null && value !== "" ? `<h4>${title}</h4><pre>${esc(typeof value === "string" ? value : JSON.stringify(value, null, 2))}</pre>` : "";
-    return `<details class="org-diagnostic" data-preserve-key="${esc(key)}"><summary>Activation diagnostics</summary>${detail("Activation", a.activation_id)}${detail("Runtime status", a.status)}${detail("Principal", a.principal_id)}${detail("Responsibility", a.responsibility_id)}${detail("Session", a.session_id)}${detail("Endpoint", a.endpoint_key)}${detail("Observed model", a.model)}${detail("Claimed", stamp(a.created_at))}${a.sent_at ? detail("Dispatch recorded", stamp(a.sent_at)) : ""}${a.completed_at ? detail("Ended", stamp(a.completed_at)) : ""}${detail("Action receipt", receipt ? [receipt.action_kind, receipt.status].filter(Boolean).join(" · ") : "Not recorded")}${block("Receipt error", receipt?.error)}${block("Receipt result", receipt?.result)}${block("Runtime outcome", a.outcome)}</details>`;
+    return `<details class="org-diagnostic" data-preserve-key="${esc(key)}"><summary>Activation diagnostics</summary>${detail("Activation", a.activation_id)}${detail("Runtime status", a.status)}${detail("Principal", a.principal_id)}${detail("Responsibility", a.responsibility_id)}${detail("Session", a.session_id)}${detail("Endpoint", a.endpoint_key)}${detail("Observed model", a.model)}${detail("Claimed", stamp(a.created_at))}${a.sent_at ? detail("Dispatch recorded", stamp(a.sent_at)) : ""}${a.completed_at ? detail("Ended", stamp(a.completed_at)) : ""}${detail("Engineering action validation", receipt ? [receipt.action_kind, receipt.status].filter(Boolean).join(" · ") : "No action receipt recorded")}${a.action_correction ? detail("Correction", correctionLabel(a)) : ""}${block("Receipt error", receipt?.error)}${block("Receipt result", receipt?.result)}${block("Runtime outcome", a.outcome)}</details>`;
   }
 
   function activeElapsed(state, a) {
@@ -134,7 +147,7 @@
     const issues = [...latest.values()].filter(activationProblem);
     const chief = state.activations.find(a => a.role === "chief_engineer" && !a.responsibility_id);
     const instruction = state.activations.find(a => a.role === "chief_engineer" && !a.responsibility_id && a.instruction)?.instruction;
-    const noMilestone = rows.length ? "No milestone is currently active; see the roadmap." : !chief ? "No Chief instruction or milestone has been observed. Submit an objective to the Chief Engineer to start." : chief.status === "completed"
+    const noMilestone = rows.length ? "No milestone is currently active; see the roadmap." : !chief ? "No Chief instruction or milestone has been observed. Submit an objective to the Chief Engineer to start." : chief.action_correction?.state === "correcting" ? "The Chief is correcting a rejected engineering action. No milestone has been recorded yet." : chief.status === "completed"
       ? chief.action_receipt?.status === "rejected" ? "The Chief model finished, but its engineering action was rejected. No milestone was created. Review the failure before sending a correction."
         : chief.action_receipt?.status === "applied" ? "An applied action was recorded, but no milestone is visible in this read. Check the roadmap and refresh status."
         : "The Chief model finished without a recorded milestone creation. Review the turn before sending another instruction."

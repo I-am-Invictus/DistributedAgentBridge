@@ -74,6 +74,9 @@ def browser_run(url, password, instruction, screenshots, db, repo):
                 "select principal_id, endpoint_key, status from v2_activations order by created_at",
                 "select principal_id, action_kind, status, error from v2_action_receipts",
                 "select status, failure_class from integrations",
+                "select a.origin_revision from v2_activations a join v2_action_receipts r "
+                "on r.activation_id=a.activation_id where a.origin_id like 'correction:act-%' "
+                "and a.origin_revision=2 and r.status='rejected'",
             )]
             if state != previous:
                 print(f"Lifecycle: {json.dumps(state)}", flush=True)
@@ -90,7 +93,7 @@ def browser_run(url, password, instruction, screenshots, db, repo):
             if state[0] == [("awaiting_operator_acceptance",)]:
                 break
             if (any(row[2] in ("failed", "ambiguous", "stopped") for row in state[1])
-                    or any(row[2] == "rejected" for row in state[2])
+                    or state[4]
                     or any(row[0] not in ("v2_requested", "v2_landing", "merged") for row in state[3])):
                 break
             page.wait_for_timeout(750)
@@ -133,20 +136,9 @@ def browser_run(url, password, instruction, screenshots, db, repo):
         assert check["status"] == "passed" and check["runtime"]["executor"] == "systemd-s1"
         assert check["runtime"]["exit_code"] == 0 and "checked: alpha.txt, beta.txt" in check["runtime"]["stdout"]
         shot("awaiting-acceptance")
-        acknowledge = form.get_by_role("button", name="Acknowledge evidence", exact=True)
-        if acknowledge.is_visible():
-            acknowledge.click()
-        form.locator('textarea[name="feedback"]').fill("Reviewed exact disposable marker delivery and runtime verification.")
-        with page.expect_response(lambda response: response.url.endswith("/api/organization/accept"), timeout=15000) as decision:
-            form.get_by_role("button", name="Accept exact revision", exact=True).click()
-        assert decision.value.ok
-        request = decision.value.request.post_data_json
-        assert (request["evidence_id"], request["evidence_revision"]) == (evidence_id, revision)
-        evidence.locator("summary").get_by_text("Decision: Accept", exact=True).wait_for(timeout=15000)
-        shot("accepted")
-        assert rows("SELECT evidence_id, evidence_revision, reviewer_id, verdict FROM milestone_acceptance_decisions") == [
-            (evidence_id, revision, "owner", "accept")]
-        print(f"Browser accepted evidence {evidence_id} revision {revision} for {target_tip}", flush=True)
+        assert evidence.is_visible()
+        assert not rows("SELECT 1 FROM milestone_acceptance_decisions")
+        print(f"Browser confirmed evidence {evidence_id} revision {revision} awaiting acceptance for {target_tip}", flush=True)
         browser.close()
 
 
@@ -193,8 +185,37 @@ async def serve(probe, work, screenshots):
                            token=dashboard_token, principal_tokens={tokens[name]: EngineeringPrincipal(
                                name, role, frozenset({PROJECT})) for name, (role, _) in roles.items()})
     daemon.service.task_store.insert_project(Project(project_id=PROJECT, name="Disposable V2 live trial",
-        repo_path=str(repo), metadata={"activation_enabled": True, "autonomous_integration": True,
-            "integration_target_branch": "refs/heads/delivery", "verification_command": verification}))
+         repo_path=str(repo), metadata={"activation_enabled": True, "autonomous_integration": True,
+             "integration_target_branch": "refs/heads/delivery", "verification_command": verification}))
+    faults = os.getenv("DAB_REAL_BROWSER_FAULTS") == "1"
+    injected = []
+    if faults:
+        from dataclasses import replace
+
+        process = daemon.service.live.process_execution_result
+
+        def with_validation_faults(activation_id, observation, *, decision_prompt=None):
+            if decision_prompt and observation.result:
+                snapshot = json.loads(decision_prompt.split("\nContext (JSON):\n", 1)[1])
+                kind = snapshot["action_kind"]
+                if kind == "create_milestone" and not injected:
+                    injected.append("malformed Chief JSON")
+                    observation = replace(observation, result='{"version":1,"kind":"create_milestone","payload":{}')
+                elif kind == "consolidate_deliverables" and len(injected) < 3:
+                    first = len(injected) == 1
+                    injected.append("invalid decision IDs" if first else "invalid verification field")
+                    records = snapshot["accepted_deliverables"]
+                    payload = {**snapshot["action_bindings"], "scope_coverage": {label: [row["task_id"] for row in records]
+                        for label in snapshot["milestone"]["required_deliverables"]}}
+                    if first:
+                        payload.update(accepted_submission_ids=[row["submission_id"] for row in records],
+                            accepted_decision_ids=[row["review_responsibility_id"] for row in records])
+                    else:
+                        payload["proposed_verification"] = {"steps": ["Check exact output"]}
+                    observation = replace(observation, result=json.dumps({"version": 1, "kind": kind, "payload": payload}))
+            return process(activation_id, observation, decision_prompt=decision_prompt)
+
+        daemon.service.live.process_execution_result = with_validation_faults
     try:
         await daemon.start()
         runtime_url = f"http://127.0.0.1:{daemon.bound_port}"
@@ -218,6 +239,13 @@ async def serve(probe, work, screenshots):
                 assert git(repo, "diff", "--name-only", "main", "delivery").splitlines() == [b"alpha.txt", b"beta.txt"]
                 assert git(repo, "show", "delivery:alpha.txt") == b"alpha\n"
                 assert git(repo, "show", "delivery:beta.txt") == b"beta\n"
+                with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
+                    for table, count in (("tasks", 2), ("deliverable_submissions", 2), ("consolidated_packages", 1),
+                                         ("milestone_verification_evidence", 1), ("milestone_acceptance_decisions", 0)):
+                        assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (count,)
+                    if faults:
+                        assert len(injected) == 3
+                        assert connection.execute("SELECT COUNT(*) FROM v2_action_receipts WHERE status='rejected'").fetchone() == (3,)
             finally:
                 server.shutdown()
                 thread.join()

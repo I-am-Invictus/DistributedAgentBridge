@@ -129,3 +129,21 @@ def test_overview_uses_milestone_counts_and_shows_rejected_receipt_separately(wo
     pages["tasks", ""]["next_cursor"] = None
     page.evaluate("organizationView.refresh(document.querySelector('#root'))")
     expect(page.get_by_text("1 task in this milestone", exact=True)).to_be_visible()
+
+
+@pytest.mark.parametrize(("state", "title", "blocked"), [
+    ("correcting", "Correcting engineering action", False),
+    ("successful", "Correction successful", False),
+    ("exhausted", "Blocked after correction attempts exhausted", True),
+    ("execution_blocked", "Correction model execution did not complete", True),
+])
+def test_overview_distinguishes_correction_from_execution(workspace, state, title, blocked):
+    page, _, _ = workspace
+    activation = {"activation_id": "rejected", "role": "chief_engineer", "status": "completed",
+        "action_receipt": {"action_kind": "invalid", "status": "rejected", "error": "Missing closing brace"},
+        "action_correction": {"state": state, "attempt": 2, "limit": 2}}
+    page.evaluate("a => mount('overview', [], '', {activations: [a]})", activation)
+    expect(page.get_by_role("button", name="Chief Engineer", exact=False)).to_contain_text(f"{title} (attempt 2 of 2)")
+    expect(page.locator(".org-issue")).to_have_count(int(blocked))
+    if blocked:
+        expect(page.locator(".org-issue")).to_contain_text("Operator action required")

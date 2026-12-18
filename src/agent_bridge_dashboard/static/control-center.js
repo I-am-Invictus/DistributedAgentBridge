@@ -391,6 +391,16 @@
   function actionSummary(activation) {
     const receipt = activation?.action_receipt;
     const kind = receipt?.action_kind?.replaceAll("_", " ");
+    const correction = activation?.action_correction;
+    if (correction) {
+      const attempt = `Correction attempt ${correction.attempt} of ${correction.limit}.`;
+      const rejection = receipt?.status === "rejected" ? ` Action rejected: ${receipt.error || "reason not recorded"}.` : "";
+      if (correction.state === "correcting") return `Correcting engineering action. ${attempt}${rejection}`;
+      if (correction.state === "successful") return `Correction successful. ${attempt}${rejection}`;
+      const reason = correction.state === "exhausted" ? "Blocked after correction attempts exhausted."
+        : correction.state === "execution_blocked" ? "Correction model execution did not complete." : "Engineering action correction blocked.";
+      return `${reason} ${attempt}${rejection} Operator action required: inspect the rejection and latest attempt before sending new instructions.`;
+    }
     if (receipt?.status === "rejected") return `Engineering action rejected${kind && kind !== "invalid" ? ` (${kind})` : ""}: ${receipt.error || "reason not recorded"}. No change was applied by this action. Review the evidence before sending a correction.`;
     if (receipt?.status === "applied") return kind === "create milestone"
       ? "Milestone created. Check Overview for planning and delegation."
