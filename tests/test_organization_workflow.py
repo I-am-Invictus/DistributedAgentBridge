@@ -529,7 +529,7 @@ async def test_two_worker_workflow_restarts_and_concurrent_review(runtime):
     assert projected["receipt_acknowledged_by"] == "manager"
 
 
-async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD"):
+async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD", autonomous=None):
     start, call, db, _ = runtime
     daemon = await start()
     repo = db.parent / "repo"
@@ -537,7 +537,7 @@ async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD
     await call(daemon, "chief", "v2_configure_integration", 403, request_id="config-no", target_branch=TARGET,
                verification_command=command)
     await call(daemon, "operator", "v2_configure_integration", request_id="config-yes", target_branch=TARGET,
-               verification_command=command)
+               verification_command=command, autonomous_integration=autonomous)
     await call(daemon, "chief", "v2_cancel_responsibility", **key(bob, "cancel-bob"), reason="fixture single task")
     base = git(repo, "rev-parse", TARGET)
     if case == "foreign":
@@ -577,8 +577,17 @@ async def approved_intent(runtime, case, *, command="git diff --check HEAD^ HEAD
                           verdict="approve", feedback="fixture approval")
     args = dict(**package_ref, milestone_id=milestone_id, expected_revision=approved["milestone"]["revision"],
                 package_decision_id=approved["decision"]["decision_id"], submission_id=sub, target_tip=target)
-    intent = await call(daemon, "chief", "v2_request_integration", 409 if case == "digest" else 200,
-                        **args, request_id="intent")
+    if autonomous:
+        for _ in range(80):
+            records = daemon.service.task_store.list_integrations()
+            if records and records[0].status == "verification_failed":
+                break
+            await asyncio.sleep(.025)
+        assert records and records[0].status == "verification_failed"
+        intent = await call(daemon, "chief", "v2_integration_status", integration_id=records[0].integration_id)
+    else:
+        intent = await call(daemon, "chief", "v2_request_integration", 409 if case == "digest" else 200,
+                            **args, request_id="intent")
     return daemon, repo, target, args, intent, alice["task_id"]
 
 
@@ -616,6 +625,57 @@ async def test_digest_is_not_an_integrable_artifact(runtime):
     daemon, repo, target, _, _, _ = await approved_intent(runtime, "digest")
     assert git(repo, "rev-parse", TARGET) == target
     assert daemon.service.task_store.list_integrations() == []
+
+
+async def test_operator_referral_preserves_both_assignments_and_is_idempotent(runtime):
+    start, call, _, _ = runtime
+    daemon = await start()
+    _, (work, _) = await begin(daemon, call)
+    payload = {**key(work, "owner-referral"), "intent": "escalation", "instructions": "Clarify the output contract."}
+    await call(daemon, "alice", "v2_refer_responsibility", 403, **payload)
+    await call(daemon, "owner", "v2_refer_responsibility", 403, project_id="q", **payload)
+    before = await call(daemon, "owner", "v2_project_projection", section="tasks")
+    result = await call(daemon, "owner", "v2_refer_responsibility", **payload)
+    assert result["recipient_id"] == "manager" and result["content"] == payload["instructions"]
+    assert result == await call(daemon, "owner", "v2_refer_responsibility", **payload)
+    await call(daemon, "owner", "v2_refer_responsibility", 409, **(payload | {"instructions": "Different"}))
+    assert before == await call(daemon, "owner", "v2_project_projection", section="tasks")
+
+
+async def test_failed_delivery_waits_for_owner_and_reuses_approved_intent(runtime, monkeypatch):
+    _, call, _, _ = runtime
+    def fail_once(*args, **kwargs):
+        return {"status": "failed", "exit_code": 1, "output_tail": "controlled failure"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VerifiedGit, "verify", fail_once)
+        daemon, repo, target, args, intent, task_id = await approved_intent(runtime, "owner-delivery-retry", autonomous=True)
+        iid = intent["integration"]["integration_id"]
+        handoffs = daemon.service.handoffs
+        approval = next(e for e in daemon.service.store.list_events() if e.kind == "v2.package.reviewed")
+        await handoffs.reconcile()
+    failed = await call(daemon, "chief", "v2_integration_status", integration_id=iid)
+    assert failed["integration"]["status"] == "verification_failed"
+    assert git(repo, "rev-parse", TARGET) == target
+    await handoffs._deliver_event(approval)
+    assert git(repo, "rev-parse", TARGET) == target
+    projection = await call(daemon, "owner", "v2_project_projection", section="roadmap")
+    failure = projection["active_milestone"]["delivery_failure"]
+    assert failure["retry_available"]
+    payload = dict(milestone_id=args["milestone_id"], expected_revision=args["expected_revision"],
+                   failure_event_id=failure["failure_event_id"], reason="Transient fixture verifier failure")
+    await call(daemon, "chief", "v2_retry_delivery", 403, request_id="unauthorized", **payload)
+    receipt = await call(daemon, "owner", "v2_retry_delivery", request_id="retry-exact-package", **payload)
+    assert receipt == await call(daemon, "owner", "v2_retry_delivery", request_id="retry-exact-package", **payload)
+    await call(daemon, "owner", "v2_retry_delivery", 409, request_id="duplicate-delivery", **payload)
+    for _ in range(80):
+        state = await call(daemon, "owner", "v2_project_projection", section="roadmap")
+        if daemon.service.task_store.get_task(task_id).state == TaskState.COMPLETED:
+            break
+        await asyncio.sleep(.025)
+    assert state["active_milestone"]["milestone"]["status"] in {"verification", "awaiting_operator_acceptance"}, state
+    assert daemon.service.task_store.get_task(task_id).state == TaskState.COMPLETED
+    assert [x.integration_id for x in daemon.service.task_store.list_integrations()] == [iid]
 
 
 @pytest.mark.parametrize("crash", ["before-checkpoint", "before-landing", "after-landing", "ambiguous-return"])

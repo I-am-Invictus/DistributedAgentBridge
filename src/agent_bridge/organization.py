@@ -305,6 +305,17 @@ class RunIntegration(IntegrationQuery):
     abandon_unobserved: bool = False
 
 
+class RetryDelivery(MilestoneMutation):
+    failure_event_id: int = Field(ge=1)
+    reason: Text
+
+
+class DeliveryRetryReceipt(BaseModel):
+    milestone_id: str
+    retry_event_id: int
+    status: Literal["requested"] = "requested"
+
+
 class VerifiedIntegrationResult(BaseModel):
     integration: Integration
     package_decision_id: str
@@ -434,6 +445,11 @@ class SendCommunication(Mutation):
     evidence_id: Identifier | None = None
 
 
+class ReferResponsibility(ResponsibilityMutation):
+    intent: Literal["revision", "escalation", "cancellation"]
+    instructions: Text
+
+
 class CommunicationQuery(ProjectQuery):
     communication_id: Identifier
 
@@ -497,7 +513,7 @@ class Organization:
             with self._conn:
                 yield
 
-    def _mutate(self, op, principal, role, params, effect, *, allow_suspended=False):
+    def _mutate(self, op, principal, role, params, effect, *, allow_suspended=False, notify=True):
         self._authorize(principal, role, params.project_id)
         key = (principal.principal_id, params.project_id, params.request_id)
         payload = params.model_dump(mode="json")
@@ -531,7 +547,7 @@ class Organization:
                 (*key, fingerprint, result.model_dump_json()),
             )
             result_payload = result.model_dump(mode="json")
-        if self._on_commit is not None:
+        if notify and self._on_commit is not None:
             self._on_commit(params.project_id)
         return result_payload
 
@@ -1664,7 +1680,39 @@ class Organization:
             raise KeyError("unknown communication in project")
         return Communication(**dict(row))
 
-    def send_communication(self, principal, params: SendCommunication):
+    def _intervention_supervisor(self, item, intent):
+        if item.owner_role not in {"worker", "engineering_manager"} or item.state not in {"assigned", "acknowledged"}:
+            return None
+        role = "engineering_manager" if item.owner_role == "worker" and intent == "escalation" else "chief_engineer"
+        if role == "engineering_manager":
+            row = self._conn.execute("SELECT owner_id FROM engineering_responsibilities WHERE project_id=? AND milestone_id=? "
+                                     "AND kind='planning' ORDER BY created_at DESC LIMIT 1",
+                                     (item.project_id, item.milestone_id)).fetchone()
+            target = self._principals.get(row[0]) if row else None
+            return target if target and target.role == role and item.project_id in target.projects else None
+        matches = [p for p in self._principals.values() if p.role == role and item.project_id in p.projects]
+        return matches[0] if len(matches) == 1 else None
+
+    def refer_responsibility(self, principal, params: ReferResponsibility):
+        def effect(_):
+            item = self._current(principal, params, owner=False)
+            target = self._intervention_supervisor(item, params.intent)
+            if target is None:
+                raise OrganizationConflict("no unambiguous supervising principal for this intervention")
+            event = self._store._insert_event(
+                kind="v2.responsibility.referred", entity_type="responsibility", entity_id=item.responsibility_id,
+                project_id=item.project_id, payload={"actor": principal.principal_id, "request_id": params.request_id,
+                    "intent": params.intent, "revision": item.revision, "recipient_id": target.principal_id,
+                    "instructions": params.instructions})
+            return self.send_communication(principal, SendCommunication(
+                project_id=item.project_id, request_id=params.request_id, related_event_id=event,
+                idempotency_key=f"referral:{event}", recipient_id=target.principal_id,
+                communication_type=f"operator_{params.intent}", content=params.instructions,
+                milestone_id=item.milestone_id, task_id=item.task_id, responsibility_id=item.responsibility_id,
+            ), _within_mutation=True)
+        return self._mutate("refer_responsibility", principal, "product_owner", params, effect, allow_suspended=True, notify=False)
+
+    def send_communication(self, principal, params: SendCommunication, *, _within_mutation=False):
         def effect(_):
             recipient = self._principals.get(params.recipient_id)
             self._authorize(recipient, recipient.role if recipient else "", params.project_id)
@@ -1718,6 +1766,8 @@ class Organization:
             self._audit(principal, params, "communication.created", "communication", communication.communication_id,
                         recipient_id=recipient.principal_id, related_event_id=params.related_event_id)
             return communication
+        if _within_mutation:
+            return effect(None)
         return self._mutate("send_communication", principal,
                             {"chief_engineer", "engineering_manager", "worker", "product_owner", "runtime_service"},
                             params, effect)
@@ -2079,6 +2129,40 @@ class Organization:
                                                 "reason": "recover approved package"},
             )
             return self._integration_record(project_id, integration_id)[0]
+
+    def _delivery_failure(self, project, milestone):
+        record = self._conn.execute(
+            "SELECT id, payload FROM events WHERE project_id=? AND entity_id=? "
+            "AND kind='v2.delivery.failed' ORDER BY id DESC LIMIT 1",
+            (project.project_id, milestone.milestone_id),
+        ).fetchone()
+        if not record:
+            return None
+        failure = json.loads(record["payload"])
+        if failure["milestone_revision"] != milestone.revision or milestone.status != "verification":
+            return None
+        retry = self._conn.execute(
+            "SELECT id FROM events WHERE project_id=? AND entity_id=? AND kind='v2.delivery.retry_requested' "
+            "AND json_extract(payload, '$.decision_id')=? LIMIT 1",
+            (project.project_id, milestone.milestone_id, failure["decision_id"]),
+        ).fetchone()
+        retryable = failure["retryable"] and bool(project.metadata.get("autonomous_integration")) \
+            and not project.metadata.get("execution_suspended") and not retry
+        return {**failure, "failure_event_id": record["id"], "retry_available": bool(retryable),
+                "retry_event_id": retry["id"] if retry else None}
+
+    def retry_delivery(self, principal, params: RetryDelivery):
+        def effect(project):
+            milestone = self._milestone(params.project_id, params.milestone_id)
+            failure = self._delivery_failure(project, milestone)
+            if (milestone.revision != params.expected_revision or not failure
+                    or failure["failure_event_id"] != params.failure_event_id or not failure["retry_available"]):
+                raise OrganizationConflict("no current retryable delivery failure, or the one recovery attempt was already authorized")
+            event_id = self._store._insert_event(kind="v2.delivery.retry_requested", entity_type="milestone",
+                entity_id=milestone.milestone_id, project_id=project.project_id,
+                payload={**failure, "actor": principal.principal_id, "request_id": params.request_id, "reason": params.reason})
+            return DeliveryRetryReceipt(milestone_id=milestone.milestone_id, retry_event_id=event_id)
+        return self._mutate("retry_delivery", principal, "product_owner", params, effect)
 
     def _observe_integration(self, principal, params, git, record):
         """Called only under the write transaction; never writes to Git."""

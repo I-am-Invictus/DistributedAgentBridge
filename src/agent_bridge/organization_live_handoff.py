@@ -17,7 +17,7 @@ from typing import Any
 from . import organization as org
 from .runtime.identity import EngineeringPrincipal
 from .organization import OrganizationConflict
-from .verified_git import VerifiedGit
+from .verified_git import IntegrationPrecheckError, VerifiedGit
 
 logger = logging.getLogger(__name__)
 
@@ -319,7 +319,7 @@ class EngineeringHandoffCoordinator:
         return True
 
     async def _auto_deliver(self, project_id: str, package_id: str, package_revision: int,
-                            decision_id: str, milestone_id: str, chief_id: str) -> None:
+                            decision_id: str, milestone_id: str, chief_id: str, *, recovering=False) -> None:
         project = self.organization._project(project_id)
         if not project.metadata.get("autonomous_integration"):
             return
@@ -331,11 +331,22 @@ class EngineeringHandoffCoordinator:
         package = self.organization._package(project_id, package_id, package_revision)
         milestone_id = package.milestone_id
         milestone = self.organization._milestone(project_id, milestone_id)
+        if milestone.status != "verification":
+            return
+        if project.metadata.get("execution_suspended"):
+            raise OrganizationConflict("project execution is suspended")
         target_ref = project.metadata.get("integration_target_branch")
         command = project.metadata.get("verification_command")
         if not isinstance(target_ref, str) or not isinstance(command, str):
             raise OrganizationConflict("automatic delivery is not configured")
         git = VerifiedGit(project.repo_path)
+        if recovering and self.store.connection.execute(
+            "SELECT 1 FROM v2_integration_intents v JOIN integrations i USING(integration_id) "
+            "WHERE v.project_id=? AND v.package_decision_id=? "
+            "AND i.status NOT IN ('merged','verification_failed','v2_requested') LIMIT 1",
+            (project_id, decision_id),
+        ).fetchone():
+            raise OrganizationConflict("package includes an integration that requires Chief reconciliation")
         pending = []
         for submission_id in sorted(package.submission_ids):
             row = self.store.connection.execute(
@@ -366,7 +377,7 @@ class EngineeringHandoffCoordinator:
                 integration_id, status = intent[0], intent[1]
             if status == "merged":
                 continue
-            if status == "verification_failed":
+            if status == "verification_failed" and recovering:
                 recovered = self.organization.retry_failed_integration(
                     chief, project_id, integration_id
                 )
@@ -386,7 +397,7 @@ class EngineeringHandoffCoordinator:
             integration = result.integration if hasattr(result, "integration") else result["integration"]
             integration_status = integration.status if hasattr(integration, "status") else integration["status"]
             if integration_status != "merged":
-                raise OrganizationConflict("automatic integration did not produce verified landing")
+                raise OrganizationConflict(f"automatic integration did not produce verified landing: {integration_status}")
         if not self.service.live.lease.owns():
             raise OrganizationConflict("runtime lease was lost before automatic verification")
         target_tip = git.ref(target_ref)
@@ -408,6 +419,45 @@ class EngineeringHandoffCoordinator:
                 package_decision_id=decision_id, product_owner_id=owners[0], checks=checks,
             ),
         )
+
+    async def _deliver_event(self, event, *, recovering=False):
+        payload = event.payload
+        pid, decision = event.project_id, payload["decision_id"]
+        package_id = payload["package_id"] if recovering else event.entity_id
+        mid = self.organization._package(pid, package_id, payload["package_revision"]).milestone_id
+        chief = payload["chief_id"] if recovering else payload["actor"]
+        project = self.organization._project(pid)
+        milestone = self.organization._milestone(pid, mid)
+        if not project.metadata.get("autonomous_integration") or milestone.status != "verification":
+            return
+        if recovering and milestone.revision != payload["milestone_revision"]:
+            return
+        if self.store.connection.execute(
+            "SELECT 1 FROM events WHERE project_id=? AND entity_id=? AND kind='v2.delivery.failed' "
+            "AND json_extract(payload, '$.source_event_id')=? LIMIT 1", (pid, mid, event.id),
+        ).fetchone():
+            return
+        try:
+            if recovering:
+                if self.store.connection.execute(
+                    "SELECT 1 FROM events WHERE project_id=? AND entity_id=? AND kind='v2.delivery.retry_started' "
+                    "AND json_extract(payload, '$.source_event_id')=? LIMIT 1", (pid, mid, event.id),
+                ).fetchone():
+                    raise OrganizationConflict("delivery recovery was interrupted; Chief inspection is required before any further attempt")
+                self.store.append_event(kind="v2.delivery.retry_started", entity_type="milestone", entity_id=mid,
+                                        project_id=pid, payload={"source_event_id": event.id})
+            await self._auto_deliver(pid, package_id, payload["package_revision"], decision, mid, chief, recovering=recovering)
+        except (OrganizationConflict, IntegrationPrecheckError) as exc:
+            states = {row[0] for row in self.store.connection.execute(
+                "SELECT i.status FROM v2_integration_intents v JOIN integrations i USING(integration_id) "
+                "WHERE v.project_id=? AND v.package_decision_id=?", (pid, decision),
+            )}
+            retryable = not recovering and bool(states) and states <= {"merged", "verification_failed", "v2_requested"}
+            retryable = retryable and ("verification_failed" in states or states == {"merged"})
+            self.store.append_event(kind="v2.delivery.failed", entity_type="milestone", entity_id=mid, project_id=pid,
+                payload={"source_event_id": event.id, "milestone_id": mid, "milestone_revision": milestone.revision,
+                         "package_id": package_id, "package_revision": payload["package_revision"],
+                         "decision_id": decision, "chief_id": chief, "retryable": retryable, "reason": str(exc)[:500]})
 
     async def reconcile(self) -> int:
         """Process committed events once, replaying safely after interruption."""
@@ -431,10 +481,9 @@ class EngineeringHandoffCoordinator:
                     if not await self._schedule_action_continuation(event):
                         break
                     if event.kind == "v2.package.reviewed" and event.payload.get("verdict") == "approve":
-                        await self._auto_deliver(
-                            event.project_id, event.entity_id, event.payload["package_revision"],
-                            event.payload["decision_id"], event.payload.get("milestone_id"), event.payload["actor"],
-                        )
+                        await self._deliver_event(event)
+                    elif event.kind == "v2.delivery.retry_requested":
+                        await self._deliver_event(event, recovering=True)
                 self.store.set_consumer_cursor(CONSUMER, event.id)
                 processed += 1
             return processed

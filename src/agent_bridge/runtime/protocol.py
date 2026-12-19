@@ -470,12 +470,15 @@ class V2ActivationStatusParams(_StrictParams):
 
 class V2ActivationRetryParams(_StrictParams):
     activation_id: str = Field(min_length=1)
+    project_id: str | None = None
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
     operator_note: str = Field(default="", max_length=1800)
     recover_checkpoint: bool = False
 
 
 class V2ActivationReconcileParams(_StrictParams):
     activation_id: str = Field(min_length=1)
+    project_id: str | None = None
     request_id: str = Field(min_length=1, max_length=128)
     authorization: str = Field(min_length=1, max_length=64)
     expected_status: str = Field(min_length=1, max_length=32)
@@ -917,16 +920,21 @@ async def _op_v2_activation_status(service: Any, params: V2ActivationStatusParam
 
 async def _op_v2_activation_retry(service: Any, params: V2ActivationRetryParams, principal: Any) -> V2ActivationResponse:
     activation = service.live.status(params.activation_id)
+    if params.project_id is not None and activation.project_id != params.project_id:
+        raise KeyError("activation not found in project")
     from .identity import authorize
     authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
     result = await service.live.retry_failed_activation(principal, params.activation_id,
                                                         operator_note=params.operator_note,
-                                                        recover_checkpoint=params.recover_checkpoint)
+                                                         recover_checkpoint=params.recover_checkpoint,
+                                                         request_id=params.request_id)
     return V2ActivationResponse(activation=result.model_dump(mode="json"))
 
 
 async def _op_v2_activation_reconcile(service: Any, params: V2ActivationReconcileParams, principal: Any) -> V2ActivationResponse:
     activation = service.live.status(params.activation_id)
+    if params.project_id is not None and activation.project_id != params.project_id:
+        raise KeyError("activation not found in project")
     from .identity import authorize
     authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=activation.project_id)
     result, reconciliation = await service.live.reconcile_ambiguous(
@@ -989,6 +997,9 @@ async def _op_v2_activation_list(service: Any, params: V2ActivationListParams, p
                     key: (json.loads(reconciliation[key]) if key == "checks" else reconciliation[key])
                     for key in reconciliation.keys()
                 }
+        for row, record in zip(rows, records, strict=True):
+            record["recovery"] = service.live.recovery_options(row)
+        for record in records:
             if attempt := corrections.get(CORRECTION_ORIGIN + record["activation_id"]):
                 number, execution, action = attempt["origin_revision"], attempt["status"], attempt["action_status"]
             elif record["origin_id"].startswith(CORRECTION_ORIGIN) and 1 <= record["origin_revision"] <= CORRECTION_LIMIT:
@@ -1140,6 +1151,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("submit_deliverable", org.SubmitDeliverable, org.SubmissionResult),
     _organization_operation("review_deliverable", org.ReviewDeliverable, org.ReviewResult),
     _organization_operation("grant_correction_revision", org.GrantCorrectionRevision, Task),
+    _organization_operation("refer_responsibility", org.ReferResponsibility, org.Communication),
+    _organization_operation("retry_delivery", org.RetryDelivery, org.DeliveryRetryReceipt),
     _organization_operation("responsibility_queue", org.QueueQuery, org.QueueResult),
     _organization_operation("accepted_deliverables", org.ConsolidationQuery, org.ConsolidationResult),
     _organization_operation("consolidate_deliverables", org.ConsolidateDeliverables, org.ConsolidationCommitResult),

@@ -68,6 +68,23 @@ def project_projection(org, principal, params):
             ).fetchone()
             return dict(activation) if activation else None
 
+        def open_responsibility(row):
+            observed = activation(row)
+            referrals = {}
+            if principal.role == "product_owner":
+                item = org._responsibility(pid, row["responsibility_id"])
+                for intent in ("revision", "escalation", "cancellation"):
+                    if target := org._intervention_supervisor(item, intent):
+                        referrals[intent] = target.principal_id
+            result = {"responsibility": dict(row), "activation": observed, "referrals": referrals, **waiting(row)}
+            if not observed and row["state"] in {"assigned", "acknowledged"} and not suspended:
+                block = conn.execute("SELECT payload, ts FROM events WHERE project_id=? AND entity_id=? "
+                    "AND kind='v2.dispatch.blocked' ORDER BY id DESC LIMIT 1", (pid, row["responsibility_id"])).fetchone()
+                if block and (diagnostic := json.loads(block[0]))["revision"] == row["revision"]:
+                    result.update(scheduling={**diagnostic, "observed_at": block[1]}, waiting_reason=diagnostic["reason"],
+                                  next_action="Inspect the recorded dispatch blocker before retrying")
+            return result
+
         def roadmap(row):
             milestone = TaskStore._row_to_milestone(row)
             deps = org._dependencies(milestone.milestone_id)
@@ -90,8 +107,12 @@ def project_projection(org, principal, params):
             elif status == "verification":
                 wait = {"waiting_reason": "Awaiting verified integration or milestone checks", "next_action": "Approving Chief Engineer: verify the approved package"}
             progress = dict(conn.execute("SELECT state, count(*) FROM tasks WHERE project_id=? AND milestone_id=? GROUP BY state", (pid, row["milestone_id"])).fetchall())
+            delivery = org._delivery_failure(project, milestone)
+            if delivery and not suspended:
+                display = "blocked"
+                wait = {"waiting_reason": delivery["reason"], "next_action": "Product Owner: authorize delivery retry" if delivery["retry_available"] else "Chief Engineer: inspect delivery evidence"}
             return {"milestone": milestone.model_dump(mode="json"), "display_status": display, "depends_on": deps,
-                    "task_counts": progress, **wait}
+                    "task_counts": progress, "delivery_failure": delivery, **wait}
 
         active = conn.execute("SELECT * FROM milestones WHERE project_id=? AND lifecycle='v2' AND status IN ('planning','executing','engineering_review','verification','awaiting_operator_acceptance')", (pid,)).fetchone()
         cursor = None
@@ -115,7 +136,8 @@ def project_projection(org, principal, params):
                 if params.section == "roadmap":
                     item = roadmap(row)
                 elif params.section == "responsibilities":
-                    item = {"responsibility": item, "activation": activation(row), **waiting(row)}
+                    item = open_responsibility(row)
+                    item["responsibility"].pop("page_key", None)
                 elif params.section == "communications":
                     item = org._communication(pid, row["communication_id"]).model_dump(mode="json")
                     item.pop("idempotency_key", None)
@@ -124,14 +146,38 @@ def project_projection(org, principal, params):
                     r = conn.execute("SELECT * FROM engineering_responsibilities WHERE project_id=? AND task_id=? AND state IN ('assigned','acknowledged')", (pid, task_id)).fetchone()
                     submissions = [dict(s) for s in conn.execute("SELECT * FROM deliverable_submissions WHERE task_id=? ORDER BY revision DESC LIMIT 20", (task_id,))]
                     decisions = [decision.model_dump(mode="json") for s in submissions if (decision := org._decision(s["submission_id"]))]
-                    integrations = [dict(i) for i in conn.execute("SELECT i.status,i.integration_id,i.merged_commit,v.candidate_commit,v.submission_id FROM v2_integration_intents v JOIN integrations i USING(integration_id) WHERE v.project_id=? AND v.task_id=? ORDER BY v.updated_at DESC LIMIT 20", (pid, task_id))]
+                    integrations = [dict(i) for i in conn.execute("SELECT i.status,i.integration_id,i.merged_commit,i.failure_class,i.conflict_notes,v.candidate_commit,v.submission_id FROM v2_integration_intents v JOIN integrations i USING(integration_id) WHERE v.project_id=? AND v.task_id=? ORDER BY v.updated_at DESC LIMIT 20", (pid, task_id))]
                     item = {"task": TaskStore._row_to_task(row).model_dump(mode="json"), "submissions": submissions, "decisions": decisions, "integrations": integrations}
                     if r:
-                        item.update(responsibility=dict(r), activation=activation(r), **waiting(r))
-                    elif row["state"] == "AWAITING_INTEGRATION":
+                        item.update(open_responsibility(r))
+                    if row["state"] == "READY":
+                        observed = item.get("activation")
+                        if suspended:
+                            code, reason = "suspended", "Project execution is suspended"
+                        elif not project.metadata.get("activation_enabled"):
+                            code, reason = "dispatch_disabled", "Project activation is disabled"
+                        elif not r or (r["owner_id"] not in org._principals):
+                            code, reason = "prerequisite_missing", "No configured assignee for the open responsibility"
+                        elif item.get("scheduling"):
+                            code, reason = item["scheduling"]["code"], item["scheduling"]["reason"]
+                        elif observed and observed["status"] in {"failed", "ambiguous"}:
+                            code, reason = "execution_issue", "The last activation failed or its delivery is uncertain; see the execution record"
+                        elif observed and observed["status"] in {"claimed", "sending"}:
+                            code, reason = "dispatch_in_progress", "A claim or send is recorded; execution capacity is not confirmed"
+                        else:
+                            code, reason = "unknown", "No authoritative queue or capacity record for this READY assignment"
+                        item.setdefault("scheduling", {"code": code, "reason": reason})
+                        item["waiting_reason"] = reason
+                    elif not r and row["state"] == "AWAITING_INTEGRATION":
                         item.update(waiting_reason="Manager accepted the deliverable; Git landing is not yet verified", next_action="Chief Engineer: review the consolidated package and authorize integration")
-                    elif row["state"] == "COMPLETED":
+                    elif not r and row["state"] == "COMPLETED":
                         item.update(waiting_reason="Verified Git landing recorded", next_action="See milestone verification and Product Owner acceptance")
+                    if (principal.role == "product_owner" and not suspended and submissions
+                            and row["state"] == "AWAITING_REVIEW" and not org._decision(submissions[0]["submission_id"])
+                            and not item["task"]["metadata"].get("operator_correction_granted")
+                            and submissions[0]["revision"] == item["task"]["metadata"].get("max_deliverable_revisions")
+                            and org._milestone(pid, row["milestone_id"]).status == "executing"):
+                        item["correction_grant"] = submissions[0]["submission_id"]
                 else:
                     e = org._evidence(pid, row["evidence_id"], row["evidence_revision"])
                     r = conn.execute("SELECT * FROM engineering_responsibilities WHERE project_id=? AND evidence_id=? AND evidence_revision=? AND kind='acceptance' ORDER BY created_at DESC LIMIT 1", (pid, e.evidence_id, e.evidence_revision)).fetchone()

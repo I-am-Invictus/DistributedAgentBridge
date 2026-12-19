@@ -42,7 +42,7 @@ from . import organization as org
 from .organization_agent_actions import ActionEnvelope, ActionRejected, EngineeringActionProcessor, action_protocol
 from .organization_live_prompt import CONTEXT_MARKER, build_isolated_instruction
 from .secure_execution import IsolatedTurnCancelled, IsolatedTurnFailed
-from .verified_git import VerifiedGit
+from .verified_git import IntegrationPrecheckError, VerifiedGit
 from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -449,7 +449,9 @@ class ActivationCoordinator:
             if observed.state is ExecutionState.CANCELLED:
                 return self.ledger.stop(activation_id, outcome="confirmed cancellation")
             return self.ledger.mark_ambiguous(activation_id, outcome="cancellation uncertain")
+        if activation.status == STATUS_CLAIMED and not activation.session_id:
             return self.ledger.stop(activation_id, outcome="operator stop before session")
+        return activation
 
     def _reconciliation_evidence(self, activation: Activation) -> dict[str, Any]:
         secure = getattr(self.service, "secure_execution", None)
@@ -571,12 +573,15 @@ class ActivationCoordinator:
         try:
             async with self._dispatch_lock:
                 rows = self.service.store.connection.execute(
-                    "SELECT responsibility_id, project_id, owner_id, owner_role, revision, task_id "
+                    "SELECT responsibility_id, project_id, owner_id, owner_role, revision, task_id, state "
                     "FROM engineering_responsibilities WHERE state IN ('assigned','acknowledged') "
                     "ORDER BY created_at, responsibility_id LIMIT 200"
                 ).fetchall()
                 pending = []
                 for row in rows:
+                    project = self.service.task_store.get_project(row["project_id"])
+                    if not project or not project.metadata.get(ACTIVATION_OPT_IN_KEY) or project.metadata.get("execution_suspended") or project.metadata.get("unregistered"):
+                        continue
                     try:
                         item = self._binding(row['owner_id'], row['owner_role'])
                     except ActivationConflict:
@@ -585,6 +590,7 @@ class ActivationCoordinator:
                     isolated = (secure is not None and row["owner_role"] == "worker"
                                 and row["owner_id"] in secure.config.worker_principals)
                     if not isolated and (item is None or item[0].role != row["owner_role"]):
+                        self._record_dispatch_block(row, "prerequisite_missing", "No authorized execution binding for this role principal")
                         continue
                     existing = self.ledger.find_by_origin(row["project_id"], _ROLE_SLOT.get(row["owner_role"], ""), row["responsibility_id"], row["revision"])
                     if existing is not None:
@@ -592,13 +598,18 @@ class ActivationCoordinator:
                     principal = self.service.organization._principals.get(row["owner_id"])
                     if principal is None:
                         continue
-                    try:
-                        pending.append(self._dispatch_secure_worker(row, principal) if isolated else
-                                       self._dispatch_responsibility(row, principal, item))
-                    except (ActivationConflict, PermissionError, KeyError, ValueError):
-                        continue
+                    pending.append((row, self._dispatch_secure_worker(row, principal) if isolated else
+                                    self._dispatch_responsibility(row, principal, item)))
                 if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    results = await asyncio.gather(*(work for _, work in pending), return_exceptions=True)
+                    for (row, _), result in zip(pending, results, strict=True):
+                        if isinstance(result, ActivationConflict) and "activation capacity exceeded" in str(result):
+                            self._record_dispatch_block(row, "capacity_blocked", str(result))
+                        elif isinstance(result, (IntegrationPrecheckError, ActivationConflict, org.OrganizationConflict, PermissionError, ValueError, KeyError, OSError)):
+                            self._record_dispatch_block(row, "dispatch_failed", str(result))
+                        elif isinstance(result, Exception):
+                            logger.error("unexpected V2 dispatch error for %s", row["responsibility_id"], exc_info=result)
+                            self._record_dispatch_block(row, "dispatch_failed", "Unexpected runtime dispatch error; no cause classified")
         finally:
             current = asyncio.current_task()
             if self._wake_task is current:
@@ -606,6 +617,17 @@ class ActivationCoordinator:
             if self._wake_pending:
                 self._wake_pending = False
                 self.wakeup()
+
+    def _record_dispatch_block(self, row, code, reason):
+        rid, pid = row["responsibility_id"], row["project_id"]
+        payload = {"revision": row["revision"], "code": code, "reason": reason[:500]}
+        previous = self.service.store.connection.execute(
+            "SELECT payload FROM events WHERE project_id=? AND entity_id=? AND kind='v2.dispatch.blocked' ORDER BY id DESC LIMIT 1",
+            (pid, rid),
+        ).fetchone()
+        if not previous or json.loads(previous[0]) != payload:
+            self.service.store.append_event(kind="v2.dispatch.blocked", entity_type="responsibility", entity_id=rid,
+                                            project_id=pid, payload=payload)
 
     async def _dispatch_secure_worker(self, row, principal, *, origin_id=None, origin_revision=None, operator_note="",
                                       checkpoint_origin=None) -> None:
@@ -767,13 +789,8 @@ class ActivationCoordinator:
             expected_revision=row["revision"],
         )
 
-    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str, *, operator_note="",
-                                      recover_checkpoint=False) -> Activation:
-        """Retry one failed or operator-reconciled turn without replaying an action."""
-        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}),
-                        project_id=self.ledger.get_activation(activation_id).project_id)
-        async with self._dispatch_lock:
-            failed = self.ledger.get_activation(activation_id)
+    def _retry_target(self, failed):
+            activation_id = failed.activation_id
             reconciled = self.service.store.connection.execute(
                 "SELECT 1 FROM v2_activation_reconciliations WHERE activation_id = ? "
                 "AND status = 'applied' LIMIT 1", (activation_id,)
@@ -799,13 +816,84 @@ class ActivationCoordinator:
                     or row["revision"] != failed.expected_responsibility_revision \
                     or row["state"] not in {"assigned", "acknowledged"}:
                 raise ActivationConflict("failed execution responsibility is no longer retryable")
-            bound, adapter = self._binding(failed.principal_id, failed.role)
+            project = self.service.organization._project(failed.project_id)
+            if (project.metadata.get("execution_suspended") or not project.metadata.get(ACTIVATION_OPT_IN_KEY)
+                    or project.metadata.get("unregistered") or not self.lease.owns()):
+                raise ActivationConflict("execution is not enabled for this project and runtime")
+            if self.service.store.connection.execute(
+                "SELECT 1 FROM v2_activations WHERE project_id=? AND responsibility_id=? "
+                "AND expected_responsibility_revision=? AND (status IN ('claimed','sending','ambiguous') "
+                "OR substr(origin_id,1,6)='retry:') LIMIT 1",
+                (failed.project_id, failed.responsibility_id, row["revision"]),
+            ).fetchone():
+                raise ActivationConflict("an execution is outstanding or the one operator retry for this revision was used")
+            latest = self.service.store.connection.execute(
+                "SELECT activation_id FROM v2_activations WHERE project_id=? AND responsibility_id=? "
+                "AND expected_responsibility_revision=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (failed.project_id, failed.responsibility_id, row["revision"]),
+            ).fetchone()
+            if latest[0] != activation_id:
+                raise ActivationConflict("only the latest execution of the current revision may be retried")
+            return row, self._binding(failed.principal_id, failed.role)
+
+    def recovery_options(self, activation):
+        secure = getattr(self.service, "secure_execution", None)
+        options = []
+        checkpoint = "not_observed"
+        if secure and activation.role == "worker" and activation.session_id and activation.responsibility_id:
+            try:
+                identity, journal, _ = secure.assignment(activation.activation_id)
+                if identity == activation.session_id:
+                    if (journal / "checkpoint.json").is_file():
+                        checkpoint = "recorded"
+                    elif any((journal / name).is_file() for name in ("failure.json", "action.json")):
+                        checkpoint = "export_may_be_available"
+            except (OSError, ValueError, IntegrationPrecheckError):
+                pass
+        if secure and activation.role == "worker" and activation.status == STATUS_AMBIGUOUS:
+            options.append("reconcile")
+        if activation.status in {STATUS_CLAIMED, STATUS_SENDING}:
+            options.append("stop")
+        try:
+            row, (_, adapter) = self._retry_target(activation)
+        except ActivationConflict as exc:
+            return {"actions": options, "checkpoint": checkpoint, "retry_unavailable": str(exc)}
+        options.append("retry")
+        if adapter is None and secure and secure.roles and row["state"] == "acknowledged":
+            options.append("supplement")
+        if adapter is None and row["state"] == "acknowledged" and checkpoint != "not_observed":
+            options.append("checkpoint")
+        return {"actions": options, "checkpoint": checkpoint}
+
+    async def retry_failed_activation(self, principal: EngineeringPrincipal, activation_id: str, *, operator_note="",
+                                       recover_checkpoint=False, request_id=None) -> Activation:
+        """Retry one failed or operator-reconciled turn without replaying an action."""
+        failed = self.ledger.get_activation(activation_id)
+        self._authorize(principal, roles=frozenset({"product_owner", "runtime_service"}), project_id=failed.project_id)
+        async with self._dispatch_lock:
+            retry_origin = f"retry:{failed.activation_id}"
+            existing = self.ledger.find_by_origin(failed.project_id, _ROLE_SLOT.get(failed.role, ""), retry_origin, 0)
+            authorization = {"actor": principal.principal_id, "request_id": request_id,
+                             "responsibility_id": failed.responsibility_id,
+                             "revision": failed.expected_responsibility_revision,
+                             "operator_note": operator_note, "recover_checkpoint": recover_checkpoint}
+            if existing:
+                audited = self.service.store.connection.execute(
+                    "SELECT payload FROM events WHERE project_id=? AND kind='v2.activation.retry_authorized' "
+                    "AND entity_id=? ORDER BY id DESC LIMIT 1", (failed.project_id, activation_id),
+                ).fetchone()
+                if audited and json.loads(audited[0]) == authorization:
+                    return existing
+                raise ActivationConflict("a retry was already authorized for this execution")
+            row, (bound, adapter) = self._retry_target(failed)
             if recover_checkpoint and (failed.role != "worker" or adapter is not None or row["state"] != "acknowledged"):
                 raise ActivationConflict("checkpoint recovery requires a confined acknowledged Worker assignment")
-            if operator_note and (adapter is not None or not getattr(getattr(self.service, "secure_execution", None), "roles", None)):
-                raise ActivationConflict("operator notes require a confined role binding")
-            retry_origin = f"retry:{failed.activation_id}"
-            if failed.role == "worker":
+            if operator_note and (row["state"] != "acknowledged" or adapter is not None
+                                  or not getattr(getattr(self.service, "secure_execution", None), "roles", None)):
+                raise ActivationConflict("operator notes require an acknowledged assignment and a confined role binding")
+            self.service.store.append_event(kind="v2.activation.retry_authorized", entity_type="activation",
+                entity_id=activation_id, project_id=failed.project_id, payload=authorization)
+            if failed.role == "worker" and adapter is None:
                 return await self._dispatch_secure_worker(
                     row, self.service.organization._principals[failed.principal_id],
                     origin_id=retry_origin, origin_revision=0, operator_note=operator_note,
