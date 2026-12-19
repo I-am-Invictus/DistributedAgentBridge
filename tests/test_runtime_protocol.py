@@ -105,7 +105,7 @@ def test_registry_mirrors_mcp_tool_surface():
             "v2_consolidate_deliverables", "v2_chief_review_package", "v2_review_consolidation",
             "v2_verify_milestone", "v2_accept_milestone", "v2_correct_milestone",
             "v2_send_communication", "v2_deliver_communication", "v2_acknowledge_communication", "v2_refer_responsibility", "v2_retry_delivery",
-            "v2_communication_list", "v2_role_context", "v2_project_projection",
+            "v2_communication_list", "v2_role_context", "v2_project_projection", "v2_recheck_repository",
              "v2_configure_integration", "v2_request_integration", "v2_run_integration", "v2_integration_status",
         "v2_start_chief_turn", "v2_activation_status", "v2_activation_list",
          "v2_stop_activation", "v2_activation_retry", "v2_activation_reconcile", "v2_set_activation_enabled", "v2_execution_roles", "v2_visible_projects",

@@ -1329,6 +1329,27 @@ class BridgeService:
             return project
 
         principals = self.organization._principals
+        bindings = self._project_engineering_bindings()
+        metadata = {
+            "engineering_bindings": bindings,
+            "integration_target_branch": delivery_branch,
+            "verification_command": verification_command.strip(),
+            "autonomous_integration": False,
+            "execution_isolation": "runtime-configured",
+        }
+        updated = self._task_store.update_project_metadata(project_id, metadata)
+        if updated is None:
+            raise ValueError(f"unknown project: {project_id}")
+        for principal_id in set(bindings.values()):
+            principals[principal_id].grant_project(project_id)
+        self._store.append_event(
+            kind="project.provisioned", entity_type="project", entity_id=project_id,
+            project_id=project_id, payload={"roles": bindings, "delivery_branch": delivery_branch},
+        )
+        return updated
+
+    def _project_engineering_bindings(self):
+        principals = self.organization._principals
         candidates = {role: sorted(p.principal_id for p in principals.values() if p.role == role)
                       for role in ("chief_engineer", "engineering_manager", "worker")}
         secure = self.secure_execution
@@ -1355,23 +1376,7 @@ class BridgeService:
             }
         if any(not value for value in bindings.values()) or len(set(bindings.values())) != len(bindings):
             raise ValueError("runtime lacks distinct Chief, Manager, Worker A and Worker B bindings")
-        metadata = {
-            "engineering_bindings": bindings,
-            "integration_target_branch": delivery_branch,
-            "verification_command": verification_command.strip(),
-            "autonomous_integration": False,
-            "execution_isolation": "runtime-configured",
-        }
-        updated = self._task_store.update_project_metadata(project_id, metadata)
-        if updated is None:
-            raise ValueError(f"unknown project: {project_id}")
-        for principal_id in set(bindings.values()):
-            principals[principal_id].grant_project(project_id)
-        self._store.append_event(
-            kind="project.provisioned", entity_type="project", entity_id=project_id,
-            project_id=project_id, payload={"roles": bindings, "delivery_branch": delivery_branch},
-        )
-        return updated
+        return bindings
 
     def register_project(
         self,
@@ -1390,10 +1395,36 @@ class BridgeService:
         owner = self.organization._principals.get(owner_principal_id)
         if owner is None or owner.role != "product_owner":
             raise PermissionError("project registration requires a product owner")
-        existing = next(
-            (item for item in self._task_store.list_projects()
-             if item.name == name and item.repo_path == repo_path), None
-        )
+        if registration_mode not in {"new", "existing"} or mode not in {"direct", "hierarchical", "graph-autonomous"}:
+            raise ValueError("Invalid registration or orchestration mode")
+        if not re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", delivery_branch) or len(verification_command) > 1000:
+            raise ValueError("Invalid delivery branch or verification command")
+        from .repository_readiness import create_managed_repository, repository_readiness
+
+        isolated = self.secure_execution is not None
+        existing = next((item for item in self._task_store.list_projects() if item.name == name), None)
+        if existing and (not existing.metadata.get("unregistered") or existing.metadata.get("registration_owner") != owner_principal_id):
+            raise ValueError("project name is already registered")
+        self._project_engineering_bindings()
+        if existing and registration_mode == "new" and not repo_path and existing.metadata.get("managed_repository"):
+            repo_path = existing.repo_path
+            managed_repository_root = existing.metadata["managed_repository_root"]
+        elif registration_mode == "new":
+            if repo_path or managed_repository_root or not managed_repository:
+                raise ValueError("New managed repositories must be created by the runtime in its configured storage")
+            path, root, readiness = create_managed_repository(name, delivery_branch, isolated=isolated)
+            repo_path, managed_repository_root = str(path), str(root)
+        else:
+            if managed_repository or managed_repository_root:
+                raise ValueError("An existing external repository cannot be registered as managed")
+        if not (registration_mode == "new" and not existing):
+            git, readiness = repository_readiness(repo_path, delivery_branch, isolated=isolated)
+            repo_path = str(git.path)
+        if existing and (existing.repo_path != repo_path or existing.metadata.get("integration_target_branch") != delivery_branch
+                         or existing.metadata.get("registration_mode") != registration_mode):
+            raise ValueError("Re-registration must preserve the repository, delivery branch, and registration mode")
+        if any(item.repo_path == repo_path and item != existing for item in self._task_store.list_projects()):
+            raise ValueError("Repository is already registered")
         if existing is not None:
             if not (existing.metadata or {}).get("unregistered"):
                 raise ValueError("project is already registered")
@@ -1419,7 +1450,9 @@ class BridgeService:
                 principal.grant_project(project.project_id)
         owner.grant_project(project.project_id)
         project = self._task_store.update_project_metadata(
-            project.project_id, {"registration_owner": owner_principal_id, "registration_mode": registration_mode, "managed_repository": managed_repository, "managed_repository_root": managed_repository_root}
+            project.project_id, {"registration_owner": owner_principal_id, "registration_mode": registration_mode,
+                                 "managed_repository": registration_mode == "new", "managed_repository_root": managed_repository_root,
+                                 "repository_readiness": readiness}
         )
         if project is None:
             raise ValueError(f"unknown project: {project.project_id}")

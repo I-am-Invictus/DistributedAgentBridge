@@ -46,6 +46,11 @@ def project_projection(org, principal, params):
         if mid:
             org._milestone(pid, mid)
         suspended = project.metadata.get("execution_suspended")
+        recheck = conn.execute("SELECT id, payload, ts FROM events WHERE project_id=? AND entity_id=? "
+                               "AND kind='v2.repository.readiness_checked' ORDER BY id DESC LIMIT 1", (pid, pid)).fetchone()
+        repository_check = json.loads(recheck["payload"]) if recheck else project.metadata.get("repository_readiness")
+        if repository_check:
+            repository_check = {key: value for key, value in repository_check.items() if key not in {"actor", "role", "request_id"}}
 
         def waiting(row):
             if row["state"] not in {"assigned", "acknowledged"}:
@@ -78,11 +83,19 @@ def project_projection(org, principal, params):
                         referrals[intent] = target.principal_id
             result = {"responsibility": dict(row), "activation": observed, "referrals": referrals, **waiting(row)}
             if not observed and row["state"] in {"assigned", "acknowledged"} and not suspended:
-                block = conn.execute("SELECT payload, ts FROM events WHERE project_id=? AND entity_id=? "
+                block = conn.execute("SELECT payload, ts, id FROM events WHERE project_id=? AND entity_id=? "
                     "AND kind='v2.dispatch.blocked' ORDER BY id DESC LIMIT 1", (pid, row["responsibility_id"])).fetchone()
-                if block and (diagnostic := json.loads(block[0]))["revision"] == row["revision"]:
+                diagnostic = json.loads(block["payload"]) if block else None
+                if row["kind"] == "work" and recheck and (not block or recheck["id"] > block["id"]):
+                    if not repository_check["ready"]:
+                        result.update(scheduling={**repository_check, "code": "repository_readiness", "observed_at": recheck["ts"]},
+                                      waiting_reason=repository_check["reason"], next_action="Correct the repository prerequisite and recheck readiness")
+                    if diagnostic and diagnostic["code"] == "repository_readiness":
+                        diagnostic = None
+                if diagnostic and diagnostic["revision"] == row["revision"] and "scheduling" not in result:
                     result.update(scheduling={**diagnostic, "observed_at": block[1]}, waiting_reason=diagnostic["reason"],
-                                  next_action="Inspect the recorded dispatch blocker before retrying")
+                                  next_action="Correct the repository prerequisite and recheck readiness" if diagnostic["code"] == "repository_readiness"
+                                  else "Inspect the recorded dispatch blocker before retrying")
             return result
 
         def roadmap(row):
@@ -112,7 +125,7 @@ def project_projection(org, principal, params):
                 display = "blocked"
                 wait = {"waiting_reason": delivery["reason"], "next_action": "Product Owner: authorize delivery retry" if delivery["retry_available"] else "Chief Engineer: inspect delivery evidence"}
             return {"milestone": milestone.model_dump(mode="json"), "display_status": display, "depends_on": deps,
-                    "task_counts": progress, "delivery_failure": delivery, **wait}
+                    "task_counts": progress, "delivery_failure": delivery, "repository_readiness": repository_check, **wait}
 
         active = conn.execute("SELECT * FROM milestones WHERE project_id=? AND lifecycle='v2' AND status IN ('planning','executing','engineering_review','verification','awaiting_operator_acceptance')", (pid,)).fetchone()
         cursor = None

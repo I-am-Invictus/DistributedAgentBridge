@@ -433,7 +433,7 @@ class ProjectProvisionParams(_StrictParams):
 
 class ProjectRegisterParams(_StrictParams):
     name: str = Field(min_length=1)
-    repo_path: str = Field(min_length=1)
+    repo_path: str = ""
     mode: str = Field(min_length=1)
     delivery_branch: str = Field(pattern=r"^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
     verification_command: str = ""
@@ -444,6 +444,21 @@ class ProjectRegisterParams(_StrictParams):
 
 class ProjectIdParams(_StrictParams):
     project_id: str = Field(min_length=1)
+
+
+class RepositoryRecheckParams(ProjectIdParams):
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+class RepositoryReadinessResponse(BaseModel):
+    ready: bool
+    repository: str
+    delivery_branch: str | None
+    revision: str | None = None
+    prerequisite: str | None = None
+    reason: str | None = None
+    recommendation: str | None = None
+    dispatch_requested: bool = False
 
 
 class ProjectDeleteParams(ProjectIdParams):
@@ -870,6 +885,33 @@ async def _op_project_register(service: Any, params: ProjectRegisterParams, prin
     return Project.model_validate(result)
 
 
+async def _op_v2_recheck_repository(service, params, principal):
+    from ..repository_readiness import RepositoryNotReady, repository_readiness
+
+    if not service._is_owner or not service._check_ownership():
+        raise OwnershipLostError("runtime ownership required for repository recheck")
+
+    def effect(project):
+        if project.metadata.get("unregistered"):
+            raise org.OrganizationConflict("project is unregistered")
+        try:
+            _, result = repository_readiness(project.repo_path, project.metadata.get("integration_target_branch"),
+                                             isolated=service.secure_execution is not None)
+        except RepositoryNotReady as exc:
+            result = exc.result
+        result["dispatch_requested"] = bool(result["ready"] and project.metadata.get("activation_enabled")
+                                             and not project.metadata.get("execution_suspended"))
+        service.organization._audit(principal, params, "repository.readiness_checked", "project", project.project_id,
+                                    **result)
+        return RepositoryReadinessResponse(**result)
+
+    result = service.organization._mutate("recheck_repository", principal, "product_owner", params, effect,
+                                          allow_suspended=True, notify=False)
+    if result["dispatch_requested"]:
+        service.live.wakeup()
+    return result
+
+
 async def _op_project_unregister(service: Any, params: ProjectIdParams, principal: Any) -> Project:
     if principal.role != "product_owner":
         raise PermissionError("project lifecycle requires a product owner")
@@ -1167,6 +1209,8 @@ _OPERATION_SPECS: tuple[OperationSpec, ...] = (
     _organization_operation("communication_list", org.CommunicationListQuery, org.CommunicationListResult),
     _organization_operation("role_context", org.ContextQuery, org.RoleContext),
     _organization_operation("project_projection", ProjectionQuery, ProjectionResult),
+    OperationSpec("v2_recheck_repository", RepositoryRecheckParams, RepositoryReadinessResponse,
+                  _op_v2_recheck_repository, principal_bound=True),
     _organization_operation("request_integration", org.RequestIntegration, org.VerifiedIntegrationResult),
     _organization_operation("configure_integration", org.ConfigureIntegration, Project),
     _organization_operation("integration_status", org.IntegrationQuery, org.VerifiedIntegrationResult),

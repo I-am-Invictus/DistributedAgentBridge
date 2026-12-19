@@ -42,6 +42,7 @@ from . import organization as org
 from .organization_agent_actions import ActionEnvelope, ActionRejected, EngineeringActionProcessor, action_protocol
 from .organization_live_prompt import CONTEXT_MARKER, build_isolated_instruction
 from .secure_execution import IsolatedTurnCancelled, IsolatedTurnFailed
+from .repository_readiness import RepositoryNotReady, repository_readiness
 from .verified_git import IntegrationPrecheckError, VerifiedGit
 from .worktrees import WorktreeManager
 
@@ -603,7 +604,10 @@ class ActivationCoordinator:
                 if pending:
                     results = await asyncio.gather(*(work for _, work in pending), return_exceptions=True)
                     for (row, _), result in zip(pending, results, strict=True):
-                        if isinstance(result, ActivationConflict) and "activation capacity exceeded" in str(result):
+                        if isinstance(result, RepositoryNotReady):
+                            self._record_dispatch_block(row, "repository_readiness", result.result["reason"],
+                                                        **{k: result.result[k] for k in ("repository", "prerequisite", "recommendation")})
+                        elif isinstance(result, ActivationConflict) and "activation capacity exceeded" in str(result):
                             self._record_dispatch_block(row, "capacity_blocked", str(result))
                         elif isinstance(result, (IntegrationPrecheckError, ActivationConflict, org.OrganizationConflict, PermissionError, ValueError, KeyError, OSError)):
                             self._record_dispatch_block(row, "dispatch_failed", str(result))
@@ -618,9 +622,9 @@ class ActivationCoordinator:
                 self._wake_pending = False
                 self.wakeup()
 
-    def _record_dispatch_block(self, row, code, reason):
+    def _record_dispatch_block(self, row, code, reason, **details):
         rid, pid = row["responsibility_id"], row["project_id"]
-        payload = {"revision": row["revision"], "code": code, "reason": reason[:500]}
+        payload = {"revision": row["revision"], "code": code, "reason": reason[:500], **details}
         previous = self.service.store.connection.execute(
             "SELECT payload FROM events WHERE project_id=? AND entity_id=? AND kind='v2.dispatch.blocked' ORDER BY id DESC LIMIT 1",
             (pid, rid),
@@ -635,11 +639,9 @@ class ActivationCoordinator:
         pid, rid, revision = row["project_id"], row["responsibility_id"], row["revision"]
         self._authorize(principal, roles=frozenset({"worker"}), project_id=pid)
         project = self.service.organization._project(pid)
-        git = VerifiedGit(project.repo_path, hardened=True)
         target = project.metadata.get("integration_target_branch")
-        base = git.ref(target) if isinstance(target, str) and target.startswith("refs/heads/") else None
-        if not base:
-            raise ActivationConflict("secure Worker requires an authorized target tip")
+        git, readiness = repository_readiness(project.repo_path, target, isolated=True)
+        base = readiness["revision"]
         task = self.service.task_store.get_task(row["task_id"])
         if task is None or task.project_id != pid or VerifiedGit(task.repo_path).path != git.path:
             raise ActivationConflict("secure Worker task does not bind the project repository")

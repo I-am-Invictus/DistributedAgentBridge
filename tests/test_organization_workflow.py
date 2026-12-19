@@ -102,6 +102,28 @@ async def test_runtime_service_can_prepare_delivery_for_opted_in_project_before_
     assert not daemon.service.store.connection.execute("SELECT 1 FROM milestones").fetchone()
 
 
+async def test_repository_recheck_is_scoped_and_preserves_ready_assignments(runtime):
+    start, call, db, _ = runtime
+    daemon = await start()
+    _, work = await begin(daemon, call)
+    repo = db.parent / "repo"
+    tip = git(repo, "rev-parse", TARGET)
+    git(repo, "update-ref", "-d", TARGET)
+    await call(daemon, "manager", "v2_recheck_repository", 403, request_id="not-owner")
+    await call(daemon, "owner", "v2_recheck_repository", 403, project_id="q", request_id="wrong-project")
+    blocked = await call(daemon, "owner", "v2_recheck_repository", request_id="blocked")
+    assert blocked["prerequisite"] == "delivery_revision" and not blocked["dispatch_requested"]
+    tasks = (await call(daemon, "owner", "v2_project_projection", section="tasks"))["items"]
+    assert all(row["scheduling"]["code"] == "repository_readiness" for row in tasks)
+    git(repo, "update-ref", TARGET, tip)
+    ready = await call(daemon, "owner", "v2_recheck_repository", request_id="ready")
+    assert ready["ready"] and ready["revision"] == tip and not ready["dispatch_requested"]
+    assert ready == await call(daemon, "owner", "v2_recheck_repository", request_id="ready")
+    tasks = (await call(daemon, "owner", "v2_project_projection", section="tasks"))["items"]
+    assert {row["responsibility"]["responsibility_id"] for row in tasks} == {row["responsibility_id"] for row in work}
+    assert all(row["task"]["state"] == "READY" and row["activation"] is None for row in tasks)
+
+
 def assignment(worker):
     return {"worker_id": worker, "title": f"Change {worker}.txt", "spec": "Create the bounded fixture",
             "acceptance_criteria": ["fixture has one line"], "authorized_files": [f"{worker}.txt"]}
