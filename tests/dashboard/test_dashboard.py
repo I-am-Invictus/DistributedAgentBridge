@@ -24,6 +24,23 @@ def test_fixture_has_multiple_operations():
     assert any(j["state"] == "FAILED" for j in fixture["jobs"])
 
 
+def test_scoped_snapshot_restores_runtime_authorized_workspace_after_restart():
+    class Owner:
+        def get_health(self):
+            return {"status": "ready"}
+
+        def rpc(self, operation, params=None):
+            if operation == "v2_visible_projects":
+                return {"result": {"projects": [{"project_id": "registered"}]}}
+            assert operation == "v2_project_projection" and params["project_id"] == "registered"
+            return {"result": {"items": []}}
+
+    state = DashboardState("live", Owner(), session_config={"_v2_scoped": True, "_v2_projects": ["stale"]})
+    state.v2_owner = Owner()
+    assert state.snapshot()["v2_projects"] == ["registered"]
+    assert state.organization_projection("registered", "tasks", "", "") == {"items": []}
+
+
 def test_telemetry_fixture_is_bounded_and_explicit_about_evidence():
     fixture = mock_data()
     telemetry = fixture["telemetry"]

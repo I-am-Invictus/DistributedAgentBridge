@@ -1384,6 +1384,10 @@ class DashboardState:
                 value = payload.get("result", payload) if isinstance(payload, dict) else payload
                 result[name] = extract(value) if isinstance(value, dict) else value
                 result["source_status"][name] = {"status": "ok", "observed_at": now()}
+                if name == "projects" and self.session_config.get("_v2_scoped"):
+                    # Reinitialize from the runtime's owner-scoped portfolio on a cold start.
+                    self.v2_projects = {item["project_id"] for item in result[name]
+                                        if isinstance(item, dict) and item.get("project_id")}
                 if name == "jobs":
                     result["capabilities"]["job_history"] = True
                 elif name == "telemetry":
