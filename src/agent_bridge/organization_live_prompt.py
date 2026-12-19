@@ -350,7 +350,7 @@ def build_isolated_instruction(
                           {"version": ACTION_PROTOCOL_VERSION, "kind": action, "payload": bindings | example},
                           separators=(",", ":"))])
     prefix = "\n".join(lines) + CONTEXT_MARKER
-    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "review_context", "source_excerpts", "verification_output", "minimal_review", "worker_retry_context", None):
+    for optional_context in ("recent_chief_history", "roadmap", "worker_summary", "review_context", "source_excerpts", "verification_output", "minimal_review", "worker_retry_context", "package_deliverables", None):
         prompt = prefix + json.dumps(data, separators=(",", ":"))
         if len(prompt.encode()) <= _PROMPT_BYTES - (1000 if role != "worker" else 0):
             return prompt
@@ -377,6 +377,9 @@ def build_isolated_instruction(
         elif optional_context == "worker_retry_context" and action == "submit_deliverable":
             data.get("latest_submission", {}).pop("summary", None)
             data["milestone"].pop("objective", None)
+        elif optional_context == "package_deliverables" and action == "submit_deliverable":
+            # Consolidation owns the aggregate deliverable checklist; keep the exact Worker contract.
+            data["milestone"].pop("required_deliverables", None)
         elif optional_context:
             data.pop(optional_context, None)
     raise ValueError("isolated instruction exceeds the prompt budget; narrow the input or assignment")

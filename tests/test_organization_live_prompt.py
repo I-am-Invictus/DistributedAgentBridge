@@ -114,7 +114,7 @@ def test_manager_ack_then_assigns_exact_project_workers(runtime, planning):
         render(runtime, "manager", {**instruction, "permitted_action": "review_deliverable"}, rid)
 
 
-def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning):
+def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning, monkeypatch):
     service, principals = runtime
     organization = service.organization
     plan = ack(runtime, "manager", planning["planning"])
@@ -138,6 +138,14 @@ def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning)
     assert data["action_bindings"] == {"git_base": base}
     assert data["task"]["authorized_files"] == ["a.txt"]
     assert data["task"]["spec"] == "Change a.txt only"
+    with monkeypatch.context() as patch:
+        full_size = len((rules + "\nContext (JSON):\n" + json.dumps(data, separators=(",", ":"))).encode())
+        patch.setattr("agent_bridge.organization_live_prompt._PROMPT_BYTES",
+                      full_size - len(data["milestone"]["objective"]) - 18)
+        _, fitted = render(runtime, "trial-worker-a", {"base": base, "responsibility_record": work}, rid)
+        assert fitted["task"] == data["task"]
+        assert fitted["milestone"]["verification_requirements"] == data["milestone"]["verification_requirements"]
+        assert "required_deliverables" not in fitted["milestone"]
 
     submitted = organization.submit_deliverable(principals["trial-worker-a"], org.SubmitDeliverable(
         project_id="p", request_id="submit", responsibility_id=rid, expected_revision=2,
