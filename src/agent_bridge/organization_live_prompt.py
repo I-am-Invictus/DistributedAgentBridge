@@ -164,7 +164,10 @@ def build_isolated_instruction(
             if action != "start_execution":
                 bindings["responsibility_id"] = responsibility_id
             submission = None
-            if item.task_id:
+            if action == "acknowledge_responsibility":
+                # Acknowledgement binds the assignment only; the next turn receives its full contract.
+                data["milestone"] = {"milestone_id": milestone.milestone_id, "title": milestone.title}
+            elif item.task_id:
                 task = organization._task(item)
                 data["task"] = task.model_dump(mode="json", include={"task_id", "title", "spec", "state",
                                                                        "acceptance_criteria", "authorized_files"})
@@ -248,7 +251,7 @@ def build_isolated_instruction(
                      "review_responsibility_id": entry.decision.responsibility_id,
                      "summary": _excerpt(entry.submission.summary, 300)} for entry in accepted]
                 data["cancelled_task_ids"] = cancelled
-            if "responsibility_record" not in raw and "base" not in raw and not raw.get("permitted_action"):
+            if action != "acknowledge_responsibility" and "responsibility_record" not in raw and "base" not in raw and not raw.get("permitted_action"):
                 data["instruction"] = raw_instruction.strip()
         elif role != "chief_engineer":
             raise org.OrganizationConflict("an isolated assignment turn requires a responsibility binding")
@@ -371,7 +374,7 @@ def build_isolated_instruction(
             data["review_evidence"]["git"].pop("selected_added_lines", None)
             data["latest_submission"].pop("worker_reported_summary", None)
             data["milestone"].pop("objective", None)
-        elif optional_context == "worker_retry_context" and action == "submit_deliverable" and data.get("operator_retry_note"):
+        elif optional_context == "worker_retry_context" and action == "submit_deliverable":
             data.get("latest_submission", {}).pop("summary", None)
             data["milestone"].pop("objective", None)
         elif optional_context:

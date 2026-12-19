@@ -125,7 +125,10 @@ def test_worker_review_and_consolidation_bind_exact_artifacts(runtime, planning)
                                     authorized_files=["a.txt"], acceptance_criteria=["Test A passes"])]))["assignments"][0]
     base, commit = "a" * 40, "b" * 40
     rid = work["responsibility_id"]
-    assert "Exact next action: acknowledge_responsibility" in render(runtime, "trial-worker-a", {"base": base}, rid)[0]
+    ack_rules, ack_data = render(runtime, "trial-worker-a", {"base": base}, rid)
+    assert "Exact next action: acknowledge_responsibility" in ack_rules
+    assert ack_data["action_bindings"] == {"responsibility_id": rid}
+    assert "task" not in ack_data and "scope" not in ack_data["milestone"]
     with pytest.raises(PermissionError):
         render(runtime, "trial-worker-b", {"base": base}, rid)
     work = ack(runtime, "trial-worker-a", work)
