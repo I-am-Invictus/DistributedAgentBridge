@@ -48,12 +48,18 @@ MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_exe
                            "project_register",
                            "project_unregister", "project_delete", "project_purge",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
-                           "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled"})
+                            "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled",
+                            "v2_activation_reconcile", "v2_refer_responsibility", "v2_grant_correction_revision", "v2_retry_delivery"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
     "accept": ("v2_accept_milestone", {"responsibility_id", "expected_revision", "evidence_id", "evidence_revision", "feedback"}),
     "correct": ("v2_correct_milestone", {"responsibility_id", "expected_revision", "evidence_id", "evidence_revision", "feedback", "reopen_task_ids"}),
+    "retry": ("v2_activation_retry", {"activation_id", "operator_note", "recover_checkpoint"}),
+    "reconcile": ("v2_activation_reconcile", {"activation_id", "expected_status", "responsibility_id", "expected_responsibility_revision", "authorization"}),
+    "refer": ("v2_refer_responsibility", {"responsibility_id", "expected_revision", "intent", "instructions"}),
+    "grant-correction": ("v2_grant_correction_revision", {"task_id", "submission_id", "reason"}),
+    "retry-delivery": ("v2_retry_delivery", {"milestone_id", "expected_revision", "failure_event_id", "reason"}),
 }
 PROJECT_MODES = frozenset({"direct", "hierarchical", "graph-autonomous"})
 
@@ -634,11 +640,8 @@ class DashboardState:
         previous = self.operator_store.request(request_id, "v2_activation_retry", body, now_value)
         if previous is not None:
             return previous
-        activations = self.v2_activation_list(project_id)
-        if not any(item.get("activation_id") == activation_id and item.get("status") == "failed" for item in activations):
-            raise RuntimeRejection(409, "only an observed terminal failed activation may be retried")
-        result = self.v2_owner.mutate("v2_activation_retry", {"activation_id": activation_id})
-        response = {"accepted": True, "activation": result.get("result", result).get("activation", {})}
+        result = self.organization_action("retry", {**body, "operator_note": "", "recover_checkpoint": False}, request_id)
+        response = {"accepted": True, "activation": result["activation"]}
         self.operator_store.save_request(request_id, "v2_activation_retry", body, response, now_value)
         return response
 

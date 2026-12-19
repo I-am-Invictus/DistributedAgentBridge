@@ -66,6 +66,58 @@
   const timestamp = value => value == null || value === "" ? NaN : new Date(value).getTime();
   let current;
 
+  function control(name, title, subject, consequence, payload, field = "", max = 4000) {
+    const data = {name, title, subject, consequence, payload, field, max};
+    return `<button type="button" class="secondary" data-org-intervene="${esc(JSON.stringify(data))}">${esc(title)}</button>`;
+  }
+
+  const menu = (key, controls) => controls ? `<details data-preserve-key="${esc(key)}" class="org-diagnostic"><summary>Intervene</summary><div class="org-links">${controls}</div></details>` : "";
+
+  function executionControls(state, a) {
+    if (state.agentError || !a?.recovery) return "";
+    const subject = `${roleLabel(activationRole(state, a))} · ${a.responsibility_id || "unbound execution"}${a.expected_responsibility_revision != null ? ` r${a.expected_responsibility_revision}` : ""} · ${a.activation_id}`;
+    return a.recovery.actions.map(option => {
+      const data = {activation_id: a.activation_id};
+      if (option === "reconcile") return control("reconcile", "Check and reconcile ambiguous execution", subject,
+        "The runtime checks the isolated execution and its durable evidence. Only if the checks pass will it retire this execution. Nothing is retried automatically.",
+        {...data, authorization: "retire_ambiguous", expected_status: a.status, responsibility_id: a.responsibility_id ?? null, expected_responsibility_revision: a.expected_responsibility_revision ?? null});
+      if (option === "stop") return control("v2/activation-stop", "Cancel this execution", subject,
+        "Ask the runtime to stop this turn. It does not cancel the assignment, discard evidence, or mark the task complete.", data);
+      const title = {retry: "Retry current responsibility", supplement: "Provide supplemental instructions and retry", checkpoint: "Try resuming from checkpoint"}[option];
+      if (!title) return "";
+      const consequence = option === "checkpoint" ? "The runtime must validate a checkpoint against the current assignment before dispatch; if export or validation fails, no replacement run starts."
+        : "Use the one manual retry for this responsibility revision. Existing assignments, submissions, and review gates remain in force. If a checkpoint may exist, prefer checkpoint recovery.";
+      return control("retry", title, subject, consequence, {...data, operator_note: "", recover_checkpoint: option === "checkpoint"}, option !== "retry" && a.recovery.actions.includes("supplement") ? "operator_note" : "", 1800);
+    }).join("");
+  }
+
+  function responsibilityControls(state, row, key) {
+    const r = row.responsibility, a = state.activationIndex.get(row.activation?.activation_id) || row.activation;
+    const labels = {revision: "Request assignment revision", escalation: "Return issue to supervisor", cancellation: "Request cancellation of assignment"};
+    const referrals = r ? Object.entries(row.referrals || {}).map(([intent, recipient]) => control("refer", labels[intent],
+      `${r.kind} · ${r.responsibility_id} r${r.revision}`, `Send a durable request to ${recipient}. This does not change the assignment, start a run, or bypass engineering review.`,
+      {responsibility_id: r.responsibility_id, expected_revision: r.revision, intent}, "instructions")).join("") : "";
+    return menu(key, executionControls(state, a) + referrals);
+  }
+
+  function projectControls(state, key) {
+    const metadata = state.projectData?.metadata;
+    if (state.primaryStale || !metadata) return "";
+    const suspended = !metadata.execution_suspended;
+    return menu(key, control("suspension", suspended ? "Suspend project dispatch" : "Resume project dispatch", state.project,
+      suspended ? "Pause new dispatch for this entire project. It does not stop in-flight turns." : "Release the project dispatch gate. Eligible pending work may start; previously failed execution is not retried by this control.",
+      {suspended, expected_revision: metadata.execution_revision || 0}, "reason"));
+  }
+
+  function deliveryControls(row, key) {
+    const m = row?.milestone, failure = row?.delivery_failure;
+    if (!m || !failure) return "";
+    const controls = failure.retry_available ? control("retry-delivery", "Authorize delivery verification retry", `${m.title} · ${m.milestone_id} r${m.revision} · ${failure.package_id} r${failure.package_revision}`,
+      "Retry delivery of this exact Chief-approved package once, under the existing Git and verification gates. Product Owner acceptance is still required.",
+      {milestone_id: m.milestone_id, expected_revision: m.revision, failure_event_id: failure.failure_event_id}, "reason") : "";
+    return detail("Delivery failure", failure.reason) + detail("Responsible engineer", failure.chief_id) + menu(key, controls);
+  }
+
   function activationProblem(a) {
     if (!a) return null;
     const receipt = a.action_receipt;
@@ -94,7 +146,7 @@
   function activationDetails(a, key) {
     const receipt = a.action_receipt;
     const block = (title, value) => value != null && value !== "" ? `<h4>${title}</h4><pre>${esc(typeof value === "string" ? value : JSON.stringify(value, null, 2))}</pre>` : "";
-    return `<details class="org-diagnostic" data-preserve-key="${esc(key)}"><summary>Activation diagnostics</summary>${detail("Activation", a.activation_id)}${detail("Runtime status", a.status)}${detail("Principal", a.principal_id)}${detail("Responsibility", a.responsibility_id)}${detail("Session", a.session_id)}${detail("Endpoint", a.endpoint_key)}${detail("Observed model", a.model)}${detail("Claimed", stamp(a.created_at))}${a.sent_at ? detail("Dispatch recorded", stamp(a.sent_at)) : ""}${a.completed_at ? detail("Ended", stamp(a.completed_at)) : ""}${detail("Engineering action validation", receipt ? [receipt.action_kind, receipt.status].filter(Boolean).join(" · ") : "No action receipt recorded")}${a.action_correction ? detail("Correction", correctionLabel(a)) : ""}${block("Receipt error", receipt?.error)}${block("Receipt result", receipt?.result)}${block("Runtime outcome", a.outcome)}</details>`;
+    return `<details class="org-diagnostic" data-preserve-key="${esc(key)}"><summary>Activation diagnostics</summary>${detail("Activation", a.activation_id)}${detail("Runtime status", a.status)}${detail("Principal", a.principal_id)}${detail("Responsibility", a.responsibility_id)}${detail("Session", a.session_id)}${detail("Endpoint", a.endpoint_key)}${detail("Observed model", a.model)}${detail("Claimed", stamp(a.created_at))}${a.sent_at ? detail("Dispatch recorded", stamp(a.sent_at)) : ""}${a.completed_at ? detail("Ended", stamp(a.completed_at)) : ""}${detail("Engineering action validation", receipt ? [receipt.action_kind, receipt.status].filter(Boolean).join(" · ") : "No action receipt recorded")}${a.action_correction ? detail("Correction", correctionLabel(a)) : ""}${block("Retry availability", a.recovery?.retry_unavailable)}${block("Reconciliation", a.reconciliation)}${block("Receipt error", receipt?.error)}${block("Receipt result", receipt?.result)}${block("Runtime outcome", a.outcome)}</details>`;
   }
 
   function activeElapsed(state, a) {
@@ -189,9 +241,9 @@
     const problem = activationProblem(activation);
     if (!problem) return "";
     const message = typeof problem.message === "string" ? problem.message : problem.message ? JSON.stringify(problem.message) : "";
-    const retry = activation.status === "failed" && !activation.action_receipt && !activation.action_correction
-      ? `<button type="button" class="secondary" data-org-retry="${esc(activation.activation_id)}">Retry failed execution</button>` : "";
-    return `<div class="org-problem">${pill(problem.title)}${message ? `<p>${esc(message.length > 240 ? `${message.slice(0, 240)}…` : message)}</p>` : ""}<p><strong>Next:</strong> ${esc(problem.next)}</p>${retry}</div>`;
+    const checkpoint = {recorded: "Checkpoint recorded; runtime validation still required", export_may_be_available: "Runner outcome retained; exportable changes not yet confirmed", not_observed: "No checkpoint observed"}[activation.recovery?.checkpoint];
+    const lastStep = activation.action_receipt ? "Model response recorded; action did not land" : activation.sent_at ? "Dispatch recorded" : "Claim recorded";
+    return `<div class="org-problem">${pill(problem.title)}${message ? `<p>${esc(message.length > 240 ? `${message.slice(0, 240)}…` : message)}</p>` : ""}${detail("Last recorded step", lastStep)}${checkpoint ? detail("Implementation", checkpoint) : ""}<p><strong>Next:</strong> ${esc(problem.next)}</p></div>`;
   }
 
   function agents(state) {
@@ -243,7 +295,7 @@
       const role = state.agents?.find(a => owner && a.principal_id === owner)?.role || assigned?.owner_role || (owner ? "worker" : "");
         grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(role ? roleLabel(role) : "Unassigned")} · ${esc(stage)}</small><small>Revisions: ${esc(budget || "Not reported")} · Outcome: ${esc(outcomeText(row))}</small><small>Outstanding: ${esc(next || row.waiting_reason || (problem ? problem.title : "None recorded"))}</small>${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
         ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
-        ${detail("Task lifecycle", task.state)}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
+        ${detail("Task lifecycle", task.state)}${!activation ? detail("Execution", explanation) : ""}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
         ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : detail("Runtime activation", "Not observed")}
         ${detail("Waiting", row.waiting_reason)}${detail("Next action", next)}${budget ? detail("Correction budget", budget) : ""}
         <h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}
@@ -289,21 +341,62 @@
   }
 
   function draw(state, force = false) {
-    if (!force && (state.submitting || state.body.querySelector("form[data-org-accept]:focus-within, form[data-dirty]"))) return;
+    if (!force && (state.submitting || state.dialog.open || state.body.querySelector("form[data-org-accept]:focus-within, form[data-dirty]"))) return;
     const {rows, view} = state;
     const content = view === "overview" ? overview(state, rows) : view === "roadmap" ? roadmap(state, rows) : view === "organization" ? organization(state, rows) : view === "tasks" ? taskCards(state, rows) : view === "activity" ? activity(state, rows) : acceptance(state, rows);
     const html = content + (state.cursor ? '<button type="button" class="secondary" data-org-more>Load more records</button>' : "");
-    if (!force && html === state.lastHtml) return;
+    const controls = new Map();
+    if (view === "overview") {
+      controls.set(".cc-objective", projectControls(state, "project-intervention") + (!state.primaryStale ? deliveryControls(state.active, "overview-delivery") : ""));
+      for (const a of state.activations) {
+        const r = (state.responsibilities || []).find(row => row.activation?.activation_id === a.activation_id);
+        controls.set(`attention:${a.activation_id}`, r && !state.staleSections.has("responsibilities") ? responsibilityControls(state, r, `attention-intervention:${a.activation_id}`) : menu(`attention-intervention:${a.activation_id}`, executionControls(state, a)));
+      }
+    }
+    if (view === "roadmap" && !state.primaryStale) {
+      for (const row of rows) {
+        const m = row.milestone;
+        const scoped = state.staleSections.has("responsibilities") ? [] : (state.responsibilities || []).filter(row => row.responsibility.milestone_id === m.milestone_id && isOpen(row));
+        controls.set(`milestone:${m.milestone_id}`, scoped.map(row => `<div>${detail("Responsibility", `${row.responsibility.kind} · ${row.responsibility.owner_id}`)}${responsibilityControls(state, row, `milestone-intervention:${row.responsibility.responsibility_id}`)}</div>`).join("") +
+          (!['accepted', 'cancelled', 'completed'].includes(m.status) ? projectControls(state, `milestone-dispatch:${m.milestone_id}`) : "") + deliveryControls(row, `milestone-delivery:${m.milestone_id}`));
+      }
+    }
+    if (view === "organization" && !state.primaryStale) {
+      for (const row of rows.filter(isOpen)) {
+        const r = row.responsibility;
+        const key = `owner:${r.owner_id}`, actions = responsibilityControls(state, row, `responsibility-intervention:${r.responsibility_id}`);
+        if (actions) controls.set(key, (controls.get(key) || "") + `<div>${detail("Responsibility", `${r.kind} · ${r.responsibility_id}`)}${actions}</div>`);
+      }
+    }
+    if (view === "tasks" && !state.primaryStale) {
+      for (const row of rows) {
+        const {task, correction_grant: submission_id} = row;
+        const grant = submission_id ? control("grant-correction", "Authorize one more deliverable revision", `${task.title} · ${task.task_id} · ${submission_id}`,
+          "Increase this task's revision limit by one. The Manager must still decide the current review and request any correction.", {task_id: task.task_id, submission_id}, "reason") : "";
+        const failed = row.integrations?.find(i => ["verification_failed", "failed", "conflict", "v2_unknown"].includes(i.status));
+        const diagnostics = failed ? `<details data-preserve-key="integration:${esc(failed.integration_id)}"><summary>Latest failed integration record</summary>${detail("Failure", failed.conflict_notes || failed.failure_class || failed.status)}${detail("Integration", failed.integration_id)}${state.active?.milestone?.milestone_id === task.milestone_id ? deliveryControls(state.active, `task-delivery:${task.task_id}`) : ""}</details>` : "";
+        controls.set(`task:${task.task_id}`, responsibilityControls(state, row, `task-intervention:${task.task_id}`) + menu(`task-review-intervention:${task.task_id}`, grant) + diagnostics);
+      }
+    }
+    if (["overview", "organization"].includes(view)) {
+      for (const a of state.activations) controls.set(`role-activation:${activationRole(state, a)}:${a.activation_id}`, menu(`role-intervention:${a.activation_id}`, executionControls(state, a)));
+    }
+    const fingerprint = html + JSON.stringify([...controls]);
+    if (!force && fingerprint === state.lastHtml) return;
     const open = new Map([...state.body.querySelectorAll("details[data-preserve-key]")].map(item => [item.dataset.preserveKey, item.open]));
     const focused = document.activeElement;
-    const focusAttrs = ["data-org-activity-role", "data-org-activity-milestone", "data-org-more", "data-role-open", "data-org-document", "href"];
+    const focusAttrs = ["data-org-intervene", "data-org-activity-role", "data-org-activity-milestone", "data-org-more", "data-role-open", "data-org-document", "href"];
     const focusAttr = focusAttrs.find(name => focused?.hasAttribute(name));
     const focusRecord = focused?.closest("details[data-preserve-key]")?.dataset.preserveKey;
     const hadFocus = state.body.contains(focused);
      const boardScroll = state.body.querySelector(".org-board")?.scrollLeft;
      const pageScroll = window.scrollY;
     state.body.innerHTML = html;
-    state.lastHtml = html;
+    state.lastHtml = fingerprint;
+    for (const record of state.body.querySelectorAll(".cc-objective, details[data-preserve-key]")) {
+      const extra = controls.get(record.dataset.preserveKey || ".cc-objective");
+      if (extra) record.insertAdjacentHTML(record.classList.contains("org-diagnostic") ? "afterend" : "beforeend", extra);
+    }
     // Bind the visible controls to the exact response that rendered them.
     state.body.querySelectorAll("form[data-org-accept]").forEach(form => { form._evidenceRow = rows[Number(form.dataset.orgAccept)]; });
     state.body.querySelectorAll("details[data-preserve-key]").forEach(item => { if (open.has(item.dataset.preserveKey)) item.open = open.get(item.dataset.preserveKey); else if (item.querySelector("form[data-org-accept]")) item.open = true; });
@@ -336,8 +429,8 @@
     if (!state.projectData) state.status.textContent = "Reading engineering records...";
     try {
       const section = sections[state.view];
-      const extra = ({overview: ["principals", "responsibilities", "communications", "evidence"], organization: ["principals", "roadmap"], activity: ["principals", "roadmap"], tasks: ["roadmap"], roadmap: ["evidence"]}[state.view] || []);
-      const supplementary = extra.map(name => projectSection(state, name));
+      const extra = ({overview: ["principals", "responsibilities", "communications", "evidence"], organization: ["principals", "roadmap"], activity: ["principals", "roadmap"], tasks: ["roadmap"], roadmap: ["evidence", "responsibilities"]}[state.view] || []);
+      const supplementary = extra.map(name => projectSection(state, name, "", name === "responsibilities" ? state.milestone : ""));
       // Attach rejection handlers before awaiting the primary projection.
       const related = Promise.allSettled(supplementary);
       const pages = state.pages + (append && state.cursor ? 1 : 0);
@@ -396,7 +489,61 @@
 
   async function action(state, name, payload) {
     const {csrf_token} = await request("/api/session-mutation-token"); const key = JSON.stringify([name, payload]); const requestId = state.pending.get(key) || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""); state.pending.set(key, requestId);
-    await request(`${name.startsWith("v2/") ? "/api/" : "/api/organization/"}${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": requestId}, body: JSON.stringify({project_id: state.project, ...payload})}); state.pending.delete(key);
+    const result = await request(`${name.startsWith("v2/") ? "/api/" : "/api/organization/"}${name}`, {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf_token, "Idempotency-Key": requestId}, body: JSON.stringify({project_id: state.project, ...payload})});
+    state.pending.delete(key);
+    return result;
+  }
+
+  function openIntervention(state, encoded) {
+    const {name, title, subject, consequence, payload, field, max} = JSON.parse(encoded);
+    const dialog = state.dialog;
+    dialog.innerHTML = `<form><h3 id="org-intervention-title">${esc(title)}</h3>${detail("Affects", subject)}<p>${esc(consequence)}</p>${field ? `<label>${field === "reason" ? "Reason" : "Instructions"}<textarea name="note" rows="4" maxlength="${max}" ${payload.recover_checkpoint ? "" : "required"}></textarea></label>` : ""}<div class="org-links"><button type="submit" class="primary">Confirm</button><button type="button" class="secondary">Back</button></div><p role="status" data-result></p></form>`;
+    const form = dialog.querySelector("form"), note = form.elements.note, status = form.querySelector("[data-result]");
+    const buttons = [...form.querySelectorAll("button")];
+    if (note) {
+      note.value = state.drafts.get(encoded) || "";
+      note.oninput = () => state.drafts.set(encoded, note.value);
+    }
+    buttons[1].onclick = () => dialog.close();
+    dialog.oncancel = event => { if (state.submitting) event.preventDefault(); };
+    dialog.onclose = () => { if (valid(state)) draw(state); };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (state.submitting) return;
+      if (field && note.required && !note.value.trim()) { status.textContent = "Enter instructions or a reason."; return; }
+      state.submitting = true;
+      buttons.forEach(button => button.disabled = true);
+      if (note) note.readOnly = true;
+      status.textContent = "Waiting for runtime confirmation…";
+      try {
+        const result = await action(state, name, field ? {...payload, [field]: note.value.trim()} : payload);
+        if (!valid(state)) return;
+        state.drafts.delete(encoded);
+        state.intervention = {title, result};
+        dialog.close();
+        await load(state);
+      } catch (error) {
+        status.textContent = `${error.message}. The requested result was not confirmed.`;
+      } finally {
+        state.submitting = false;
+        buttons.forEach(button => button.disabled = false);
+        if (note) note.readOnly = false;
+        if (valid(state)) { interventionResult(state); draw(state); }
+      }
+    };
+    dialog.showModal();
+  }
+
+  function interventionResult(state) {
+    if (!state.intervention) return;
+    const {title, result} = state.intervention;
+    const activation = state.activationIndex.get(result.activation?.activation_id) || result.activation;
+    const summary = activation ? `${activation.activation_id}: ${activation.status}${result.reconciliation?.outcome ? ` (${result.reconciliation.outcome})` : ""}`
+      : result.communication_id ? `${result.communication_id}: ${result.delivery_state}; addressed to ${result.recipient_id}`
+      : result.retry_event_id ? `Delivery request ${result.retry_event_id}: ${state.active?.milestone?.status === "awaiting_operator_acceptance" ? "verified; awaiting Product Owner acceptance" : state.active?.delivery_failure?.source_event_id === result.retry_event_id ? "failed; inspect delivery evidence" : result.status}`
+      : result.task_id ? `${result.task_id}: submission limit ${result.metadata?.max_deliverable_revisions}`
+      : result.metadata ? `Dispatch ${result.metadata.execution_suspended ? "suspended" : "resumed"}` : "Runtime request recorded";
+    state.root.querySelector("[data-org-intervention-result]").textContent = `${title}: ${summary}`;
   }
 
   window.organizationView = {
@@ -405,28 +552,20 @@
     mount(root, project, view, milestone, agents, agentError = "", observation = {}) {
       if (current?.root === root) {
         observeActivations(current, agents, agentError, observation);
-        if (current.projectData && ["overview", "organization", "tasks"].includes(view)) draw(current);
+        interventionResult(current);
+        if (current.projectData && ["overview", "organization", "tasks", "roadmap"].includes(view)) draw(current);
         return;
       }
-      root.innerHTML = '<p class="cc-notice" role="status" data-org-status></p><div data-org-body></div>';
-      const state = current = {root, project, view, milestone, hash: location.hash, rows: [], pages: 1, cursors: {}, staleSections: new Set(), pending: new Map(), body: root.querySelector("[data-org-body]"), status: root.querySelector("[data-org-status]")};
+      root.innerHTML = '<p class="cc-notice" role="status" data-org-status></p><p class="cc-notice" role="status" data-org-intervention-result></p><div data-org-body></div><dialog aria-labelledby="org-intervention-title" class="cc-panel" data-org-dialog></dialog>';
+      const state = current = {root, project, view, milestone, hash: location.hash, rows: [], pages: 1, cursors: {}, staleSections: new Set(), pending: new Map(), drafts: new Map(), dialog: root.querySelector("[data-org-dialog]"), body: root.querySelector("[data-org-body]"), status: root.querySelector("[data-org-status]")};
       observeActivations(state, agents, agentError, observation);
       root.addEventListener("change", event => { if (event.target.matches("[data-org-activity-role]")) { state.activityRole = event.target.value; draw(state); } if (event.target.matches("[data-org-activity-milestone]")) { state.activityMilestone = event.target.value; draw(state); } });
       root.addEventListener("input", event => event.target.closest("form[data-org-accept]")?.setAttribute("data-dirty", ""));
-      root.addEventListener("click", async event => {
+      root.addEventListener("click", event => {
         const target = event.target.closest("button");
         if (target?.matches("[data-org-more]")) load(state, true);
         if (target?.hasAttribute("data-org-document")) window.controlCenterDocuments.openDocument(project, target.dataset.orgDocument);
-        if (!target?.matches("[data-org-retry]") || target.disabled) return;
-        target.disabled = true;
-        try {
-          await action(state, "v2/activation-retry", {activation_id: target.dataset.orgRetry});
-          target.replaceWith(document.createTextNode("Retry requested; monitoring the new execution."));
-          await load(state);
-        } catch (error) {
-          target.disabled = false;
-          state.status.textContent = `${error.message}. No retry was confirmed.`;
-        }
+        if (target?.matches("[data-org-intervene]")) openIntervention(state, target.dataset.orgIntervene);
       });
       root.addEventListener("submit", async event => {
         const form = event.target;

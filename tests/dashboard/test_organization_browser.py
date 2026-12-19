@@ -147,3 +147,50 @@ def test_overview_distinguishes_correction_from_execution(workspace, state, titl
     expect(page.locator(".org-issue")).to_have_count(int(blocked))
     if blocked:
         expect(page.locator(".org-issue")).to_contain_text("Operator action required")
+
+
+@pytest.mark.parametrize(("option", "status", "button", "operation"), [
+    ("supplement", "completed", "Provide supplemental instructions and retry", "retry"),
+    ("retry", "failed", "Retry current responsibility", "retry"),
+    ("checkpoint", "failed", "Try resuming from checkpoint", "retry"),
+    ("reconcile", "ambiguous", "Check and reconcile ambiguous execution", "reconcile"),
+])
+def test_contextual_intervention_confirms_scope_and_shows_runtime_result(workspace, option, status, button, operation):
+    page, pages, requests = workspace
+    a = {"activation_id": "act-fixture", "role": "engineering_manager", "responsibility_id": "assignment-r",
+         "expected_responsibility_revision": 3, "status": status,
+         "recovery": {"actions": [option], "checkpoint": "export_may_be_available" if option == "checkpoint" else "not_observed"}}
+    if status == "completed":
+        a["action_receipt"] = {"status": "rejected", "error": "Invalid action payload"}
+    page.route("**/api/session-mutation-token", lambda route: route.fulfill(json={"csrf_token": "fixture"}))
+    sent = []
+
+    def post(route):
+        sent.append(route.request.post_data_json)
+        assert route.request.headers["x-csrf-token"] == "fixture"
+        assert route.request.headers["idempotency-key"]
+        route.fulfill(json={"activation": {"activation_id": "runtime-result", "status": "stopped" if option == "reconcile" else "sending"}})
+
+    page.route(f"**/api/organization/{operation}", post)
+    page.evaluate("a => mount('overview', [], '', {activations: [a]})", a)
+    issue = page.locator(".org-issue")
+    issue.get_by_text("Intervene", exact=True).click()
+    issue.get_by_role("button", name=button).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("assignment-r r3")
+    assert not sent
+    if option == "supplement":
+        dialog.get_by_role("textbox").fill("Keep the approved scope; fix the action schema.")
+        previous = len(requests)
+        page.evaluate("organizationView.refresh(document.querySelector('#root'))")
+        page.wait_for_timeout(100)
+        assert len(requests) > previous
+        expect(dialog.get_by_role("textbox")).to_have_value("Keep the approved scope; fix the action schema.")
+    dialog.get_by_role("button", name="Confirm").click()
+    expect(page.locator("[data-org-intervention-result]")).to_contain_text("runtime-result:")
+    assert len(sent) == 1 and sent[0]["project_id"] == "fixture"
+    assert sent[0]["activation_id"] == "act-fixture"
+    if option == "reconcile":
+        assert sent[0]["expected_responsibility_revision"] == 3
+    else:
+        assert sent[0]["recover_checkpoint"] is (option == "checkpoint")
