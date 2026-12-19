@@ -118,6 +118,18 @@
     return detail("Delivery failure", failure.reason) + detail("Responsible engineer", failure.chief_id) + menu(key, controls);
   }
 
+  const taskReadiness = row => row.scheduling?.code === "repository_readiness" ? row.scheduling : null;
+  const blockedReadiness = value => value && (value.ready === false || (value.ready == null && value.prerequisite)) ? value : null;
+  const milestoneReadiness = row => blockedReadiness(row?.repository_readiness);
+  const projectReadiness = state => blockedReadiness(state.projectData?.metadata?.repository_readiness);
+
+  function readinessDiagnostics(state, readiness, workerNotStarted = false) {
+    if (!readiness) return "";
+    const recheck = state.primaryStale ? "" : control("readiness", "Recheck Readiness", readiness.repository || state.project,
+      "Ask the runtime to check the registered repository and delivery branch again. If ready, it may request normal dispatch; this does not bypass any execution gate.", {});
+    return `<div class="org-problem"><h4>Repository readiness blocked</h4>${workerNotStarted ? "<p>Worker not started</p>" : ""}${detail("Repository", readiness.repository)}${readiness.delivery_branch ? detail("Delivery branch", readiness.delivery_branch) : ""}${readiness.revision ? detail("Revision", readiness.revision) : ""}${detail("Prerequisite", readiness.prerequisite)}${detail("Reason", readiness.reason)}${detail("Recommendation", readiness.recommendation)}${readiness.observed_at ? detail("Observed", stamp(readiness.observed_at)) : ""}${recheck}</div>`;
+  }
+
   function activationProblem(a) {
     if (!a) return null;
     const receipt = a.action_receipt;
@@ -183,15 +195,17 @@
   }
 
   function roadmap(state, rows) {
-    return panel("Milestone roadmap", rows.length ? rows.map(row => {
+    const fallback = rows.some(milestoneReadiness) ? null : milestoneReadiness(state.active) || projectReadiness(state);
+    return panel("Milestone roadmap", readinessDiagnostics(state, fallback) + (rows.length ? rows.map(row => {
       const m = row.milestone || row;
       const dependencies = row.depends_on || m.depends_on || [];
       const evidence = milestoneEvidence(state, m.milestone_id), coverage = evidence?.package?.scope_coverage || evidence?.scope_coverage;
       const capabilities = m.delivered_capabilities || m.capabilities || evidence?.package?.delivered_capabilities;
       const verification = evidence ? (evidence.evidence?.checks?.length ? `${evidence.evidence.checks.length} verification checks recorded` : "Verification evidence recorded") : "Not reported";
-      const blocker = row.waiting_reason || (m.status === "accepted" ? "None recorded" : "No blocker recorded");
-      return `<details class="cc-row org-record" data-preserve-key="milestone:${esc(m.milestone_id)}" ${m.milestone_id === state.milestone ? "open" : ""}><summary><span><strong>${esc(m.title)}</strong><small>${esc(firstLine(m.objective || "Objective not recorded"))}</small><small>Deliverables: ${esc(recorded(m.deliverable_completion || m.completion_summary || (coverage ? `${Object.keys(coverage).length} covered` : "Not reported")))} · Verification: ${esc(verification)}</small><small>Outstanding: ${esc(blocker)}</small></span>${pill(row.display_status || m.status)}</summary><div class="cc-stack">${detail("Lifecycle", m.status)}${detail("Revision", m.revision)}${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}${detail("Acceptance progress", m.status === "accepted" ? "Milestone accepted by the Product Owner" : "No Product Owner acceptance for this milestone")}${capabilities ? `<h4>Delivered capabilities</h4>${list(Array.isArray(capabilities) ? capabilities : Object.keys(capabilities))}` : ""}<h4>Scope</h4>${list(m.scope)}<h4>Exclusions</h4>${list(m.exclusions)}<h4>Dependencies</h4>${list(dependencies, id => link(state.project, "roadmap", esc(state.milestones?.get(id) || id), id))}<h4>Required deliverables</h4>${list(m.required_deliverables)}<h4>Verification requirements</h4>${list(m.verification_requirements)}<p>Acceptance policy: ${label(m.acceptance_policy)}. Only the Product Owner can accept current evidence.</p><p class="org-links">${link(state.project, "tasks", "Tasks & deliverables", m.milestone_id)} ${link(state.project, "activity", "Communications", m.milestone_id)} ${link(state.project, "acceptance", "Review evidence", m.milestone_id)}</p></div></details>`;
-    }).join("") : empty("No V2 milestones registered."));
+      const readiness = milestoneReadiness(row);
+      const blocker = readiness ? "Repository readiness blocked" : row.waiting_reason || (m.status === "accepted" ? "None recorded" : "No blocker recorded");
+      return `<details class="cc-row org-record" data-preserve-key="milestone:${esc(m.milestone_id)}" ${m.milestone_id === state.milestone ? "open" : ""}><summary><span><strong>${esc(m.title)}</strong><small>${esc(firstLine(m.objective || "Objective not recorded"))}</small><small>Deliverables: ${esc(recorded(m.deliverable_completion || m.completion_summary || (coverage ? `${Object.keys(coverage).length} covered` : "Not reported")))} · Verification: ${esc(verification)}</small><small>Outstanding: ${esc(blocker)}</small></span>${pill(row.display_status || m.status)}</summary><div class="cc-stack">${readinessDiagnostics(state, readiness)}${detail("Lifecycle", m.status)}${detail("Revision", m.revision)}${detail("Waiting", row.waiting_reason)}${detail("Next action", row.next_action)}${detail("Acceptance progress", m.status === "accepted" ? "Milestone accepted by the Product Owner" : "No Product Owner acceptance for this milestone")}${capabilities ? `<h4>Delivered capabilities</h4>${list(Array.isArray(capabilities) ? capabilities : Object.keys(capabilities))}` : ""}<h4>Scope</h4>${list(m.scope)}<h4>Exclusions</h4>${list(m.exclusions)}<h4>Dependencies</h4>${list(dependencies, id => link(state.project, "roadmap", esc(state.milestones?.get(id) || id), id))}<h4>Required deliverables</h4>${list(m.required_deliverables)}<h4>Verification requirements</h4>${list(m.verification_requirements)}<p>Acceptance policy: ${label(m.acceptance_policy)}. Only the Product Owner can accept current evidence.</p><p class="org-links">${link(state.project, "tasks", "Tasks & deliverables", m.milestone_id)} ${link(state.project, "activity", "Communications", m.milestone_id)} ${link(state.project, "acceptance", "Review evidence", m.milestone_id)}</p></div></details>`;
+    }).join("") : empty("No V2 milestones registered.")));
   }
 
   function overview(state, rows) {
@@ -203,6 +217,8 @@
     const evidence = id && state.evidence?.find(item => item.milestone?.milestone_id === id && isOpen(item) && item.responsibility?.evidence_id === item.evidence?.evidence_id && item.responsibility?.evidence_revision === item.evidence?.evidence_revision);
     const pending = (state.responsibilities || []).filter(row => isOpen(row) && ["review", "acceptance"].includes(responsibility(row).kind));
     const tasks = state.overviewTaskMilestone === id ? state.tasks : undefined;
+    const blockedTask = !state.staleSections.has("tasks") && tasks?.find(taskReadiness);
+    const readiness = milestoneReadiness(state.active) || milestoneReadiness(rows.find(row => row.milestone?.milestone_id === id)) || (blockedTask && taskReadiness(blockedTask)) || projectReadiness(state);
     const counts = state.active?.task_counts || tasks?.reduce((result, {task}) => {
       result[task.state] = (result[task.state] || 0) + 1;
       return result;
@@ -234,7 +250,7 @@
     const reviewCount = state.responsibilities ? `<p class="org-coverage">${countText(pending.length, "open review or acceptance decision")}${reviewsPartial ? " in records shown; total not confirmed" : ""}</p>` : empty("Review records not observed.");
     const attention = `${issues.length ? `<p class="org-coverage">Latest issues in the activation records shown${state.agentError ? " (stale)" : ""}</p>${issues.slice(0, 5).map(a => `<article class="org-issue"><strong>${esc(roleLabel(activationRole(state, a)))}</strong>${problemSummary(a)}${activationDetails(a, `attention:${a.activation_id}`)}</article>`).join("")}${issues.length > 5 ? '<p class="muted">More issues in activation history.</p>' : ""}` : ""}${metadata.execution_suspended ? empty("Dispatch is suspended. This does not confirm any in-flight activation stopped.") : ""}${reviewCount}${pending.slice(0, 5).map(item => { const r = responsibility(item); return `<div class="cc-mini"><span><strong>${link(state.project, r.kind === "acceptance" ? "acceptance" : "tasks", r.kind === "acceptance" ? "Product Owner decision" : "Deliverable review", r.milestone_id)}</strong><small>${esc(item.next_action || r.owner_id)}</small></span>${pill(r.state)}</div>`; }).join("")}${pending.length > 5 || reviewsPartial ? `<div class="org-links">${sectionLink(state, "organization", "See responsibilities")}</div>` : ""}`;
     const communications = (state.communications || []).slice(-3).reverse();
-    return `${panel("Current engineering objective", objective, "cc-objective")}<div class="cc-columns">${panel("Milestone work", progress)}${panel("Operator attention", attention)}</div>${agents(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
+    return `${panel("Current engineering objective", objective, "cc-objective")}<div class="cc-columns">${panel("Milestone work", progress)}${panel("Operator attention", readinessDiagnostics(state, readiness, Boolean(blockedTask && !blockedTask.activation?.activation_id)) + attention)}</div>${agents(state)}<div class="cc-columns">${panel("Roadmap summary", rows.slice(0, 5).map(row => `<div class="cc-mini">${link(state.project, "roadmap", esc(row.milestone.title), row.milestone.milestone_id)}${pill(row.display_status || row.milestone.status)}</div>`).join("") || empty("No milestones registered."))}${panel("Engineering activity", communications.map(row => `<div class="cc-mini"><span><strong>${esc(row.sender_id)} → ${esc(row.recipient_id)}</strong><small>${esc(row.content)}</small></span>${pill(row.communication_type)}</div>`).join("") || empty(state.communications ? "No engineering communications recorded." : "Communications not observed."))}</div>`;
   }
 
   function problemSummary(activation) {
@@ -284,6 +300,7 @@
     for (const row of rows) {
       const {task, responsibility: assigned, submissions, decisions, integrations} = row;
       const activation = state.activationIndex.get(row.activation?.activation_id) || row.activation;
+      const readiness = taskReadiness(row);
       const problem = activationProblem(activation);
       const [lane, stage, explanation] = taskStage(task.state);
       const submissionLimit = task.metadata?.max_deliverable_revisions;
@@ -293,10 +310,11 @@
       const milestone = state.milestones?.get(task.milestone_id) || task.milestone_id;
       const owner = assigned?.owner_id || submissions?.[0]?.worker_id;
       const role = state.agents?.find(a => owner && a.principal_id === owner)?.role || assigned?.owner_role || (owner ? "worker" : "");
-        grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(role ? roleLabel(role) : "Unassigned")} · ${esc(stage)}</small><small>Revisions: ${esc(budget || "Not reported")} · Outcome: ${esc(outcomeText(row))}</small><small>Outstanding: ${esc(next || row.waiting_reason || (problem ? problem.title : "None recorded"))}</small>${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
+        grouped[lane].push(`<details class="cc-row org-record org-task" data-preserve-key="task:${esc(task.task_id)}"><summary><span><strong>${esc(task.title)}</strong>${milestone ? `<small>${esc(milestone)}</small>` : ""}<small>${esc(role ? roleLabel(role) : "Unassigned")} · ${esc(stage)}</small><small>Revisions: ${esc(budget || "Not reported")} · Outcome: ${esc(outcomeText(row))}</small><small>Outstanding: ${esc(readiness ? "Repository readiness blocked" : next || row.waiting_reason || (problem ? problem.title : "None recorded"))}</small>${problem ? pill(problem.title) : ""}</span></summary><div class="cc-stack">
+        ${readinessDiagnostics(state, readiness, !activation?.activation_id)}
         ${detail("Specification", task.spec)}${detail("Task ID", task.task_id)}
-        ${detail("Task lifecycle", task.state)}${!activation ? detail("Execution", explanation) : ""}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
-        ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : detail("Runtime activation", "Not observed")}
+        ${detail("Task lifecycle", task.state)}${!activation && !readiness ? detail("Execution", explanation) : ""}${detail("Current responsibility", assigned ? `${assigned.owner_id} / ${assigned.kind} / ${assigned.state}` : "No open responsibility reported")}
+         ${activation ? `${detail("Runtime activation", activationLabel(activation))}${problem ? problemSummary(activation) : ""}${activationDetails(activation, `task-activation:${task.task_id}`)}` : readiness ? "" : detail("Runtime activation", "Not observed")}
         ${detail("Waiting", row.waiting_reason)}${detail("Next action", next)}${budget ? detail("Correction budget", budget) : ""}
         <h4>Acceptance criteria</h4>${list(task.acceptance_criteria)}<h4>Authorized files</h4>${list(task.authorized_files, file => /\.(md|markdown|txt|rst)$/i.test(file) ? doc(file) : esc(file))}
         <h4>Submissions</h4>${list(submissions, s => `${esc(s.summary)} <code>${esc(s.artifact_ref)}</code><br><small>${esc(s.submission_id)} · revision ${esc(s.revision)}</small>`)}
@@ -538,7 +556,10 @@
     if (!state.intervention) return;
     const {title, result} = state.intervention;
     const activation = state.activationIndex.get(result.activation?.activation_id) || result.activation;
-    const summary = activation ? `${activation.activation_id}: ${activation.status}${result.reconciliation?.outcome ? ` (${result.reconciliation.outcome})` : ""}`
+    const summary = typeof result.ready === "boolean" ? [result.ready ? "Repository ready" : "Repository readiness still blocked",
+      result.repository, result.delivery_branch, result.revision, result.prerequisite, result.reason, result.recommendation,
+      result.dispatch_requested === true ? "Dispatch requested; worker start not confirmed" : result.dispatch_requested === false ? "Dispatch not requested" : ""].filter(Boolean).join(" · ")
+      : activation ? `${activation.activation_id}: ${activation.status}${result.reconciliation?.outcome ? ` (${result.reconciliation.outcome})` : ""}`
       : result.communication_id ? `${result.communication_id}: ${result.delivery_state}; addressed to ${result.recipient_id}`
       : result.retry_event_id ? `Delivery request ${result.retry_event_id}: ${state.active?.milestone?.status === "awaiting_operator_acceptance" ? "verified; awaiting Product Owner acceptance" : state.active?.delivery_failure?.source_event_id === result.retry_event_id ? "failed; inspect delivery evidence" : result.status}`
       : result.task_id ? `${result.task_id}: submission limit ${result.metadata?.max_deliverable_revisions}`

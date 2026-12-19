@@ -307,11 +307,11 @@ def test_register_and_configure_project_through_portfolio():
         page.get_by_role("button", name="Register Project", exact=True).click()
         dialog = page.get_by_role("dialog", name="Register project")
         dialog.get_by_label("Project name").fill("Trial registration")
-        dialog.get_by_label("Repository path").fill(str(root / "repo"))
+        expect(dialog.get_by_role("button", name="Browse server directories")).to_be_hidden()
         page.wait_for_timeout(5200)
         assert dialog.get_by_label("Project name").input_value() == "Trial registration"
         with page.expect_response(lambda r: r.url.endswith("/api/projects/register")) as response:
-            dialog.get_by_role("button", name="Register project", exact=True).click()
+            dialog.get_by_role("button", name="Register and provision", exact=True).click()
         assert response.value.ok, response.value.text()
         project_id = response.value.json()["project"]["project_id"]
         dialog.get_by_role("link", name="Open project").wait_for()

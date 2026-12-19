@@ -1,3 +1,5 @@
+import io
+import json
 import threading
 import tempfile
 import urllib.error
@@ -6,7 +8,7 @@ from http.client import HTTPConnection
 
 import pytest
 
-from agent_bridge_dashboard.app import DashboardServer, DashboardState, OpenCodeSessionClient, RuntimeErrorState, make_config, mock_data
+from agent_bridge_dashboard.app import DashboardServer, DashboardState, OpenCodeSessionClient, RuntimeClient, RuntimeErrorState, RuntimeRejection, make_config, mock_data
 
 
 def server():
@@ -510,61 +512,104 @@ def test_v2_unknown_turn_reconciles_without_resubmission(tmp_path, monkeypatch):
     assert calls == []
 
 
-def test_runtime_project_identity_and_model_preflight_are_canonical():
+def test_runtime_project_identity_and_model_preflight_are_canonical(tmp_path):
     class Runtime:
         def rpc(self, operation, params=None):
             assert operation == "project_list"
-            return {"result": {"projects": [{"project_id": "proj-forgecad", "name": "ForgeCAD", "repo_path": "/tmp"}]}}
+            return {"result": {"projects": [{"project_id": "proj-forgecad", "name": "ForgeCAD", "repo_path": str(tmp_path)}]}}
 
     class Client:
         def available_models(self):
             return [{"id": "openai/gpt-5.6-luna", "name": "Luna"}]
 
-    state = DashboardState("live", Runtime(), session_config={"chief_engineer": {"url": "http://session", "credentials_file": "secret"}})
+    state = DashboardState("live", Runtime(), session_config={"_registration_roots": [str(tmp_path)], "chief_engineer": {"url": "http://session", "credentials_file": "secret"}})
     state.session_clients["chief_engineer"] = Client()
     result = state.chief_preflight("proj-forgecad", "openai/gpt-5.6-luna")
     assert result["authorized"] is True
     with __import__("pytest").raises(RuntimeErrorState, match="project_not_registered"):
         state.chief_preflight("forgecad", "openai/gpt-5.6-luna")
-        with __import__("pytest").raises(RuntimeErrorState, match="model_not_authorized"):
-            state.chief_preflight("proj-forgecad", "openai/not-authorized")
+    with pytest.raises(RuntimeErrorState, match="model_not_authorized"):
+        state.chief_preflight("proj-forgecad", "openai/not-authorized")
 
 
-def test_project_registration_uses_authenticated_narrow_runtime_mutations():
+@pytest.mark.parametrize("registration_mode", ["new", "existing"])
+def test_project_registration_uses_authenticated_narrow_runtime_mutation(monkeypatch, tmp_path, registration_mode):
+    managed = registration_mode == "new"
+    directory = tmp_path / "repository"
+    directory.mkdir()  # No dashboard-side Git check should run.
+    alias = tmp_path / "selected"
+    alias.symlink_to(directory, target_is_directory=True)
+    selected = "" if managed else str(alias)
+    branch = "refs/heads/delivery" if managed else "refs/heads/releases/trial"
+    repository = "/server-managed/project" if managed else selected
+    readiness = {"ready": True, "repository": repository, "delivery_branch": branch, "revision": "runtime-tip"}
+    project = {"project_id": "proj-new", "repo_path": repository, "metadata": {"repository_readiness": readiness}}
     calls = []
 
-    class Runtime:
-        def mutate(self, operation, params=None):
-            calls.append((operation, params))
-            if operation == "project_create":
-                return {"result": {"project_id": "proj-new", "name": params["name"], "repo_path": params["repo_path"]}}
-            return {"result": {"project_id": "proj-new", "metadata": {"orchestration_mode": params["mode"]}}}
+    def rpc(request, **kwargs):
+        assert request.get_header("Authorization") == "Bearer scoped-owner"
+        calls.append(json.loads(request.data))
+        return io.BytesIO(json.dumps({"result": project}).encode())
 
-    with tempfile.NamedTemporaryFile() as database:
-        state = DashboardState("live", Runtime(), {"_operator_db": database.name})
-        result = state.register_project("New", "/tmp/new", "hierarchical", "req-1", "now")
-        assert result["accepted"] is True
-        assert [call[0] for call in calls] == ["project_create", "project_set_mode"]
-        assert state.register_project("New", "/tmp/new", "hierarchical", "req-1", "later") == result
+    monkeypatch.setattr(urllib.request, "urlopen", rpc)
+    state = DashboardState("live", RuntimeClient("http://runtime", "legacy"), session_config={
+        "_v2_owner_token": "scoped-owner", "_registration_roots": [] if managed else [str(tmp_path)],
+    })
+    args = ("Example", selected, "hierarchical", "req-1")
+    kwargs = {"registration_mode": registration_mode, "delivery_branch": "releases/trial"}
+    result = state.register_project(*args, "now", **kwargs)
+    assert result["project"] == project
+    assert state.register_project(*args, "later", **kwargs) == result
+    assert calls == [{"protocol_version": 1, "op": "project_register", "params": {
+        "name": "Example", "repo_path": selected, "mode": "hierarchical", "delivery_branch": branch,
+        "verification_command": "", "registration_mode": registration_mode, "managed_repository": managed,
+    }}]
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["repository", "selected"]
 
 
-def test_registration_reports_created_project_when_mode_update_fails():
+def test_registration_reports_runtime_readiness_rejection(monkeypatch, tmp_path):
     calls = []
+    message = "Delivery branch refs/heads/delivery has no committed revision"
 
-    class Runtime:
-        def mutate(self, operation, params):
-            calls.append(operation)
-            if operation == "project_create":
-                return {"result": {"project_id": "proj-new", "metadata": {"orchestration_mode": "direct"}}}
-            raise RuntimeErrorState("mode unavailable")
+    def rpc(request, **kwargs):
+        calls.append(json.loads(request.data))
+        raise urllib.error.HTTPError(request.full_url, 409, "Conflict", {},
+                                     io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
 
-    state = DashboardState("live", Runtime())
-    result = state.register_project("New", "/tmp/new", "hierarchical", "req-1", "now")
-    assert result["accepted"] is True
-    assert result["project"]["project_id"] == "proj-new"
-    assert result["mode_confirmed"] is False
-    assert state.register_project("New", "/tmp/new", "hierarchical", "req-1", "later") == result
-    assert calls == ["project_create", "project_set_mode"]
+    monkeypatch.setattr(urllib.request, "urlopen", rpc)
+    state = DashboardState("live", RuntimeClient("http://runtime", "owner"), session_config={"_registration_roots": [str(tmp_path)]})
+    with pytest.raises(RuntimeRejection, match="named delivery branch"):
+        state.register_project("Example", str(tmp_path), "hierarchical", "req-1", "now")
+    assert not calls
+    with pytest.raises(RuntimeRejection, match=message) as error:
+        state.register_project("Example", str(tmp_path), "hierarchical", "req-1", "now", delivery_branch="delivery")
+    assert error.value.status == 409
+    assert [call["op"] for call in calls] == ["project_register"]
+
+
+def test_readiness_recheck_uses_scoped_runtime_and_only_project_and_request_ids(monkeypatch):
+    calls = []
+    outcome = {"ready": False, "repository": "/runtime/repo", "delivery_branch": "refs/heads/delivery",
+               "revision": None, "prerequisite": "delivery_branch", "reason": "Branch is missing",
+               "recommendation": "Create the delivery branch", "dispatch_requested": False}
+
+    def rpc(request, **kwargs):
+        assert request.get_header("Authorization") == "Bearer scoped-owner"
+        calls.append(json.loads(request.data))
+        return io.BytesIO(json.dumps({"result": outcome}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", rpc)
+    state = DashboardState("live", RuntimeClient("http://runtime", "legacy"), session_config={
+        "_v2_owner_token": "scoped-owner", "_v2_projects": ["allowed"],
+    })
+    with pytest.raises(RuntimeRejection, match="not configured"):
+        state.organization_action("readiness", {"project_id": "other"}, "request")
+    with pytest.raises(ValueError, match="Invalid fields"):
+        state.organization_action("readiness", {"project_id": "allowed", "repo_path": "/override"}, "request")
+    assert not calls
+    assert state.organization_action("readiness", {"project_id": "allowed"}, "request") == outcome
+    assert calls == [{"protocol_version": 1, "op": "v2_recheck_repository",
+                      "params": {"project_id": "allowed", "request_id": "request"}}]
 
 
 def test_usage_totals_deduplicate_cumulative_session_snapshots():

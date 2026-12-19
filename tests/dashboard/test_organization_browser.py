@@ -48,6 +48,102 @@ def task(task_id, title, state, **fields):
     return {"task": {"task_id": task_id, "title": title, "state": state, "milestone_id": "m"}, **fields}
 
 
+@pytest.mark.parametrize("mode", ["new", "existing"])
+def test_registration_shows_runtime_readiness(workspace, mode):
+    page, _, _ = workspace
+    page.route("**/api/session-mutation-token", lambda route: route.fulfill(json={"csrf_token": "fixture"}))
+    root = "/approved"
+    repository = f"{root}/repository" if mode == "existing" else "/runtime-managed/repository"
+    browsed, submitted = [], []
+
+    def browse(route):
+        path = parse_qs(urlsplit(route.request.url).query).get("path", [root])[0]
+        browsed.append(path)
+        route.fulfill(json={"path": path, "entries": [{"name": "repository", "path": repository}] if path == root else []})
+
+    def register(route):
+        submitted.append(route.request.post_data_json)
+        if mode == "existing" and len(submitted) == 1:
+            return route.fulfill(status=409, json={"error": {"message": "Delivery branch has no committed revision"}})
+        route.fulfill(json={"accepted": True, "project": {"project_id": "registered", "repo_path": repository, "metadata": {
+            "repository_readiness": {"ready": True, "repository": repository, "delivery_branch": "refs/heads/delivery", "revision": "runtime-tip"},
+        }}})
+
+    page.route("**/api/registration/browse?*", browse)
+    page.route("**/api/projects/register", register)
+    page.evaluate("""() => {
+        document.querySelector('main').id = 'app';
+        document.body.insertAdjacentHTML('beforeend', '<button id="logout" hidden></button>');
+        window.load = async () => {};
+    }""")
+    page.add_script_tag(path=STATIC / "control-center.js")
+    page.evaluate("controlCenter.openProjectSetup()")
+    dialog = page.get_by_role("dialog", name="Register project")
+    dialog.get_by_label("Project name").fill("Example")
+    submit = dialog.get_by_role("button", name="Register and provision")
+    if mode == "existing":
+        dialog.get_by_label("Use an existing Git repository").check()
+        expect(dialog.get_by_label("Delivery branch")).to_have_value("delivery")
+        dialog.get_by_role("button", name="Browse server directories").click()
+        dialog.get_by_role("button", name="repository Directory").click()
+        expect(dialog.get_by_text(repository, exact=True)).to_be_visible()
+        dialog.get_by_role("button", name="Use this directory").click()
+        submit.click()
+        expect(dialog.get_by_role("status")).to_have_text("Delivery branch has no committed revision")
+        dialog.get_by_label("Delivery branch").fill("releases/trial")
+    else:
+        expect(dialog.get_by_role("button", name="Browse server directories")).to_be_hidden()
+    submit.click()
+    expect(dialog.get_by_role("status")).to_contain_text(f"Repository: {repository}")
+    expect(dialog.get_by_role("status")).to_contain_text("Revision: runtime-tip")
+    expected = {"mode": "hierarchical", "name": "Example", "registration_mode": mode,
+                "repo_path": repository if mode == "existing" else "",
+                "delivery_branch": "releases/trial" if mode == "existing" else "refs/heads/delivery"}
+    assert submitted == ([{**expected, "delivery_branch": "delivery"}, expected] if mode == "existing" else [expected])
+    assert browsed == ([root, repository] if mode == "existing" else [])
+
+
+@pytest.mark.parametrize("view", ["tasks", "overview", "roadmap"])
+def test_repository_block_and_confirmed_readiness_recheck(workspace, view):
+    page, pages, requests = workspace
+    page.route("**/api/session-mutation-token", lambda route: route.fulfill(json={"csrf_token": "fixture"}))
+    repo = "/runtime/repo"
+    diagnostics = {"repository": repo, "prerequisite": "delivery_branch", "reason": "Ref is missing",
+                   "recommendation": "Restore refs/heads/delivery", "observed_at": "2026-12-19T10:00:00Z"}
+    milestone = {"milestone_id": "m", "title": "Ship parser", "status": "executing"}
+    blocked = {"milestone": milestone, "repository_readiness": {"ready": False, **diagnostics}}
+    pages["roadmap", ""] = {"items": [blocked], "active_milestone": blocked}
+    pages["tasks", ""] = {"items": [task("t", "Implement parser", "READY", activation=None,
+                                           scheduling={"code": "repository_readiness", **diagnostics})]}
+    sent = []
+
+    def recheck(route):
+        sent.append(route.request.post_data_json)
+        assert route.request.headers["x-csrf-token"] == "fixture"
+        assert route.request.headers["idempotency-key"]
+        pages["roadmap", ""] = {"items": [{"milestone": milestone}], "active_milestone": {"milestone": milestone}}
+        pages["tasks", ""] = {"items": [task("t", "Implement parser", "READY")]}
+        route.fulfill(json={"ready": True, "repository": repo, "delivery_branch": "refs/heads/delivery",
+                            "revision": "tip", "dispatch_requested": True})
+
+    page.route("**/api/organization/readiness", recheck)
+    page.evaluate("view => mount(view, [], '', {}, 'm')", view)
+    if view == "tasks":
+        page.get_by_text("Implement parser", exact=True).click()
+        expect(page.get_by_text("Worker not started", exact=True)).to_be_visible()
+    expect(page.get_by_text("Restore refs/heads/delivery", exact=False)).to_be_visible()
+    page.get_by_role("button", name="Recheck Readiness").click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text(repo)
+    assert not sent
+    prior_reads = len(requests)
+    dialog.get_by_role("button", name="Confirm").click()
+    expect(page.locator("[data-org-intervention-result]")).to_contain_text("Dispatch requested")
+    expect(page.get_by_text("Restore refs/heads/delivery", exact=False)).to_have_count(0)
+    assert sent == [{"project_id": "fixture"}]
+    assert len(requests) > prior_reads
+
+
 def test_kanban_counts_and_preserves_open_card_on_paging_and_refresh(workspace):
     page, pages, _ = workspace
     first = task("1", "Implement parser", "RUNNING", responsibility={

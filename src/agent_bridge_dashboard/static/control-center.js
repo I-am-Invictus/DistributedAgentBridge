@@ -32,30 +32,71 @@
     const dialog = document.createElement("dialog");
     dialog.className = "org-document";
     dialog.dataset.ccRegistration = "";
-    dialog.innerHTML = `<header class="cc-doc-header"><h3>Register project</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form"><label>Project name <input name="name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,79}"></label><fieldset><legend>Repository</legend><label><input type="radio" name="registration_mode" value="new" checked> Create and initialize a new repository</label><label><input type="radio" name="registration_mode" value="existing"> Use an existing Git repository</label></fieldset><label>Selected server directory <input name="repo_path" readonly required><button type="button" class="secondary" data-registration-browse>Browse server directories</button></label><div data-registration-browser hidden></div><p>Hierarchical orchestration is selected. Registration provisions the scoped engineering organization but does not start milestones, agents, or model inference.</p><button class="primary">Register and provision</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
+    dialog.setAttribute("aria-labelledby", "cc-register-title");
+    dialog.innerHTML = `<header class="cc-doc-header"><h3 id="cc-register-title">Register project</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form"><label>Project name <input name="name" required maxlength="80"></label><fieldset><legend>Repository</legend><label><input type="radio" name="registration_mode" value="new" checked> Create a runtime-managed repository</label><label><input type="radio" name="registration_mode" value="existing"> Use an existing Git repository</label></fieldset><p data-managed-description>The runtime creates the repository in its managed location with the delivery branch <code>delivery</code>.</p><fieldset data-existing-repository hidden disabled><legend>Existing repository</legend><label>Selected server directory <input name="repo_path" readonly></label><button type="button" class="secondary" data-registration-browse>Browse server directories</button><div data-registration-browser hidden></div><label>Delivery branch <input name="delivery_branch" value="delivery" required></label></fieldset><p>Hierarchical orchestration is selected. Registration provisions the scoped engineering organization but does not start milestones, agents, or model inference.</p><button class="primary">Register and provision</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
     const form = dialog.querySelector("form"), status = form.querySelector("[data-setup-status]"), browser = form.querySelector("[data-registration-browser]"), close = dialog.querySelector("header button"), link = form.querySelector("[data-setup-link]");
+    const existing = form.querySelector("[data-existing-repository]"), submit = form.querySelector("button.primary");
+    let pending = false, registered = false, lastBody, key;
+    const updateMode = () => {
+      const managed = form.elements.registration_mode.value === "new";
+      existing.hidden = managed;
+      existing.disabled = managed || pending || registered;
+      form.querySelector("[data-managed-description]").hidden = !managed;
+    };
+    for (const radio of form.elements.registration_mode) radio.onchange = updateMode;
     const browse = async path => {
-      const response = await fetch(`/api/registration/browse?path=${encodeURIComponent(path || "")}`, {credentials: "same-origin", cache: "no-store"});
-      const value = await response.json(); if (!response.ok) throw new Error(value.error?.message || "Directory browsing failed");
+      const value = await request(query("registration/browse", {path: path || ""}));
       browser.hidden = false; browser.dataset.path = value.path;
-      browser.innerHTML = `<div class="registration-browser-head"><strong>${esc(value.path)}</strong>${value.parent ? `<button type="button" class="secondary" data-registration-path="${esc(value.parent)}">Parent</button>` : ""}<button type="button" class="secondary" data-registration-new-folder>New folder</button></div><div class="registration-list">${(value.entries || []).map(item => `<button type="button" class="registration-entry" data-registration-path="${esc(item.path)}"><strong>${esc(item.name)}</strong><small>${item.repository ? `Git repository · ${esc(item.branch || "branch unavailable")}` : "Directory"}</small></button>`).join("") || '<p class="empty">No permitted subdirectories.</p>'}</div>`;
+      browser.innerHTML = `<div class="registration-browser-head"><strong>${esc(value.path)}</strong><button type="button" class="secondary" data-select-registration>Use this directory</button>${value.parent ? `<button type="button" class="secondary" data-registration-path="${esc(value.parent)}">Parent</button>` : ""}</div>${value.roots?.length > 1 ? `<div class="org-links">${value.roots.map(root => `<button type="button" class="secondary" data-registration-path="${esc(root)}">${esc(root)}</button>`).join("")}</div>` : ""}<div class="registration-list">${(value.entries || []).map(item => `<button type="button" class="registration-entry" data-registration-path="${esc(item.path)}"><strong>${esc(item.name)}</strong><small>${item.repository ? "Git repository" : "Directory"}</small></button>`).join("") || '<p class="empty">No permitted subdirectories.</p>'}</div>`;
     };
     browser.addEventListener("click", async event => {
       const entry = event.target.closest("[data-registration-path]");
       try {
-        if (entry) { await browse(entry.dataset.registrationPath); form.elements.repo_path.value = entry.dataset.registrationPath; }
-        if (event.target.closest("[data-registration-new-folder]")) { const name = window.prompt("New folder name"); if (name) { const value = await mutate("registration/folder", {parent_path: browser.dataset.path, name}); await browse(value.path); } }
+        if (entry) await browse(entry.dataset.registrationPath);
+        if (event.target.closest("[data-select-registration]")) {
+          form.elements.repo_path.value = browser.dataset.path;
+          browser.hidden = true;
+          status.textContent = "";
+        }
       } catch (error) { status.textContent = error.message; }
     });
     form.querySelector("[data-registration-browse]").onclick = () => browse("").catch(error => { status.textContent = error.message; });
     close.onclick = () => dialog.close(); dialog.addEventListener("close", () => dialog.remove());
+    dialog.addEventListener("cancel", event => { if (pending) event.preventDefault(); });
+    link.onclick = () => dialog.close();
     form.onsubmit = async event => {
-      event.preventDefault(); const body = Object.fromEntries(new FormData(form));
-      if (!body.repo_path) { status.textContent = "Browse and select a server directory first."; return; }
-      const mode = body.registration_mode; body.mode = "hierarchical"; body.parent_path = mode === "new" ? body.repo_path : ""; if (mode === "new") body.repo_path = "";
-      for (const field of form.elements) field.disabled = true; status.textContent = "Registering and provisioning the engineering organization...";
-      try { const result = await mutate("projects/register", body); await load(); status.textContent = "Registered and provisioned. No engineering work was started."; link.href = route(result.project.project_id, "overview"); link.hidden = false; }
-      catch (error) { status.textContent = error.message; for (const field of form.elements) field.disabled = false; }
+      event.preventDefault();
+      if (pending || registered) return;
+      const body = {mode: "hierarchical", ...Object.fromEntries(new FormData(form))};
+      if (body.registration_mode === "new") { body.repo_path = ""; body.delivery_branch = "refs/heads/delivery"; }
+      else if (!body.repo_path) { status.textContent = "Browse and select an approved server directory first."; return; }
+      const serialized = JSON.stringify(body);
+      if (serialized !== lastBody) { lastBody = serialized; key = requestId(); }
+      pending = true;
+      form.elements.name.disabled = close.disabled = submit.disabled = true;
+      for (const radio of form.elements.registration_mode) radio.disabled = true;
+      updateMode();
+      status.textContent = "Registering and provisioning the engineering organization...";
+      try {
+        const {project} = await mutate("projects/register", body, key);
+        registered = true;
+        const readiness = project.metadata?.repository_readiness;
+        status.textContent = ["Registered and provisioned. No engineering work was started.",
+          readiness?.ready === true ? "Repository ready." : readiness?.ready === false ? "Repository readiness blocked." : "Repository readiness not reported.",
+          `Repository: ${readiness?.repository || project.repo_path}`, readiness?.delivery_branch && `Delivery branch: ${readiness.delivery_branch}`,
+          readiness?.revision && `Revision: ${readiness.revision}`, readiness?.prerequisite && `Prerequisite: ${readiness.prerequisite}`,
+          readiness?.reason, readiness?.recommendation].filter(Boolean).join(" ");
+        link.href = route(project.project_id, "overview"); link.hidden = false;
+        await load();
+      } catch (error) {
+        if (!registered) status.textContent = error.message;
+      } finally {
+        pending = false;
+        close.disabled = false;
+        form.elements.name.disabled = submit.disabled = registered;
+        for (const radio of form.elements.registration_mode) radio.disabled = registered;
+        updateMode();
+      }
     };
     document.querySelector("#app").append(dialog); dialog.showModal();
   }
@@ -63,26 +104,21 @@
   function openProjectSetup(projects) {
     if (!projects) { openRegistrationSetup(); return; }
     if (document.querySelector("[data-cc-project-setup][open]")) return;
-    const configuring = Boolean(projects);
-    const title = configuring ? "Configure orchestration mode" : "Register project";
     const dialog = document.createElement("dialog");
     dialog.className = "org-document";
     dialog.dataset.ccProjectSetup = "";
     dialog.setAttribute("aria-labelledby", "cc-project-setup-title");
-    dialog.innerHTML = `<header class="cc-doc-header"><h3 id="cc-project-setup-title">${title}</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form">${configuring ? '<label>Project <select name="project_id" required></select></label><p data-current-mode></p>' : '<label>Project name <input name="name" required maxlength="200"></label><label>Repository path <input name="repo_path" required placeholder="/absolute/path/to/repository"></label><p>Register an existing repository on the runtime host. Registration does not provision a V2 workspace or start agents.</p>'}<label>Orchestration mode <select name="mode"><option value="direct">Direct</option><option value="hierarchical">Hierarchical</option><option value="graph-autonomous">Graph-autonomous</option></select></label><button class="primary">${configuring ? "Save mode" : "Register project"}</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
+    dialog.innerHTML = `<header class="cc-doc-header"><h3 id="cc-project-setup-title">Configure orchestration mode</h3><button type="button" class="secondary">Close</button></header><form class="cc-doc-body cc-project-form"><label>Project <select name="project_id" required></select></label><p data-current-mode></p><label>Orchestration mode <select name="mode"><option value="direct">Direct</option><option value="hierarchical">Hierarchical</option><option value="graph-autonomous">Graph-autonomous</option></select></label><button class="primary">Save mode</button><p role="status" data-setup-status></p><a data-setup-link hidden>Open project</a></form>`;
     const form = dialog.querySelector("form"), submit = form.querySelector("button"), close = dialog.querySelector("header button");
     const status = form.querySelector("[data-setup-status]"), link = form.querySelector("[data-setup-link]");
     let pending = false;
-    if (configuring) {
-      const select = form.elements.project_id;
-      select.setAttribute("aria-label", "Project");
-      select.replaceChildren(new Option("Choose a project", ""), ...projects.map(project => new Option(project.name || project.project_id, project.project_id)));
-      select.onchange = () => {
-        const mode = projects.find(project => project.project_id === select.value)?.metadata?.orchestration_mode;
-        form.querySelector("[data-current-mode]").textContent = `Current mode: ${mode || "not reported"}`;
-        if (mode) form.elements.mode.value = mode;
-      };
-    }
+    const select = form.elements.project_id;
+    select.replaceChildren(new Option("Choose a project", ""), ...projects.map(project => new Option(project.name || project.project_id, project.project_id)));
+    select.onchange = () => {
+      const mode = projects.find(project => project.project_id === select.value)?.metadata?.orchestration_mode;
+      form.querySelector("[data-current-mode]").textContent = `Current mode: ${mode || "not reported"}`;
+      if (mode) form.elements.mode.value = mode;
+    };
     close.onclick = () => dialog.close();
     dialog.addEventListener("cancel", event => { if (pending) event.preventDefault(); });
     dialog.addEventListener("close", () => dialog.remove());
@@ -91,29 +127,23 @@
       event.preventDefault();
       if (pending || submit.disabled) return;
       const body = Object.fromEntries(new FormData(form));
-      if (!configuring && (!body.name.trim() || !body.repo_path.startsWith("/"))) {
-        status.textContent = "Enter a project name and an absolute repository path.";
-        return;
-      }
       pending = true;
       for (const field of form.elements) field.disabled = true;
       close.disabled = true;
-      status.textContent = configuring ? "Saving mode…" : "Registering project…";
+      status.textContent = "Saving mode…";
       let confirmed = false;
       try {
-        const result = await mutate(configuring ? "projects/mode" : "projects/register", body);
+        const result = await mutate("projects/mode", body);
         if (!result.accepted || !result.project?.project_id) throw new Error("No project acknowledgement received");
         confirmed = true;
-        status.textContent = configuring ? "Orchestration mode saved." : result.mode_confirmed === false
-          ? `Project registered. Requested mode not confirmed: ${result.mode_error || "check configuration"}. Use Configure mode rather than registering again.`
-          : "Project registered.";
+        status.textContent = "Orchestration mode saved.";
         await load();
         if (data?.projects?.some(project => project.project_id === result.project.project_id)) {
           link.href = route(result.project.project_id, "overview");
           link.hidden = false;
         } else status.textContent += " The refreshed portfolio does not list it yet.";
       } catch (error) {
-        status.textContent = `${error.message}. ${configuring ? "Check the current mode before retrying." : "Check the Projects list before retrying registration."}`;
+        status.textContent = `${error.message}. Check the current mode before retrying.`;
       } finally {
         pending = false;
         close.disabled = false;

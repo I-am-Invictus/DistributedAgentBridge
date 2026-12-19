@@ -7,7 +7,6 @@ read-only allowlist on the runtime and never forwards arbitrary RPC requests.
 from __future__ import annotations
 
 import base64
-import grp
 import hashlib
 import hmac
 import ipaddress
@@ -49,7 +48,8 @@ MUTATION_OPS = frozenset({"project_create", "project_set_mode", "project_set_exe
                            "project_unregister", "project_delete", "project_purge",
                            "v2_set_suspension", "v2_acknowledge_responsibility", "v2_accept_milestone", "v2_correct_milestone",
                             "v2_start_chief_turn", "v2_stop_activation", "v2_activation_retry", "v2_set_activation_enabled",
-                            "v2_activation_reconcile", "v2_refer_responsibility", "v2_grant_correction_revision", "v2_retry_delivery"})
+                             "v2_activation_reconcile", "v2_refer_responsibility", "v2_grant_correction_revision", "v2_retry_delivery",
+                             "v2_recheck_repository"})
 V2_ACTIONS = {
     "suspension": ("v2_set_suspension", {"suspended", "expected_revision", "reason"}),
     "acknowledge": ("v2_acknowledge_responsibility", {"responsibility_id", "expected_revision"}),
@@ -60,6 +60,7 @@ V2_ACTIONS = {
     "refer": ("v2_refer_responsibility", {"responsibility_id", "expected_revision", "intent", "instructions"}),
     "grant-correction": ("v2_grant_correction_revision", {"task_id", "submission_id", "reason"}),
     "retry-delivery": ("v2_retry_delivery", {"milestone_id", "expected_revision", "failure_event_id", "reason"}),
+    "readiness": ("v2_recheck_repository", set()),
 }
 PROJECT_MODES = frozenset({"direct", "hierarchical", "graph-autonomous"})
 
@@ -93,7 +94,7 @@ def _registration_roots(value: Any) -> tuple[Path, ...]:
 def _safe_registration_path(raw: str, roots: tuple[Path, ...], *, must_exist: bool = True) -> Path:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise RuntimeRejection(400, "A valid server path is required")
-    path = Path(raw.strip()).expanduser().resolve(strict=False)
+    path = Path(raw).expanduser().resolve(strict=False)
     if not any(path == root or path.is_relative_to(root) for root in roots):
         raise RuntimeRejection(403, "Path is outside the operator-approved directories")
     if any(part in _PRIVATE_DIRECTORY_NAMES for part in path.parts):
@@ -132,23 +133,6 @@ def inspect_repository(path: Path) -> dict[str, Any]:
     except RuntimeErrorState:
         return {"is_repository": True, "accessible": False, "path": str(path),
                 "validation": "blocked", "error": "Git repository is not readable or has no valid HEAD"}
-
-
-def _make_managed_repository_runtime_removable(path: Path) -> None:
-    group_name = os.getenv("DASHBOARD_MANAGED_REPOSITORY_GROUP", "")
-    if not group_name:
-        return
-    try:
-        group_id = grp.getgrnam(group_name).gr_gid
-        for current, directories, files in os.walk(path):
-            os.chown(current, -1, group_id)
-            os.chmod(current, 0o775)
-            for name in (*directories, *files):
-                item = Path(current) / name
-                os.chown(item, -1, group_id)
-                os.chmod(item, 0o775 if item.is_dir() else 0o664)
-    except (OSError, KeyError) as exc:
-        raise RuntimeErrorState("Could not establish managed repository cleanup permissions") from exc
 
 
 class RuntimeErrorState(Exception):
@@ -722,82 +706,43 @@ class DashboardState:
 
     def register_project(
         self, name: str, repo_path: str, mode: str, request_id: str, now_value: str,
-        registration_mode: str = "existing", parent_path: str = ""
+        registration_mode: str = "existing", delivery_branch: str = "",
     ) -> dict[str, Any]:
+        if registration_mode not in {"new", "existing"}:
+            raise RuntimeRejection(400, "Registration mode must be new or existing")
+        managed = registration_mode == "new"
+        branch = "delivery" if managed else delivery_branch.strip()
+        if not branch or branch in {"HEAD", "@", "refs/heads/"} or (branch.startswith("refs/") and not branch.startswith("refs/heads/")):
+            raise RuntimeRejection(400, "An explicitly named delivery branch is required")
+        if not name.strip():
+            raise RuntimeRejection(400, "A project name is required")
+        if mode not in PROJECT_MODES:
+            raise ValueError("Unsupported orchestration mode")
+        body = {"name": name.strip(), "repo_path": "" if managed else repo_path, "mode": mode,
+                "registration_mode": registration_mode,
+                "delivery_branch": branch if branch.startswith("refs/heads/") else f"refs/heads/{branch}",
+                "verification_command": "", "managed_repository": managed}
         with self.mutation_lock:
-            body = {"name": name.strip(), "repo_path": repo_path.strip(), "mode": mode,
-                    "registration_mode": registration_mode, "parent_path": parent_path.strip()}
             previous = self.operator_store.request(request_id, "register_project", body, now_value)
             if previous is not None:
                 return previous
-            if registration_mode not in {"new", "existing"}:
-                raise RuntimeRejection(400, "Registration mode must be new or existing")
-            if not self.registration_roots:
-                raise RuntimeRejection(503, "No operator-approved registration directory is configured")
-            if registration_mode == "new":
-                parent = _safe_registration_path(body["parent_path"], self.registration_roots)
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", body["name"]):
-                    raise RuntimeRejection(400, "Project name must be a safe directory name")
-                directory = (parent / body["name"]).resolve(strict=False)
-                if not (directory == parent or directory.is_relative_to(parent)):
-                    raise RuntimeRejection(403, "New project path escapes the selected directory")
-                if directory.exists():
-                    raise RuntimeRejection(409, "The project directory already exists")
-                try:
-                    directory.mkdir()
-                    directory.chmod(0o775)
-                    subprocess.run(["git", "init", "--initial-branch=main"], cwd=directory, check=True,
-                                   capture_output=True, text=True, timeout=8)
-                    _make_managed_repository_runtime_removable(directory)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    raise RuntimeErrorState("Could not create and initialize the project repository") from exc
-            else:
-                directory = _safe_registration_path(body["repo_path"], self.registration_roots)
-                info = inspect_repository(directory)
-                if not info.get("is_repository") or not info.get("accessible"):
-                    raise RuntimeRejection(400, str(info.get("error") or "Select an existing Git repository"))
-                if not info.get("revision") or info.get("branch") == "(detached HEAD)":
-                    raise RuntimeRejection(400, "Existing repository must have a committed, named branch")
-                body["repo_path"] = str(directory)
-            info = inspect_repository(directory)
-            body["repo_path"] = str(directory)
-            if not body["name"] or not body["repo_path"]:
-                raise RuntimeErrorState("invalid_request: name and repo_path are required")
-            if mode not in PROJECT_MODES:
-                raise ValueError("Unsupported orchestration mode")
-            if self.runtime is None:
-                raise RuntimeErrorState("runtime_unavailable: project registration requires the runtime")
-            existing_projects = self.authorized_projects()
-            if any(item.get("name") == body["name"] for item in existing_projects):
-                raise RuntimeRejection(409, "A project with this name is already registered")
-            if any(str(item.get("repo_path")) == body["repo_path"] for item in existing_projects):
-                raise RuntimeRejection(409, "This repository is already registered")
+            if not managed:
+                if not self.registration_roots:
+                    raise RuntimeRejection(503, "No operator-approved registration directory is configured")
+                if not Path(repo_path).is_absolute():
+                    raise RuntimeRejection(400, "Select an approved server directory")
+                _safe_registration_path(repo_path, self.registration_roots, must_exist=False)
             registration_client = self.v2_owner or self.runtime
-            registration = registration_client.mutate(
-                "project_register", {
-                    "name": body["name"], "repo_path": body["repo_path"], "mode": mode,
-                    "delivery_branch": f"refs/heads/{info.get('branch') or 'main'}",
-                    "verification_command": "",
-                    "registration_mode": registration_mode,
-                    "managed_repository": registration_mode == "new",
-                    "managed_repository_root": body["parent_path"] if registration_mode == "new" else "",
-                }
-            )
+            if registration_client is None:
+                raise RuntimeErrorState("runtime_unavailable: project registration requires the runtime")
+            registration = registration_client.mutate("project_register", body)
             project = registration.get("result", registration)
             project_id = project.get("project_id") if isinstance(project, dict) else None
             if not project_id:
                 raise RuntimeErrorState("runtime returned an invalid project")
-            metadata = {"registration_mode": registration_mode,
-                        "repository_branch": info.get("branch") or "main",
-                        "repository_revision": info.get("revision") or "",
-                        "repository_dirty": bool(info.get("dirty")),
-                        "integration_target_branch": f"refs/heads/{info.get('branch') or 'main'}",
-                        "autonomous_integration": False, "verification_command": ""}
             # The owner-bound operation performs creation, mode selection, and
             # role provisioning without introducing a legacy bearer token.
-            response = {"accepted": True, "project": project, "repository": info,
-                        "mode_confirmed": True, "team": project.get("metadata", {}).get("engineering_bindings", {}),
-                        "readiness": "registered and provisioned; no engineering work was started"}
+            response = {"accepted": True, "project": project}
             self.operator_store.save_request(request_id, "register_project", body, response, now_value)
             self.operator_store.audit("register_project", project_id, None, request_id, "project registered", now_value)
             return response
@@ -1662,7 +1607,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("A project ID and boolean activation policy are required")
                     result = self._app().state.v2_set_activation_enabled(body["project_id"], body["enabled"], request_id, now())
                 elif path == "/api/projects/register":
-                    result = self._app().state.register_project(str(body.get("name", "")), str(body.get("repo_path", "")), str(body.get("mode", "direct")), request_id, now(), str(body.get("registration_mode", "existing")), str(body.get("parent_path", "")))
+                    if set(body) - {"name", "repo_path", "mode", "registration_mode", "delivery_branch"} or not all(isinstance(value, str) for value in body.values()):
+                        raise ValueError("Invalid fields for project registration")
+                    result = self._app().state.register_project(body.get("name", ""), body.get("repo_path", ""), body.get("mode", "direct"), request_id, now(), body.get("registration_mode", "existing"), body.get("delivery_branch", ""))
                 elif path == "/api/projects/mode":
                     result = self._app().state.configure_project_mode(body, request_id, now())
                 elif path == "/api/registration/folder":
