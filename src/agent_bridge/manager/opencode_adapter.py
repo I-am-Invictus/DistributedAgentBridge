@@ -65,6 +65,8 @@ class OpenCodeManagerAdapter(ManagerAdapter):
         *,
         url: str,
         directory: Optional[str] = None,
+        model: Optional[str] = None,
+        agent: Optional[str] = None,
         username_env: str = DEFAULT_USERNAME_ENV,
         password_env: str = DEFAULT_PASSWORD_ENV,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
@@ -80,6 +82,8 @@ class OpenCodeManagerAdapter(ManagerAdapter):
         self.worker_id = worker_id
         self._url = url.strip().rstrip("/")
         self._directory = directory
+        self._model = model
+        self._agent = agent
         self._username_env = username_env
         self._password_env = password_env
         self._timeout = float(timeout)
@@ -217,11 +221,20 @@ class OpenCodeManagerAdapter(ManagerAdapter):
     async def _prompt(
         self, client: httpx2.AsyncClient, session_id: str, text: str
     ) -> None:
+        body: dict[str, Any] = {"parts": [{"type": "text", "text": text}]}
+        if self._agent:
+            body["agent"] = self._agent
+        if self._model:
+            provider, model_id = self._model.split("/", 1)
+            model_name, separator, variant = model_id.partition("#")
+            body["model"] = {"providerID": provider, "modelID": model_name}
+            if separator:
+                body["model"]["variant"] = variant
         response = await self._request(
             client,
             "post",
             f"/session/{session_id}/prompt_async",
-            json={"parts": [{"type": "text", "text": text}]},
+            json=body,
         )
         if response.status_code >= 400:
             raise ManagerInvokeError(

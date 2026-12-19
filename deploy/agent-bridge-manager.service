@@ -22,10 +22,10 @@
 # opencode.json (NOT in the bridge registry and NOT in this unit); the bridge
 # only ever sees the server URL via the `manager:` section of workers.yaml.
 # Suggested provider config for ~/.config/agent-bridge-manager/opencode/
-# opencode.json: model "thor2/qwen4-35b-a3b", provider `thor2` =
-# @ai-sdk/openai-compatible with baseURL http://127.0.0.1:8080/v1 (local
-# inference), permission {"*": "allow"} (non-interactive). Adjust to the
-# deployment's actual inference endpoint.
+# opencode.json: model "thor2/qwen3.8-27b#medium", provider `thor2` =
+# @ai-sdk/openai-compatible with baseURL http://127.0.0.1:8082/v1 (the
+# existing thor128-2 llama-swap service through the supervised SSH tunnel),
+# permission {"*": "deny"} (decision-only).
 #
 # Server-side credentials (~/.config/agent-bridge/manager-serve.env, chmod
 # 600): OPENCODE_SERVER_USERNAME / OPENCODE_SERVER_PASSWORD. The bridge-side

@@ -15,17 +15,12 @@ mock:
 
 # Inference groups (Phase 4F.3 Checkpoint C). Workers that share the same
 # physical inference backend declare it via `inference_group`; the scheduler
-# caps the TOTAL concurrent jobs across all workers in a group. Each
-# implementation worker now has its own dedicated physical backend, so each
-# group holds exactly one worker and its cap is 1 — matching the per-worker
-# `max_concurrent_jobs: 1` limit. A group cap is a LOGICAL scheduling limit
-# only; it does not model physical compute contention. On thor128 the
-# dedicated worker-A inference process (:8083) and the future manager
-# inference (:8080 via llama-swap) are separate processes sharing one GPU;
-# that contention is real but not expressible in group caps (4F.1 §8.1).
+# caps the TOTAL concurrent jobs across all workers in a group. The two
+# implementation workers are serialized independently; role inference uses
+# the existing llama-swap services and is not a new scheduling resource.
 inference:
-  # Worker A: dedicated Qwen4 llama-server on thor128 (:8083, --parallel 2).
-  - group: qwen4-thor128-dedicated
+  # Worker A: Qwen4 through llama-swap on thor128 (:8080).
+  - group: qwen4-thor128
     max_concurrent_jobs: 1
   # Worker B: Qwen4 on thor128-2 (:8081) through the supervised SSH tunnel
   # (:8082). The tunnel and the remote backend are unchanged.
@@ -58,9 +53,9 @@ workers:
 
 # Real OpenCode worker (Phase 2A/2B): a *dedicated* `opencode serve` instance
 # isolated from the primary session (own port, own XDG config/data/state/cache
-# dirs, own credentials). Since Checkpoint C it runs Qwen4 on thor128's
-# dedicated inference instance (:8083) via the endpoint configured inside that
-# server's own opencode.json (previously thor128-2 via the :8082 tunnel) —
+# dirs, own credentials). It runs Qwen4 on thor128 through the existing
+# llama-swap endpoint (:8080) via the endpoint configured inside that server's
+# own opencode.json —
 # the bridge only knows the server URL below.
 #
 # Credentials come from the bridge process environment, never from this file.
@@ -84,8 +79,8 @@ workers:
     available: true
     max_concurrent_jobs: 1
     model: qwen4-35b-a3b
-    inference_endpoint: http://127.0.0.1:8083/v1
-    inference_group: qwen4-thor128-dedicated
+    inference_endpoint: http://thor128.local:8080/v1
+    inference_group: qwen4-thor128
     metadata:
       opencode:
         url: http://127.0.0.1:4098
@@ -132,6 +127,8 @@ workers:
 manager:
   url: http://127.0.0.1:4100
   worker_id: manager
+  model: thor2/qwen3.8-27b#medium
+  agent: build
   username_env: OPENCODE_MANAGER_USERNAME
   password_env: OPENCODE_MANAGER_PASSWORD
   # Containment (Phase 4F.3 Checkpoint F): manager sessions run in this

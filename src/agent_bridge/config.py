@@ -113,6 +113,8 @@ class ManagerConfig:
         url: str,
         worker_id: str = "manager",
         directory: Optional[str] = None,
+        model: Optional[str] = None,
+        agent: Optional[str] = None,
         username_env: str = "OPENCODE_MANAGER_USERNAME",
         password_env: str = "OPENCODE_MANAGER_PASSWORD",
         timeout: float = 30.0,
@@ -131,6 +133,8 @@ class ManagerConfig:
         self.url = url
         self.worker_id = worker_id
         self.directory = directory
+        self.model = model
+        self.agent = agent
         self.username_env = username_env
         self.password_env = password_env
         self.timeout = float(timeout)
@@ -162,6 +166,8 @@ class ManagerConfig:
             worker_id=self.worker_id,
             url=self.url,
             directory=self.directory,
+            model=self.model,
+            agent=self.agent,
             username_env=self.username_env,
             password_env=self.password_env,
             timeout=self.timeout,
@@ -524,10 +530,20 @@ def _parse_manager(path: str, manager_raw: Any) -> Optional[ManagerConfig]:
     if directory is not None and not isinstance(directory, str):
         raise ConfigError(f"{path}: 'manager.directory' must be a string")
 
+    model = manager_raw.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ConfigError(f"{path}: 'manager.model' must be a non-empty string")
+
+    agent = manager_raw.get("agent")
+    if agent is not None and (not isinstance(agent, str) or not agent.strip()):
+        raise ConfigError(f"{path}: 'manager.agent' must be a non-empty string")
+
     return ManagerConfig(
         url=url.strip(),
         worker_id=str(manager_raw.get("worker_id", "manager")),
         directory=directory,
+        model=model.strip() if model else None,
+        agent=agent.strip() if agent else None,
         username_env=str(
             manager_raw.get("username_env", "OPENCODE_MANAGER_USERNAME")
         ),
